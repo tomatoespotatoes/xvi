@@ -57,7 +57,7 @@ $answer.usage
 
 For a different port, supply the same `-Port` to both commands. Restart the server to change any setting. The launcher accepts `-Model` for other first shards. The long-context defaults apply only with the matching IQ2_S model and `-Kv q8`.
 
-The launcher checks dedicated GPU memory in use before loading. It chooses a prefill chunk of 512 to 4,096 tokens and prints the size. The check is a snapshot. Opening other GPU-heavy programs later can make Windows move weights out of VRAM. To leave extra room, restart with `-Chunk 1024` or `-DFlash off`. Turning off drafting preserves the target weights and context.
+The launcher checks dedicated GPU memory in use before loading. It chooses a prefill chunk of 512 to 4,096 tokens and prints the size. The check is a snapshot. The thresholds allow for the growing index and roughly half a GiB of additional desktop usage. Opening other GPU-heavy programs later can still make Windows move weights out of VRAM. To leave extra room, restart with `-Chunk 512` or `-DFlash off`. Turning off drafting preserves the target weights and context.
 
 ## RX 9070 XT measurements
 
@@ -69,6 +69,10 @@ This Windows 11 run used a 16 GiB RX 9070 XT, Ryzen 7 5700G and 32 GiB RAM. Thes
 | 4,096 | 104.3 s | 2,514 | 67.7 | 106.9 |
 
 With chunk 3,072, two warm runs of the short benchmark gave 139–140 tokens/s on prose and 262–263 on code. The 6,166-token source review had 16 cached tokens and processed 3,332–3,427 new tokens/s. The faster long-prompt setting left roughly 210 MiB of local memory budget at the end of that run. Use `-Chunk 4096` to benchmark it explicitly.
+
+These rates depend on the weights staying in local GPU memory. In another test the desktop grew by nearly 0.5 GiB between loading and decoding. With chunk 3,072 the server then used about 300 MiB of extra shared memory, and a story follow-up ran at 12.6 tokens/s. The automatic profile now reserves more space for that variation.
+
+The automatic profile selected chunk 1,024 on the busier desktop. It processed the 262,306-token three-code test in 147.6 seconds (1,777 tokens/s), with zero cached prompt tokens. The response contained all three codes in order. The following edit reused 262,176 tokens and took 497 ms to prepare. Story and Python generation reached 69.5 and 108.6 tokens/s respectively.
 
 ## How memory is used
 

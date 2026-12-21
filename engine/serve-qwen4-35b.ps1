@@ -53,18 +53,18 @@ if (-not $Ctx) { $Ctx = if ($fast) { 270336 } else { 8192 } }
 if (-not $Chunk) {
   $Chunk = 128
   if ($fast) {
-    # Windows can page entire weight allocations out of VRAM. Scale only
-    # the temporary activation arena down when the desktop is using more.
+    # The desktop grew by almost 0.5 GiB between load and long-context
+    # decode in testing. Leave space for that and the growing QSA index.
     $Chunk = 1024
     $memory = Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory -ErrorAction SilentlyContinue |
       Measure-Object -Property DedicatedUsage -Maximum
     if ($null -ne $memory.Maximum) {
       $used = [long]$memory.Maximum
-      if ($used -le 1152MB) { $Chunk = 4096 }
-      elseif ($used -le 1600MB) { $Chunk = 3072 }
-      elseif ($used -le 2GB) { $Chunk = 2048 }
-      elseif ($used -le 2304MB) { $Chunk = 1536 }
-      elseif ($used -gt 2752MB) { $Chunk = 512 }
+      if ($used -le 768MB) { $Chunk = 4096 }
+      elseif ($used -le 1024MB) { $Chunk = 3072 }
+      elseif ($used -le 1280MB) { $Chunk = 2048 }
+      elseif ($used -le 1664MB) { $Chunk = 1536 }
+      elseif ($used -gt 2GB) { $Chunk = 512 }
     }
   }
 }

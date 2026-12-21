@@ -57,9 +57,9 @@ powershell -File engine\serve-saluki.ps1
 powershell -File engine\serve-bonsai.ps1
 ```
 
-**Qwen4-35B-A3B (`UD-Q2_K_XL`, split GGUF):** 40 layers (30 GDN + 10 full attention), Hyper-Connections (`hc=4`), 256-expert softmax MoE + gated shared expert, and host-mmap'd Engram/PLE table (Shard 2, 10.73 GiB `IQ4_NL`, 0 VRAM). Fits in 16 GB VRAM (~96-98 tok/s decode with `q8`/`f16` KV).
+**[Qwen4-35B-A3B on RX 9070 XT](docs/qwen4-rdna4.md)** uses the split `GSQ-RCO-IQ2_S` model, Q8 KV and optional Q8 DFlash2. The Windows launcher reserves a 270,336-token context, enough for a 256 Ki-token prompt and 4,096 tokens of output. The `UD-Q2_K_XL` profile remains available.
 ```powershell
-powershell -File engine\serve-qwen4-35b.ps1
+.\Start-Qwen4.cmd
 ```
 
 ## Live demo

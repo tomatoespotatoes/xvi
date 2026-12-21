@@ -18,7 +18,7 @@ GPU_CFLAGS = -x c -std=c11 -Wall -Wextra --target=amdgcn-amd-amdhsa -mcpu=$(GPU_
 B = build
 ENGINE_SRC = src/common.c src/gguf.c src/model.c src/plan.c src/cpu.c src/hip.c src/gen.c prof/sm_profiler.c
 SRC = $(ENGINE_SRC) src/main.c
-HDR = src/common.h src/gguf.h src/model.h src/backend.h src/gen.h core/ie_core.h core/ie_ext.h src/iq3s_grid.h $(B)/ie_mk_gen.h prof/sm_profiler.h
+HDR = src/common.h src/gguf.h src/model.h src/backend.h src/gen.h core/ie_core.h core/ie_qsa.h core/ie_ext.h src/iq3s_grid.h $(B)/ie_mk_gen.h prof/sm_profiler.h
 CFLAGS += -I$(B)
 
 all: $(B)/ie-run $(B)/ie-serve $(B)/smp_demo $(B)/smp_demo.hsaco $(B)/ie_kernels.hsaco $(B)/ie_kernels_q8.hsaco $(B)/ie_kernels_q4.hsaco $(B)/ie_inkling_kernels.hsaco $(B)/ie_saluki_kernels.hsaco $(B)/ie_vision_kernels.hsaco $(B)/ie_mk.hsaco $(B)/ie_mk_mtp.hsaco $(B)/ie_mk_flint.hsaco $(B)/ie_mk_flintl.hsaco $(B)/ie_mk_inkling.hsaco $(B)/ie_mk_inkling_ver.hsaco
@@ -82,7 +82,7 @@ $(B)/ie_kernels.o: $(B)/ie_kernels.ll
 $(B)/ie_kernels.hsaco: $(B)/ie_kernels.o
 	$(GPU_LD) -shared -o $@ $<
 
-$(B)/ie_kernels_q8.ll: kernels/ie_kernels.c $(wildcard kernels/*.inc) $(wildcard kernels/rsi/*.inc) $(wildcard kernels/*.h) core/ie_core.h | $(B)
+$(B)/ie_kernels_q8.ll: kernels/ie_kernels.c $(wildcard kernels/*.inc) $(wildcard kernels/rsi/*.inc) $(wildcard kernels/*.h) core/ie_core.h core/ie_qsa.h | $(B)
 	$(GPU_CC) $(GPU_CFLAGS) -DIE_KV_Q8 -I$(B) -S -emit-llvm -o $@.tmp $<
 	sed -E '/amdgpu-flat-work-group-size/! { /^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/; }' $@.tmp > $@
 	rm -f $@.tmp

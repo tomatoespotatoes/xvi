@@ -22,8 +22,9 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if os.name == "nt":
-    ROCM_BIN = os.path.join(HERE, "..", "..", "..", ".rocm-venv", "Lib", "site-packages", "_rocm_sdk_libraries", "bin")
-    os.add_dll_directory(os.path.abspath(ROCM_BIN))
+    ROCM_SITE = os.path.abspath(os.path.join(HERE, "..", "..", ".rocm-venv", "Lib", "site-packages"))
+    DLL_DIRS = [os.add_dll_directory(path) for package in ("_rocm_sdk_core", "_rocm_sdk_libraries")
+                if os.path.isdir(path := os.path.join(ROCM_SITE, package, "bin"))]
     H = C.CDLL("amdhip64_7.dll")
 else:
     H = C.CDLL("libamdhip64.so")

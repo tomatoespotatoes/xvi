@@ -96,6 +96,13 @@ typedef _Float16 kv4 __attribute__((ext_vector_type(4)));
 #if defined(IE_KV_Q8) || defined(IE_KV_Q4)
 #define IE_KV_QUANT 1 /* the cache is quantized: the records of KVROWP */
 #endif
+#if defined(__GFX12__) && defined(IE_KV_Q8) && !defined(IE_MEGA)
+#include "../core/ie_qsa.h"
+#define IE_QSA_Q8
+#define QSA_ROW(p) ie_qsa_raw_row(p)
+#else
+#define QSA_ROW(p) (p)
+#endif
 /* The 4-bit KV cache (-DIE_KV_Q4, build/ie_kernels_q4.hsaco; the host picks it with IE_KV_Q4=1): for each position and
  * KV head one record of hd / 2 bytes (value i in byte i / 2, an even i in the low nibble) and then hd / 32 pairs of
  * fp16 (d, m), one pair per block of 32 values along the head dimension: value = fmaf(q, d, m) with q = 0 .. 15,
@@ -6794,6 +6801,8 @@ static inline __attribute__((always_inline)) iwc_h16 av11_ld(const LDSP f16 *p) 
   return __builtin_shufflevector(a, b, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
 }
 
+#endif
+#if (defined(__GFX11__) && !defined(IE_KV_QUANT)) || defined(IE_QSA_Q8)
 static inline __attribute__((always_inline)) float av_exp2f(float x) {
 #if defined(__AMDGCN__)
   float r;
@@ -6841,6 +6850,8 @@ static inline __attribute__((always_inline)) void av_msum(
   *Mo = M, *Lo = L, *a0 = s0, *a1 = s1;
 }
 
+#endif
+#if defined(__GFX11__) && !defined(IE_KV_QUANT)
 KERNEL ie_attn_ver_f16(const G float *q, const G kvt *kc, const G kvt *vc, G float *part, G float *out,
                        u32 pos, u32 n_head, u32 n_kv, u32 T, u32 ns_ver, u32 npg_v,
                        G u32 *count, G u8 *oq, const G float *gate, u32 gstride,
@@ -7458,8 +7469,8 @@ KERNEL ie_qsa_qk_proj_bf16(const G float *cur, const G u16 *wqk, G float *q_raw,
           q_raw[(unsigned long)tj * 512ul + r1] = s1;
         } else {
           const u32 kr = r0 - 512u;
-          k_raw[(unsigned long)(pos0 + tj) * 128ul + kr] = qsa_f32_to_bf16(s0);
-          k_raw[(unsigned long)(pos0 + tj) * 128ul + kr + 1u] = qsa_f32_to_bf16(s1);
+          k_raw[(unsigned long)QSA_ROW(pos0 + tj) * 128ul + kr] = qsa_f32_to_bf16(s0);
+          k_raw[(unsigned long)QSA_ROW(pos0 + tj) * 128ul + kr + 1u] = qsa_f32_to_bf16(s1);
         }
       }
     }
@@ -7625,7 +7636,7 @@ KERNEL ie_qsa_kpool_norm_rope(const G u16 *k_raw, const G float *k_norm, const G
   const u32 bi = __builtin_amdgcn_readfirstlane(wgid() * 8u + w);
   if (bi >= nb) return;
   const u32 b = b0 + bi;
-  const G u16 *p0 = k_raw + (unsigned long)(4u * b) * 128ul;
+  const G u16 *p0 = k_raw + (unsigned long)QSA_ROW(4u * b) * 128ul;
   const G u16 *p1 = p0 + 128ul;
   const G u16 *p2 = p0 + 256ul;
   const G u16 *p3 = p0 + 384ul;
@@ -7705,7 +7716,7 @@ KERNEL ie_qsa_kpool_norm_rope_i8(const G u16 *k_raw, const G float *k_norm, cons
   const u32 bi = __builtin_amdgcn_readfirstlane(wgid() * 8u + w);
   if (bi >= nb) return;
   const u32 b = b0 + bi;
-  const G u16 *p0 = k_raw + (unsigned long)(4u * b) * 128ul;
+  const G u16 *p0 = k_raw + (unsigned long)QSA_ROW(4u * b) * 128ul;
   const G u16 *p1 = p0 + 128ul;
   const G u16 *p2 = p0 + 256ul;
   const G u16 *p3 = p0 + 384ul;
@@ -7739,9 +7750,20 @@ KERNEL ie_qsa_kpool_norm_rope_i8(const G u16 *k_raw, const G float *k_norm, cons
 }
 
 #if defined(__GFX11__) && !defined(IE_KV_QUANT) && !defined(IE_MEGA)
+#define IE_QSA_F16
+#endif
+
+#if defined(IE_QSA_F16) || defined(IE_QSA_Q8)
 /* Kernel 2A: T=1 QSA Scoring + Fused 2048-bin Radix-11 Histogram (59v, 10 KB LDS, w=16). */
 static LDS float qsa_sq[4][128] __attribute__((aligned(16))); /* 2,048 B */
 static LDS u32 qsa_shist[2048];                               /* 8,192 B */
+static LDS u32 qsa_thist[2048];
+static LDS u32 qsa_c1_wsum[8];
+static LDS u32 qsa_fsel[512];
+static LDS u32 qsa_fmeta[8];
+#define QSA_CAND_CAP 4096u
+
+#ifdef IE_QSA_F16
 
 KERNEL ie_qsa_score_t1(const G f16 *q_rot, const G f16 *k_pool, G float *scores, G u32 *hist1,
                        u32 n_pool, u32 nwg) {
@@ -7915,7 +7937,6 @@ KERNEL ie_qsa_score_mt(const G f16 *q_rot, const G f16 *k_pool, G float *scores,
 }
 
 /* Kernel 3A: Pass-1 2048-bin Radix-11 Histogram for T > 1 (T * nw WGs). */
-static LDS u32 qsa_thist[2048]; /* 8,192 B */
 
 KERNEL ie_qsa_topk_p1(const G float *scores, G u32 *hist1, u32 T, u32 pos0,
                       u32 score_stride, u32 nw, u32 is_tree) {
@@ -7948,7 +7969,6 @@ KERNEL ie_qsa_topk_p1(const G float *scores, G u32 *hist1, u32 T, u32 pos0,
 
 /* Kernel 3B: Find Radix-11 cutoff c1 per token + self-clean hist1[t] to 0. Grid: T WGs. */
 static LDS u32 qsa_c1_buf[2048];
-static LDS u32 qsa_c1_wsum[8];
 
 KERNEL ie_qsa_topk_cut1(G u32 *hist1, G u32 *meta, u32 T, u32 pos0, u32 top_b, u32 is_tree) {
   const u32 t = __builtin_amdgcn_readfirstlane(wgid());
@@ -8005,7 +8025,6 @@ KERNEL ie_qsa_topk_cut1(G u32 *hist1, G u32 *meta, u32 T, u32 pos0, u32 top_b, u
 }
 
 /* Kernel 3C: Multi-WG Gather of > c1 directly into sel_idx and == c1 into cand[4096]. Grid: T * nw WGs. */
-#define QSA_CAND_CAP 4096u
 KERNEL ie_qsa_topk_gather(const G float *scores, G u32 *meta, G u32 *sel_idx, G u32 *cand_u, G u32 *cand_b,
                           u32 T, u32 pos0, u32 score_stride, u32 top_b, u32 nw, u32 is_tree) {
   const u32 t = __builtin_amdgcn_readfirstlane(wgid() / nw);
@@ -8036,8 +8055,6 @@ KERNEL ie_qsa_topk_gather(const G float *scores, G u32 *meta, G u32 *sel_idx, G 
 
 /* Kernel 3D: Exact Finish Top-K (fast <=4096 cand path + zero-overflow fallback for >4096 ties) + Bitonic Sort. */
 static LDS u32 qsa_fhist[2048];
-static LDS u32 qsa_fsel[512];
-static LDS u32 qsa_fmeta[8];
 
 KERNEL ie_qsa_topk_fin(const G float *scores, G u32 *meta, G u32 *sel_idx, const G u32 *cand_u, const G u32 *cand_b,
                        u32 T, u32 pos0, u32 score_stride, u32 top_b, u32 is_tree) {
@@ -8194,6 +8211,7 @@ KERNEL ie_qsa_topk_fin(const G float *scores, G u32 *meta, G u32 *sel_idx, const
   for (u32 i = t_id; i < top_b; i += 256u) sdst[i] = qsa_fsel[i];
 }
 
+#endif
 /* Kernel 4: Unified Sparse Gather Attention (169v, 8.3 KB LDS, 0sp, 0scr, w=8 -> 2 WGs/CU!). */
 static LDS float dsa_q[8][256] __attribute__((aligned(16))); /* 8,192 B */
 static LDS float dsa_m[8];
@@ -8201,6 +8219,7 @@ static LDS float dsa_l[8];
 static LDS u32 dsa_tr_k[16];
 static LDS u32 dsa_last_wg;
 
+#ifdef IE_QSA_F16
 static inline __attribute__((always_inline)) void dsa_step_h8(
     u32 l, h8 kv, h8 vv, float m[8], float ls[8], f32x4 o0[8], f32x4 o1[8]) {
   const f32x4 k0 = {(float)kv[0], (float)kv[1], (float)kv[2], (float)kv[3]};
@@ -8375,11 +8394,24 @@ KERNEL ie_attn_dsa_tok(const G float *q, const G kvt *kc, const G kvt *vc, const
   al_final(a0, a1, L2, ox, oqx, gxh, gh * 8u, n_head * 8u, dsa_q[w]);
 }
 
+#endif
 /* ============================================================================
  * Patch 3 (QSA v2): INT8 Scoring (v_dot4 + INT8 WMMA) + Fused 2-Launch u16
  * Exact Top-512 + Shared-Union FP16 WMMA Verify + Fast DPP/exp2f Sparse Gather
  * ============================================================================ */
-typedef int qsa_i4 __attribute__((ext_vector_type(4)));
+/* RDNA4 stores half of each K fragment per lane and returns contiguous
+ * groups of eight rows. RDNA3 duplicates K and interleaves the output. */
+#ifdef IE_QSA_Q8
+typedef v2i qsa_frag;
+#define QSA_KOFF(ks, hl) (16u * (ks) + 8u * (hl))
+#define QSA_TROW(v, hl) (8u * (hl) + (v))
+#define QSA_DOT(a, b, c) IE_WMMA_IU8(true, a, true, b, c, false)
+#else
+typedef int qsa_frag __attribute__((ext_vector_type(4)));
+#define QSA_KOFF(ks, hl) (16u * (ks))
+#define QSA_TROW(v, hl) (2u * (v) + (hl))
+#define QSA_DOT(a, b, c) __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, false)
+#endif
 #define QSA_UNION_CAP 6144u
 
 static inline __attribute__((always_inline)) u16 qsa_f32_to_u16(float sc) {
@@ -8628,15 +8660,15 @@ KERNEL ie_qsa_score_mt_i8(const G i8 *q_rot_q, const G float *q_rot_s,
         v8i c0 = z8;
 #pragma unroll
         for (u32 ks = 0; ks < 8u; ks++) {
-          const qsa_i4 qa0 = *(const G qsa_i4 *)(qp0 + 16u * ks);
-          const qsa_i4 kb0 = *(const LDSP qsa_i4 *)(qsa_klds_i8[rw] + 16u * (ks ^ (rw & 7u)));
-          c0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, qa0, true, kb0, c0, false);
+          const qsa_frag qa0 = *(const G qsa_frag *)(qp0 + QSA_KOFF(ks, hl));
+          const qsa_frag kb0 = *(const LDSP qsa_frag *)(qsa_klds_i8[rw] + QSA_KOFF(ks ^ (rw & 7u), hl));
+          c0 = QSA_DOT(qa0, kb0, c0);
           __asm__ volatile("" : "+v"(c0));
         }
 #pragma unroll
         for (u32 v = 0; v < 8u; v++) {
           const int iv = c0[v] > 0 ? c0[v] : 0;
-          tot0[v] = __builtin_fmaf((float)iv, qsa_qsm[2u * v + hl][h], tot0[v]);
+          tot0[v] = __builtin_fmaf((float)iv, qsa_qsm[QSA_TROW(v, hl)][h], tot0[v]);
         }
         __asm__ volatile("" : "+v"(tot0));
         if (has_hi) {
@@ -8644,15 +8676,15 @@ KERNEL ie_qsa_score_mt_i8(const G i8 *q_rot_q, const G float *q_rot_s,
           v8i c1 = z8;
 #pragma unroll
           for (u32 ks = 0; ks < 8u; ks++) {
-            const qsa_i4 qa1 = *(const G qsa_i4 *)(qp1 + 16u * ks);
-            const qsa_i4 kb1 = *(const LDSP qsa_i4 *)(qsa_klds_i8[rw] + 16u * (ks ^ (rw & 7u)));
-            c1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, qa1, true, kb1, c1, false);
+            const qsa_frag qa1 = *(const G qsa_frag *)(qp1 + QSA_KOFF(ks, hl));
+            const qsa_frag kb1 = *(const LDSP qsa_frag *)(qsa_klds_i8[rw] + QSA_KOFF(ks ^ (rw & 7u), hl));
+            c1 = QSA_DOT(qa1, kb1, c1);
             __asm__ volatile("" : "+v"(c1));
           }
 #pragma unroll
           for (u32 v = 0; v < 8u; v++) {
             const int iv = c1[v] > 0 ? c1[v] : 0;
-            tot1[v] = __builtin_fmaf((float)iv, qsa_qsm[16u + 2u * v + hl][h], tot1[v]);
+            tot1[v] = __builtin_fmaf((float)iv, qsa_qsm[16u + QSA_TROW(v, hl)][h], tot1[v]);
           }
           __asm__ volatile("" : "+v"(tot1));
         }
@@ -8661,7 +8693,7 @@ KERNEL ie_qsa_score_mt_i8(const G i8 *q_rot_q, const G float *q_rot_s,
         const float ks_b = qsa_ks_lds[rw];
 #pragma unroll
         for (u32 v = 0; v < 8u; v++) {
-          const u32 t_idx = t0 + 2u * v + hl;
+          const u32 t_idx = t0 + QSA_TROW(v, hl);
           if (t_idx < T) {
             const u32 lim = is_tree ? p_tree_lim : ((pos0 + t_idx + 1u) >> 2);
             if (b_out < lim) scores[(unsigned long)t_idx * score_stride + b_out] = qsa_f32_to_u16(tot0[v] * ks_b);
@@ -8670,7 +8702,7 @@ KERNEL ie_qsa_score_mt_i8(const G i8 *q_rot_q, const G float *q_rot_s,
         if (has_hi) {
 #pragma unroll
           for (u32 v = 0; v < 8u; v++) {
-            const u32 t_idx = t0 + 16u + 2u * v + hl;
+            const u32 t_idx = t0 + 16u + QSA_TROW(v, hl);
             if (t_idx < T) {
               const u32 lim = is_tree ? p_tree_lim : ((pos0 + t_idx + 1u) >> 2);
               if (b_out < lim) scores[(unsigned long)t_idx * score_stride + b_out] = qsa_f32_to_u16(tot1[v] * ks_b);
@@ -9156,6 +9188,7 @@ KERNEL ie_qsa_topk_gfin_u16(const G u16 *scores, G u32 *hist1, G u32 *meta, G u3
   for (u32 i = t_id; i < top_b; i += 256u) sdst[i] = qsa_fsel[i];
 }
 
+#ifdef IE_QSA_F16
 /* Kernel 3C-v2: 1-WG 8192-slot Open-Addressing LDS Hash Union for T <= 16.
  * Deduplicates sel_idx[0..T-1] -> u_blk[0..n_u-1] + 16-bit u_mask[0..n_u-1].
  * Writes u_cnt[0] = n_u (<= 6144), or 0xFFFFFFFFu on overflow (zero host-GPU sync!). */
@@ -9632,11 +9665,127 @@ KERNEL ie_attn_ver_f16_dsa(const G float *q, const G kvt *kc, const G kvt *vc,
   }
 }
 
+#endif
+
+#ifdef IE_QSA_Q8
+/* The Qwen4 embedding shard stores BF16. Expand only the requested rows.
+ * The scalar path passes a token ID directly. Chunks share one ID upload. */
+KERNEL ie_embed_bf16_qwen4(G float *out, const G u16 *weight, u32 cols, u32 tok,
+                           float scale, const G u32 *toks, u32 os) {
+  const u32 j = wgid() * NT + tid();
+  if (j >= cols) return;
+  const u32 id = toks ? toks[tokid()] : tok;
+  const u32 bits = (u32)weight[(unsigned long)id * cols + j] << 16u;
+  TOK(out, os)[j] = __builtin_bit_cast(float, bits) * scale;
+}
+
+/* Copy the prefix in full, aligned vectors. This can run on the compute
+ * queue while the other layers are executing. One group moves 2x16 KiB. */
+KERNEL ie_qsa_stage_q8(const G u32x4 *kc, const G u32x4 *vc, G u32x4 *sk, G u32x4 *sv, u32 nvec) {
+  const u32 first = wgid() * (NT * 4u) + tid();
+#pragma unroll
+  for (u32 j = 0; j < 4u; j++) {
+    const u32 i = first + j * NT;
+    if (i < nvec) {
+      const u32x4 k = kc[i], v = vc[i];
+      sk[i] = k;
+      sv[i] = v;
+    }
+  }
+}
+
+/* Fetch the union of this layer's sparse selections. Each lane claims a
+ * four-token block in the bitset. A wave cooperatively reads the winning
+ * blocks, preserving their original offsets. The following attention
+ * kernels use the same staging space across all query tiles in the layer. */
+KERNEL ie_qsa_sparse_q8(const G u32x4 *kc, const G u32x4 *vc, G u32x4 *sk, G u32x4 *sv,
+                        const G u32 *sel, G u32 *seen, u32 n) {
+  const u32 idx = wgid() * NT + tid(), l = tid() & 31u;
+  const u32 block = idx < n ? sel[idx] : 0u;
+  const u32 bit = 1u << (block & 31u);
+  const u32 fresh = idx < n && !(__atomic_fetch_or(seen + (block >> 5), bit, __ATOMIC_RELAXED) & bit);
+  u32 pending = __builtin_amdgcn_ballot_w32(fresh != 0u);
+  const u32 nv = 4u * 2u * KVR(256u) / 16u;
+  while (pending) {
+    const u32 src = __builtin_amdgcn_readlane(block, __builtin_ctz(pending));
+    pending &= pending - 1u;
+#pragma unroll
+    for (u32 j = 0; j < nv; j += 32u) {
+      const unsigned long i = (unsigned long)src * nv + j + l;
+      if (j + l < nv) {
+        const u32x4 k = kc[i], v = vc[i];
+        sk[i] = k;
+        sv[i] = v;
+      }
+    }
+  }
+}
+
+/* One workgroup per selection. The tag contains (launch ID, absolute block
+ * + 1). At most one writer claims a slot in a launch. Other queries for the
+ * same block reuse it. A conflicting block uses this selection's private
+ * scratch slot, so results never depend on eviction order. Only complete
+ * groups before pos are retained between launches. The next kernel consumes
+ * the rewritten indices after all writes here have finished. */
+KERNEL ie_qsa_cache_q8(const G u8 *kc, const G u8 *vc, G u8 *sk, G u8 *sv,
+                       G u32 *sel, G unsigned long *tags, u32 pos, u32 epoch,
+                       u32 first, u32 slots) {
+  const u32 idx = wgid();
+  static LDS u32 copy_from, copy_to;
+  if (tid() == 0u) {
+    const u32 block = sel[idx];
+    u32 dst = idx, fill = 1u;
+    if (slots && block < pos / 4u) {
+      const u32 h = block % slots;
+      const unsigned long next = ((unsigned long)epoch << 32u) | (block + 1u);
+      unsigned long old = __atomic_load_n(tags + h, __ATOMIC_RELAXED);
+      if ((u32)(old >> 32u) != epoch &&
+          __atomic_compare_exchange_n(tags + h, &old, next, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+        dst = first + h;
+        fill = (u32)old != block + 1u;
+      } else if (old == next) {
+        dst = first + h;
+        fill = 0u;
+      }
+    }
+    sel[idx] = dst;
+    copy_from = block;
+    copy_to = fill ? dst : 0xffffffffu;
+  }
+  lbarrier();
+  const u32 to = __builtin_amdgcn_readfirstlane(copy_to);
+  if (to == 0xffffffffu) return;
+  const u32 from = __builtin_amdgcn_readfirstlane(copy_from);
+  /* Four tokens, two KV heads and 272 bytes per head in each array. */
+  const u32 nv = 4u * 2u * KVR(256u) / 16u;
+  for (u32 i = tid(); i < 2u * nv; i += NT) {
+    const G u32x4 *src = (const G u32x4 *)(i < nv ? kc : vc);
+    G u32x4 *dst = (G u32x4 *)(i < nv ? sk : sv);
+    const u32 j = i < nv ? i : i - nv;
+    dst[(unsigned long)to * nv + j] = src[(unsigned long)from * nv + j];
+  }
+}
+
+/* A lane owns eight consecutive elements. Use the original float product
+ * of the signed bytes and per-32 FP16 scale, including at noncontiguous rows. */
+typedef float qsa_vec __attribute__((ext_vector_type(8)));
+static inline qsa_vec qsa_load(const G kvt *cache, unsigned long off) {
+  const unsigned long row = off >> 8;
+  const u32 col = (u32)off & 255u;
+  const G u8 *r = (const G u8 *)cache + row * KVR(256u);
+  const f32x4 a = kvq_4(r, 256u, col / 4u), b = kvq_4(r, 256u, col / 4u + 1u);
+  return __builtin_shufflevector(a, b, 0, 1, 2, 3, 4, 5, 6, 7);
+}
+#else
+typedef h8 qsa_vec;
+#define qsa_load(c, off) (*(const G h8 *)((c) + (off)))
+#endif
+
 /* Kernel 4B-v2: Fast Sparse Gather Attention (0 ds_bpermute via DPP wave_sum_all,
  * hardware v_exp_f32 via av_exp2f + wave-uniform rescale skip, 0 spills, 0 scratch).
  * Skips immediately when u_cnt != NULL && u_cnt[0] <= QSA_UNION_CAP. */
 static inline __attribute__((always_inline)) void dsa_step_h8_v2(
-    u32 l, h8 kv, h8 vv, float m[8], float ls[8], f32x4 o0[8], f32x4 o1[8]) {
+    u32 l, qsa_vec kv, qsa_vec vv, float m[8], float ls[8], f32x4 o0[8], f32x4 o1[8]) {
   const f32x4 k0 = {(float)kv[0], (float)kv[1], (float)kv[2], (float)kv[3]};
   const f32x4 k1 = {(float)kv[4], (float)kv[5], (float)kv[6], (float)kv[7]};
   const f32x4 v0 = {(float)vv[0], (float)vv[1], (float)vv[2], (float)vv[3]};
@@ -9661,7 +9810,16 @@ KERNEL ie_attn_dsa_tok_v2(const G float *q, const G kvt *kc, const G kvt *vc, co
                           G float *part, G float *out, u32 pos0, u32 n_head, u32 n_kv, u32 T,
                           u32 top_b, u32 nsplit, G u32 *count, G u8 *oq, const G float *gate,
                           u32 gstride, u32 qs, u32 os, u32 oqs, u32 gs, const G u8 *tr,
-                          const G u32 *u_cnt) {
+                          const G u32 *u_cnt
+#ifdef IE_QSA_Q8
+                          , const G kvt *packed_k, const G kvt *packed_v
+#endif
+                          ) {
+#ifdef IE_QSA_Q8
+  const G kvt *pk = packed_k ? packed_k : kc, *pv = packed_v ? packed_v : vc;
+#else
+  const G kvt *pk = kc, *pv = vc;
+#endif
   const u32 t_rel = __builtin_amdgcn_readfirstlane(wgid() % T);
   if (u_cnt && __builtin_amdgcn_readfirstlane(u_cnt[t_rel >> 5]) <= QSA_UNION_CAP) return;
   const u32 kh = __builtin_amdgcn_readfirstlane((wgid() / T) % n_kv);
@@ -9726,10 +9884,10 @@ KERNEL ie_attn_dsa_tok_v2(const G float *q, const G kvt *kc, const G kvt *vc, co
 #pragma unroll 1
     for (u32 sub = 0; sub < 4u; sub += 2u) {
       const unsigned long o_base = (unsigned long)(kbase + sub) * row_stride + head_off;
-      const h8 kr0 = *(const G h8 *)(kc + o_base);
-      const h8 vr0 = *(const G h8 *)(vc + o_base);
-      const h8 kr1 = *(const G h8 *)(kc + o_base + row_stride);
-      const h8 vr1 = *(const G h8 *)(vc + o_base + row_stride);
+      const qsa_vec kr0 = qsa_load(pk, o_base);
+      const qsa_vec vr0 = qsa_load(pv, o_base);
+      const qsa_vec kr1 = qsa_load(pk, o_base + row_stride);
+      const qsa_vec vr1 = qsa_load(pv, o_base + row_stride);
       dsa_step_h8_v2(l, kr0, vr0, m, ls, o0, o1);
       dsa_step_h8_v2(l, kr1, vr1, m, ls, o0, o1);
     }
@@ -9740,8 +9898,8 @@ KERNEL ie_attn_dsa_tok_v2(const G float *q, const G kvt *kc, const G kvt *vc, co
     for (u32 ti = 0; ti < n_tail_all; ti++) {
       const u32 kp = ti < ptail_n ? (tail_beg + ti) : dsa_tr_k[ti - ptail_n];
       const unsigned long off = (unsigned long)kp * row_stride + head_off;
-      const h8 kr = *(const G h8 *)(kc + off);
-      const h8 vr = *(const G h8 *)(vc + off);
+      const qsa_vec kr = qsa_load(kc, off);
+      const qsa_vec vr = qsa_load(vc, off);
       dsa_step_h8_v2(l, kr, vr, m, ls, o0, o1);
     }
   }
@@ -20268,11 +20426,10 @@ typedef struct {
   u32 pid[32];
 } rq_exp_lds_t;
 
-KERNEL ie_gemm_rq_exp_iq3xxs(const G u8 *qw, const G u8 *X, G float *Y, u32 rows, u32 nb, const G u32 *list,
-                              const G u32 *offs, u32 np, u32 q_bytes, u32 xs, u32 ys, u32 xdiv,
-                              const G float *res, u32 rs) {
+static inline __attribute__((always_inline)) void rq_exp_gemm(
+    const G u8 *qw, const G u8 *X, G float *Y, u32 rows, u32 nb, const G u32 *list, const G u32 *offs,
+    u32 np, u32 q_bytes, u32 xs, u32 ys, u32 xdiv, const G float *res, u32 rs, const u32 type) {
   static LDS rq_exp_lds_t lds;
-  const u32 type = IE_RQ_IQ3_XXS;
   if (rows == 0u || (rows & 31u) != 0u || nb < 8u || (nb & 7u) != 0u || !qw || !X) return;
   const u32 bs = ie_rq_bs(type);
   const u32 e = tokid(), p0 = list ? offs[e] : 0u, p1 = list ? offs[e + 1u] : np;
@@ -20378,6 +20535,48 @@ KERNEL ie_gemm_rq_exp_iq3xxs(const G u8 *qw, const G u8 *X, G float *Y, u32 rows
     }
   }
 }
+
+/* Keep the type constant through the dequantization loop. A prompt uses the
+ * sorted expert lists. For small batches, directly address only the T*K live
+ * slots. The down projection has one activation row per slot (xdiv=1), while
+ * gate/up share the input row within a token (xdiv=K). */
+#define RQ_EXP_GEMM(suffix, type)                                                                                 \
+KERNEL ie_gemm_rq_exp_##suffix(const G u8 *qw, const G u8 *X, G float *Y, u32 rows, u32 nb, const G u32 *list,   \
+                               const G u32 *offs, u32 np, u32 q_bytes, u32 xs, u32 ys, u32 xdiv,                  \
+                               const G float *res, u32 rs) {                                                       \
+  rq_exp_gemm(qw, X, Y, rows, nb, list, offs, np, q_bytes, xs, ys, xdiv, res, rs, type);                          \
+}
+
+RQ_EXP_GEMM(iq3xxs, IE_RQ_IQ3_XXS)
+#ifdef IE_QSA_Q8
+RQ_EXP_GEMM(iq2xxs, IE_RQ_IQ2_XXS)
+RQ_EXP_GEMM(iq2xs, IE_RQ_IQ2_XS)
+RQ_EXP_GEMM(iq1s, IE_RQ_IQ1_S)
+RQ_EXP_GEMM(iq2s, IE_RQ_IQ2_S)
+RQ_EXP_GEMM(iq1m, IE_RQ_IQ1_M)
+RQ_EXP_GEMM(iq3s, IE_RQ_IQ3_S)
+
+#define RQ_EXP_SLOT(suffix, type)                                                                                \
+KERNEL ie_gexp_slot_##suffix(const G u8 *qw, const G u8 *X, G float *Y, u32 rows, u32 nb, const G u32 *route,   \
+                             u32 rst, u32 K, u32 q_bytes, u32 xs, u32 ys, u32 xdiv) {                             \
+  const u32 slot = tokid(), token = slot / K;                                                                    \
+  const G u32 *ids = (const G u32 *)((const G u8 *)route + (unsigned long)token * rst);                          \
+  const u32 e = ids[slot - token * K];                                                                           \
+  const G u8 *xp = X + (unsigned long)(slot / xdiv) * xs;                                                        \
+  G float *yp = (G float *)((G u8 *)Y + (unsigned long)slot * ys);                                               \
+  gemv_rawq_rows(wgid(), qw + (unsigned long)e * q_bytes, xp, yp, rows, nb, type, 0, 0);                         \
+}
+
+RQ_EXP_SLOT(iq2xxs, IE_RQ_IQ2_XXS)
+RQ_EXP_SLOT(iq2xs, IE_RQ_IQ2_XS)
+RQ_EXP_SLOT(iq3xxs, IE_RQ_IQ3_XXS)
+RQ_EXP_SLOT(iq1s, IE_RQ_IQ1_S)
+RQ_EXP_SLOT(iq2s, IE_RQ_IQ2_S)
+RQ_EXP_SLOT(iq1m, IE_RQ_IQ1_M)
+RQ_EXP_SLOT(iq3s, IE_RQ_IQ3_S)
+#undef RQ_EXP_SLOT
+#endif
+#undef RQ_EXP_GEMM
 
 /* Inkling2 per-head L2 clip (+ optional scale v + optional tau log-scaling) when clamp > 0,
  * or unweighted per-head RMSNorm (+ optional scale v) when clamp == 0. One wave per head, 8 heads/WG, grid y = T. */

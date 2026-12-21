@@ -5168,6 +5168,9 @@ static uint32_t prefill_range(backend *b, const graph *g, const uint32_t *toks, 
   if ((need_last && !a) || (n_imgs && !erows)) ie_die("prefill_range: out of memory");
   mtp = mtp && g->mtp_h >= 0; /* a DFlash drafter alone: no MTP head to keep current */
   b->all_logits = 0;
+  const char *pe = getenv("IE_PREFILL_PROGRESS");
+  const uint32_t progress = pe && atoi(pe) > 0 ? (uint32_t)atoi(pe) : 0u;
+  const double begin_ms = progress ? now_ms() : 0.0;
   if (b->kv_io && end > start) b->kv_io(b, 0, end, 0, NULL); /* pre-map up to end in 1 idle VMM batch */
   for (uint32_t p0 = start; p0 < end; p0 += T) {
     T = next_chunk_len(end - p0, chunk);
@@ -5190,6 +5193,11 @@ static uint32_t prefill_range(backend *b, const graph *g, const uint32_t *toks, 
       if (T > 1) b->copy_rows(b, g->mtp_h, 1, g->h_out, 0, T - 1);
       b->run(b, 4, toks + p0, T, p0, 1, NULL, NULL); /* async KV-only catch-up: skips out_draft + host sync */
       b->copy_rows(b, g->mtp_h, 0, g->h_out, T - 1, 1);
+    }
+    if (progress && (p0 + T) / progress > p0 / progress) {
+      const double seconds = (now_ms() - begin_ms) / 1000.0;
+      fprintf(stderr, "prefill: %u tokens processed, %.0f tokens/s in this range\n",
+              p0 + T, seconds > 0 ? (p0 + T - start) / seconds : 0.0);
     }
     b->ext_rows = NULL;
   }
@@ -5350,6 +5358,18 @@ static uint32_t ck_marks(const gen_ctx *c, uint32_t S, uint32_t L, uint32_t end,
     int ok = 1;
     for (uint32_t j = 0; ok && j < n; j++) ok = mk[j] != e;
     if (ok) mk[n] = e, kind[n++] = GEN_CK_EVERY;
+  }
+  /* Editing the last question in a long document can miss the prompt-end
+   * snapshot by a few tokens. Periodic snapshots may be tens of thousands
+   * of tokens apart. Keep one near the tail, unless we already have one. */
+  const char *te = getenv("IE_CACHE_TAIL");
+  const uint32_t tail = te && atoi(te) > 0 ? (uint32_t)atoi(te) : 0u;
+  if (tail && end > S && end - S > 8192u && tail < (end - S) / 2u && n < GEN_CK_MAX) {
+    const uint32_t at = (end - tail) & ~15u;
+    int add = at > S;
+    for (uint32_t j = 0; add && j < n; j++)
+      if (mk[j] <= at && at - mk[j] <= tail) add = 0;
+    if (add) mk[n] = at, kind[n++] = GEN_CK_EVERY;
   }
   for (uint32_t i = 1; i < n; i++) { /* in order of position */
     const uint32_t p = mk[i];

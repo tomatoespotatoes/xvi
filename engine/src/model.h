@@ -14,7 +14,8 @@ enum { ROPE_NORM = 0, ROPE_NEOX = 1 }; /* NORM: pairs (2i, 2i+1); NEOX: (i, i + 
 /* A weight matrix: rows x cols, y = W x. */
 enum { MAT_Q4 = 0, MAT_F32 = 1, MAT_Q8 = 2, MAT_Q4K = 3, MAT_Q6K = 4, MAT_Q5K = 5, MAT_IQ4XS = 6,
        MAT_RAWQ = 7, /* raw GGUF IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ1_S / IQ1_M / Q2_K, see kernels/ie_iqraw.inc */
-       MAT_IQ4NL = 8 }; /* Q4_0 nibble layout with kvalues_iq4nl lookup table */
+       MAT_IQ4NL = 8, /* Q4_0 nibble layout with kvalues_iq4nl lookup table */
+       MAT_EMBED_BF16 = 9 }; /* GPU-only untied lookup, original BF16 bits in qs */
 typedef struct {
   int kind;
   uint32_t rows, cols, nb; /* nb = cols / 32 (Q4 and Q8) */

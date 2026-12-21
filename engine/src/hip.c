@@ -10,6 +10,7 @@
 #include <time.h>
 
 #include "../core/ie_core.h"
+#include "../core/ie_qsa.h"
 #include "backend.h"
 #include "common.h"
 uint32_t spec_verify_max(void); /* src/gen.c */
@@ -302,7 +303,13 @@ enum { K_EMBED_Q4, K_EMBED_F32, K_RMSNORM, K_QUANT, K_GEMV_Q4, K_GEMV_Q8, K_GEMV
        K_RMSNORM_MT, K_MTP_PRENORM_Q8,
        K_GEMV_RAW_Q2K_TR16, K_GEMV_RAW_IQ2XXS_TR16, K_GEMV_RAW_IQ2XS_TR16, K_GEMV_RAW_IQ3XXS_TR16, K_GEMV_RAW_IQ1S_TR16, K_GEMV_RAW_IQ2S_TR16, K_GEMV_RAW_IQ1M_TR16, K_GEMV_RAW_IQ3S_TR16,
        K_GEMV_RAW_TR16_M, K_GEMV_RAW_SWIGLU_TR16, K_ATTN_LONG_MP, K_Q_SCALE_F16, K_GEMV_Q4K_SWIGLU,
-       K_GEMV_IQ4NL, K_GEMV_IQ4NL_TR, K_GEXP_RAW, K_GEXP_RAW_T, K_GEMM_RQ_EXP_IQ3XXS, K_ADD_T, K_KV_T,
+       K_GEMV_IQ4NL, K_GEMV_IQ4NL_TR, K_GEXP_RAW, K_GEXP_RAW_T,
+       /* Same order as K_GEMV_RAW_IQ2XXS..K_GEMV_RAW_IQ3S. */
+       K_GEMM_RQ_EXP_IQ2XXS, K_GEMM_RQ_EXP_IQ2XS, K_GEMM_RQ_EXP_IQ3XXS, K_GEMM_RQ_EXP_IQ1S,
+       K_GEMM_RQ_EXP_IQ2S, K_GEMM_RQ_EXP_IQ1M, K_GEMM_RQ_EXP_IQ3S, K_GEXP_SLOT_IQ2XXS,
+       K_GEXP_SLOT_IQ2XS, K_GEXP_SLOT_IQ3XXS, K_GEXP_SLOT_IQ1S, K_GEXP_SLOT_IQ2S,
+       K_GEXP_SLOT_IQ1M, K_GEXP_SLOT_IQ3S,
+       K_ADD_T, K_KV_T,
        K_VCLIP, K_ATTN_RES, K_LOOP_GATE, K_SCONV, K_SCONV_RING, K_REL_ATTN, K_REL_ATTN_PF, K_SITU, K_LOGIT_CAP,
        K_GEMV_RAW_Q2_0, K_GEMV_RAW_Q2_0_TR, /* Q2_0: its own pair, outside the raw families' ranges and offsets */
        K_HADQ, /* OP_HADQ: the rotated Q8 input of Hadamard-folded weights */
@@ -316,7 +323,7 @@ enum { K_EMBED_Q4, K_EMBED_F32, K_RMSNORM, K_QUANT, K_GEMV_Q4, K_GEMV_Q8, K_GEMV
        K_QSA_Q_NORM_ROPE_I8, K_QSA_KPOOL_NORM_ROPE_I8,
        K_QSA_SCORE_T1_I8, K_QSA_SCORE_MT_I8,
        K_QSA_TOPK_P1_CUT1_U16, K_QSA_TOPK_GFIN_U16, K_QSA_UNION_U16,
-       K_ATTN_VER_F16_DSA, K_ATTN_DSA_TOK_V2,
+       K_ATTN_VER_F16_DSA, K_ATTN_DSA_TOK_V2, K_QSA_CACHE_Q8, K_QSA_STAGE_Q8, K_QSA_SPARSE_Q8, K_EMBED_BF16_QWEN4,
        K_QSA_QK_PROJ_BF16_WMMA, K_QSA_UNION_PF32_U32, K_ATTN_PF_F16_DSA,
        K_QSA_UNION_PF4_U8, K_ATTN_PF4X8_F16_DSA,
        K_HC_NORM, K_HC_POST, /* Qwen4 HC blocks fused at decode (qwen4_hc_fuse) */
@@ -537,7 +544,11 @@ static const char *kname[] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "ie_q
                "ie_rmsnorm_mt", "ie_mtp_prenorm_q8",
                "ie_gemv_raw_q2k_tr16", "ie_gemv_raw_iq2xxs_tr16", "ie_gemv_raw_iq2xs_tr16", "ie_gemv_raw_iq3xxs_tr16", "ie_gemv_raw_iq1s_tr16", "ie_gemv_raw_iq2s_tr16", "ie_gemv_raw_iq1m_tr16", "ie_gemv_raw_iq3s_tr16",
                "ie_gemv_raw_tr16_m", "ie_gemv_raw_swiglu_tr16", "ie_attn_long_mp", "ie_q_scale_f16", "ie_gemv_q4k_swiglu",
-               "ie_gemv_iq4nlq8", "ie_gemv_iq4nlq8_tr", "ie_gexp_raw", "ie_gexp_raw_t", "ie_gemm_rq_exp_iq3xxs",
+               "ie_gemv_iq4nlq8", "ie_gemv_iq4nlq8_tr", "ie_gexp_raw", "ie_gexp_raw_t",
+               "ie_gemm_rq_exp_iq2xxs", "ie_gemm_rq_exp_iq2xs", "ie_gemm_rq_exp_iq3xxs", "ie_gemm_rq_exp_iq1s",
+               "ie_gemm_rq_exp_iq2s", "ie_gemm_rq_exp_iq1m", "ie_gemm_rq_exp_iq3s", "ie_gexp_slot_iq2xxs",
+               "ie_gexp_slot_iq2xs", "ie_gexp_slot_iq3xxs", "ie_gexp_slot_iq1s", "ie_gexp_slot_iq2s",
+               "ie_gexp_slot_iq1m", "ie_gexp_slot_iq3s",
                "ie_add_t", "ie_kv_store_t", "ie_vclip", "ie_attn_res", "ie_loop_gate", "ie_sconv",
                "ie_sconv_ring_store", "ie_rel_attn", "ie_rel_attn_pf", "ie_situ", "ie_logit_cap",
                "ie_gemv_raw_q2_0", "ie_gemv_raw_q2_0_tr", "ie_hadq",
@@ -551,7 +562,7 @@ static const char *kname[] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "ie_q
               "ie_qsa_q_norm_rope_i8", "ie_qsa_kpool_norm_rope_i8",
               "ie_qsa_score_t1_i8", "ie_qsa_score_mt_i8",
               "ie_qsa_topk_p1_cut1_u16", "ie_qsa_topk_gfin_u16", "ie_qsa_union_u16",
-              "ie_attn_ver_f16_dsa", "ie_attn_dsa_tok_v2",
+              "ie_attn_ver_f16_dsa", "ie_attn_dsa_tok_v2", "ie_qsa_cache_q8", "ie_qsa_stage_q8", "ie_qsa_sparse_q8", "ie_embed_bf16_qwen4",
               "ie_qsa_qk_proj_bf16_wmma", "ie_qsa_union_pf32_u32", "ie_attn_pf_f16_dsa",
               "ie_qsa_union_pf4_u8", "ie_attn_pf4x8_f16_dsa",
                "ie_hc_norm", "ie_hc_post", "ie_hc_norm_t", "ie_embed_q8_t", "ie_hc_upmix_t", "ie_hc_norm_rn_t", "ie_hc_upmix_rn_t",
@@ -866,6 +877,16 @@ typedef struct {
    * positions, tools/kv_grow_test.py). kv_grow 2: separate arrays of the full size (no virtual memory in the runtime).
    * Not with the megakernel (it addresses one array) or ring layers (flint). */
   int kv_grow;
+  u32 kv_host_layers;       /* first N Qwen4 Q8 layers use GPU-addressable pinned RAM */
+  void *kv_stage[2];        /* one layer, reused for all large prefill batches */
+  u32 kv_stage_min;
+  u32 kv_hot_stride;        /* reuse the staging slab across layers while the full sequence fits */
+  int kv_hot;
+  hipStream_t kv_copy;
+  hipEvent_t kv_reuse, kv_ready;
+  u32 kv_pending;           /* one-based layer index, 0 if no copy in flight */
+  uint64_t *kv_tags;        /* Q8 decode: (launch ID, absolute pooled key + 1) per resident block */
+  u32 kv_slots, kv_epoch, kv_tag_pos;
   void **kcl, **vcl;       /* the K and V array of each attention layer */
   u32 kv_cap, kv_step;     /* positions that may be used now (mapped, plus kv_slack), growth in steps of kv_step */
   size_t kv_chunk, kv_va, kv_mapped; /* mapping unit, bytes of addresses per array, bytes mapped per array */
@@ -1068,7 +1089,7 @@ typedef struct {
   uint16_t **dsa_wqk;       /* [n_kvl] device BF16 [640, dim] */
   float **dsa_qnorm;        /* [n_kvl] device F32 [128] */
   float **dsa_knorm;        /* [n_kvl] device F32 [128] */
-  uint16_t **dsa_kraw;      /* [n_kvl] lazy-grown device BF16 [dsa_cap, 128] */
+  uint16_t **dsa_kraw;      /* [n_kvl] BF16 raw keys, Q8 uses IE_QSA_RAW_ROWS per layer */
   uint16_t **dsa_kpool;     /* [n_kvl] lazy-grown device FP16 [dsa_cap / 4, 128] */
   float *dsa_qraw;          /* [dsa_tcap, 512] F32 */
   uint16_t *dsa_qrot;       /* [dsa_tcap, 4, 128] FP16 */
@@ -2540,6 +2561,11 @@ static void gpu_sink(mat *w) {
   g_weights_loaded = 1;
   q8_tile_experts(w);
   const size_t ne = w->n_exp > 1 ? w->n_exp : 1; /* experts: n_exp matrices one after the other */
+  if (w->kind == MAT_EMBED_BF16) {
+    w->d0 = sdev_put(w->qs, (size_t)w->rows * w->cols * sizeof(uint16_t), w->host);
+    w->qs = NULL;
+    return;
+  }
   if (w->kind == MAT_RAWQ) { /* raw GGUF blocks: qs only */
     if (!w->qs) return;
     w->d1 = sdev_put(w->qs, (size_t)ie_rawq_bytes(w) * ne, w->host), w->qs = NULL;
@@ -3601,6 +3627,11 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       b->has_long = H.ModuleGetFunction(&b->k[i], b->mod, m->hd == 128u ? "ie_attn_long128" : kname[i]) == 0;
       continue;
     }
+    if (i >= K_GEMM_RQ_EXP_IQ2XXS && i <= K_GEXP_SLOT_IQ3S && i != K_GEMM_RQ_EXP_IQ3XXS) {
+      /* Optional in older/non-RDNA4 code objects. */
+      if (m->arch == ARCH_QWEN4 && H.ModuleGetFunction(&b->k[i], b->mod, kname[i])) b->k[i] = NULL;
+      continue;
+    }
     if (i == K_TOPK_MAX || i == K_TOPK_SEL) { /* optional: a code object without them keeps ie_topk_part + ie_topk_merge */
       const int ok = H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) == 0;
       if (i == K_TOPK_MAX) b->has_topk_fast = ok;
@@ -4518,6 +4549,27 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
   b->kv_grow = (!mk.on || m->arch == ARCH_INKLING2) && m->arch != ARCH_FLINT && (kv_all_full(g, m) || (m->arch == ARCH_INKLING2 && has_full_kv)) &&
                !(getenv("IE_KV_GROW") && getenv("IE_KV_GROW")[0] == '0');
   if (b->ink_glob_kv_mode && !b->kv_grow) ie_die("IE_INK_GLOB_KV requires IE_KV_GROW!=0");
+  if (m->arch == ARCH_QWEN4 && getenv("IE_QWEN4_KV_HOST")) {
+    int nh = atoi(getenv("IE_QWEN4_KV_HOST"));
+    if (nh < 0 || (u32)nh > m->n_kvl || (nh && (!b->kv_grow || !b->kvq8)))
+      ie_die("IE_QWEN4_KV_HOST requires Q8, KV growth and 0..%u layers", m->n_kvl);
+    b->kv_host_layers = (u32)nh;
+    if (nh > 0) {
+      b->kv_stage_min = getenv("IE_QWEN4_KV_STAGE") ? (u32)atoi(getenv("IE_QWEN4_KV_STAGE")) : 128u;
+      if (b->kv_stage_min && b->kv_stage_min <= g->T) {
+        const size_t bytes = ((size_t)g->n_ctx + KV_SLACK) * b->kvrowb + 128u;
+        b->kv_stage[0] = slab_take(&b->us, bytes);
+        b->kv_stage[1] = slab_take(&b->us, bytes);
+        const u32 stride = (g->n_ctx / b->kv_host_layers) & ~255u;
+        if (stride >= 2u * KV_SLACK && !(getenv("IE_QWEN4_KV_HOT") && !atoi(getenv("IE_QWEN4_KV_HOT")))) {
+          b->kv_hot_stride = stride;
+          b->kv_hot = 1;
+          fprintf(stderr, "gpu: Qwen4 Q8 short-context KV resident through %u tokens\n", stride - KV_SLACK);
+        }
+        fprintf(stderr, "gpu: Qwen4 Q8 prefill staging %.1f MiB for batches >= %u\n", 2.0 * bytes / 1048576.0, b->kv_stage_min);
+      }
+    }
+  }
   if (b->kv_grow) {
     const uint32_t na = m->n_kvl ? m->n_kvl : 1u;
     b->kv_step = getenv("IE_KV_GROW_STEP") && atoi(getenv("IE_KV_GROW_STEP")) > 0 ? (u32)atoi(getenv("IE_KV_GROW_STEP")) : 4096u;
@@ -4540,7 +4592,7 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
         b->kv_va = (va_rows * b->kv_glob_rowb + kv_pad + b->kv_chunk - 1) / b->kv_chunk * b->kv_chunk;
         int ok = 1;
         for (uint32_t i = 0; i < na * 2u && ok; i++) {
-          if (g->kv_len[i >> 1] < g->n_ctx) continue;
+          if ((i >> 1) < b->kv_host_layers || g->kv_len[i >> 1] < g->n_ctx) continue;
           void **slot = i & 1u ? &b->vcl[i >> 1] : &b->kcl[i >> 1];
           ok = H.MemAddressReserve(slot, b->kv_va, 0, NULL, 0) == 0;
         }
@@ -4559,6 +4611,14 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       }
     }
     for (uint32_t i = 0; i < na; i++) {
+      if (i < b->kv_host_layers) {
+        const size_t bytes = va_rows * b->kvrowb + 128u;
+        HIP(H.HostMalloc(&b->kcl[i], bytes, 0));
+        HIP(H.HostMalloc(&b->vcl[i], bytes, 0));
+        if (!i) fprintf(stderr, "gpu: Qwen4 Q8 KV in pinned RAM for %u/%u layers (%.1f MiB)\n",
+                        b->kv_host_layers, na, 2.0 * (double)bytes * b->kv_host_layers / 1048576.0);
+        continue;
+      }
       if (b->kv_grow == 1 && g->kv_len[i] == g->n_ctx) continue;
       const size_t rows = g->kv_len[i] < g->n_ctx ? (size_t)g->kv_len[i] : va_rows;
       const size_t lrb = kv_layer_rowb(b, i);
@@ -4569,8 +4629,8 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
     kv_ensure(b, 1u);
     if (kv_trace_on())
       for (uint32_t i = 0; i < na; i++) {
-        const int vm = b->kv_grow == 1 && g->kv_len[i] == g->n_ctx;
-        fprintf(stderr, "kvtrace: main L%u K %p V %p %s %zu B (kv_len %u)\n", i, b->kcl[i], b->vcl[i], vm ? "vm" : "slab",
+        const int vm = i >= b->kv_host_layers && b->kv_grow == 1 && g->kv_len[i] == g->n_ctx;
+        fprintf(stderr, "kvtrace: main L%u K %p V %p %s %zu B (kv_len %u)\n", i, b->kcl[i], b->vcl[i], vm ? "vm" : i < b->kv_host_layers ? "host" : "slab",
                 vm ? b->kv_va : (size_t)g->kv_len[i] * kv_layer_rowb(b, i) + 4u, g->kv_len[i]);
       }
   } else {
@@ -4706,6 +4766,8 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       b->rsin = upload(b, g->rope_sin, rt);
     }
   }
+  if (m->tok.kind == MAT_EMBED_BF16 && !b->k[K_EMBED_BF16_QWEN4])
+    ie_die("IE_QWEN4_EMBED_BF16 requires the RDNA4 Q8 code object");
   upload_mat(b, &m->tok, &b->tok0, &b->tok1);
 
   if (g->ds_feat >= 0 && m->ds) {
@@ -5464,10 +5526,25 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
   /* Qwen4 QSA/DSA sparse indexer init (default-ON auto; IE_DSA=0 opt-out; zero-cost bypass for ctx <= IE_DSA_MIN) */
   {
     const char *de = getenv("IE_DSA");
-    if (!(de && de[0] == '0') && m->arch == ARCH_QWEN4 && m->n_idx_layers > 0u &&
-        b->k[K_QSA_QK_PROJ_BF16] && b->k[K_QSA_Q_NORM_ROPE] && b->k[K_QSA_KPOOL_NORM_ROPE] &&
+    const int qsa_f16 = !b->kvq8 && !b->kvq4 && !b->kvrot &&
+        b->k[K_QSA_Q_NORM_ROPE] && b->k[K_QSA_KPOOL_NORM_ROPE] &&
         b->k[K_QSA_SCORE_T1] && b->k[K_QSA_SCORE_MT] && b->k[K_QSA_TOPK_P1] &&
-        b->k[K_QSA_TOPK_CUT1] && b->k[K_QSA_TOPK_GATHER] && b->k[K_QSA_TOPK_FIN] && b->k[K_ATTN_DSA_TOK]) {
+        b->k[K_QSA_TOPK_CUT1] && b->k[K_QSA_TOPK_GATHER] && b->k[K_QSA_TOPK_FIN] && b->k[K_ATTN_DSA_TOK];
+    const int qsa_q8 = b->kvq8 && !b->kvrot && b->k[K_ATTN_DSA_TOK_V2] &&
+        b->k[K_QSA_Q_NORM_ROPE_I8] && b->k[K_QSA_KPOOL_NORM_ROPE_I8] && b->k[K_QSA_SCORE_T1_I8] &&
+        b->k[K_QSA_SCORE_MT_I8] && b->k[K_QSA_TOPK_P1_CUT1_U16] && b->k[K_QSA_TOPK_GFIN_U16];
+    if (!(de && de[0] == '0') && m->arch == ARCH_QWEN4 && m->n_idx_layers > 0u &&
+        m->hd == 256u && m->n_head == m->n_kv * 8u && b->k[K_QSA_QK_PROJ_BF16] && (qsa_f16 || qsa_q8)) {
+      if (qsa_q8 && g->T + 4u > IE_QSA_RAW_ROWS) ie_die("QSA: prompt chunk exceeds the raw key ring");
+      /* One shared spill region for 16x512 selections, then a separate
+       * direct-mapped cache per layer. Both alias the inactive staging area. */
+      if (qsa_q8 && b->kv_stage[0] && b->k[K_QSA_CACHE_Q8] && m->n_kv == 2u && g->n_ctx / 4u > 8192u) {
+        b->kv_slots = (g->n_ctx / 4u - 8192u) / b->kv_host_layers;
+        if (b->kv_slots) {
+          b->kv_tags = slab_take(&b->us, (size_t)b->kv_slots * b->kv_host_layers * sizeof(uint64_t));
+          fprintf(stderr, "gpu: Qwen4 sparse Q8 decode cache %u blocks/layer in prefill staging memory\n", b->kv_slots);
+        }
+      }
       double inv_h[32];
       for (u32 j = 0; j < 32u; j++) inv_h[j] = pow((double)m->rope_base, -2.0 * (double)j / 64.0);
       b->dsa_inv_freq = upload(b, inv_h, sizeof(inv_h));
@@ -6719,13 +6796,77 @@ static unsigned gemv_x_groups(const gpu_backend *b, u32 rows) {
 /* The K (v = 0) or V cache of attention layer kvi, from its slot `row` (the layer's own array, or the one for all layers). */
 static inline char *kv_ptr(const gpu_backend *b, int v, uint32_t kvi, size_t row) {
   const size_t rb = kv_layer_rowb(b, kvi);
+  if (b->kv_hot && kvi < b->kv_host_layers)
+    return (char *)b->kv_stage[v] + ((size_t)kvi * b->kv_hot_stride + row) * rb;
   if (b->kv_grow) return (char *)(v ? b->vcl[kvi] : b->kcl[kvi]) + row * rb;
   return (char *)(v ? b->vc : b->kc) + ((size_t)b->g->kv_off[kvi] + row) * b->kvrowb;
 }
+/* For short sequences all layers fit in the same VRAM reserved for one long
+ * layer. Change ownership only on a context boundary. A prefix restored from
+ * the prompt cache can move back to VRAM. No cache row is requantized. */
+static void qwen4_kv_residency(gpu_backend *b, int hot, u32 rows) {
+  gpu_kv_io_sync(&b->base);
+  if (b->snap_cs) HIP(H.StreamSynchronize(b->snap_cs));
+  const size_t bytes = (size_t)rows * b->kvrowb;
+  for (u32 i = 0; bytes && i < b->kv_host_layers; i++) {
+    for (int v = 0; v < 2; v++) {
+      void *host = v ? b->vcl[i] : b->kcl[i];
+      void *dev = (char *)b->kv_stage[v] + (size_t)i * b->kv_hot_stride * b->kvrowb;
+      HIP(H.MemcpyAsync(hot ? dev : host, hot ? host : dev, bytes,
+                        hot ? hipMemcpyHostToDevice : hipMemcpyDeviceToHost, cur_stream));
+    }
+  }
+  HIP(H.StreamSynchronize(cur_stream));
+  b->kv_hot = hot;
+  b->kv_epoch = 0;
+}
+static int qwen4_kv_sparse(gpu_backend *b, u32 pos, u32 T) {
+  IE_RSI_ENV(q4_sparse, "IE_QWEN4_KV_SPARSE_FROM", 0);
+  if (!q4_sparse || pos < (u32)q4_sparse || T <= 16u || b->tr_on || !b->kv_tags ||
+      !b->k[K_QSA_SPARSE_Q8] || !b->dsa_on || pos < b->dsa_min_tok || pos / 4u < b->dsa_top_b)
+    return 0;
+  /* The staging slab can hold a whole layer. Its decode tags double as
+   * one bit per four tokens, reset once per layer (not per query tile). */
+  return ((size_t)pos + T + 127u) / 128u <= (size_t)b->kv_host_layers * b->kv_slots * 2u;
+}
+
+/* Overlap the next attention layer's historical rows with the intervening
+ * recurrent and expert layers. The new chunk is written on cur_stream and
+ * appended only once those writes have completed. */
+static void qwen4_kv_prefetch(gpu_backend *b, u32 layer, u32 pos) {
+  if (layer >= b->kv_host_layers) return;
+  if (!b->kv_copy) {
+    HIP(H.StreamCreateWithFlags(&b->kv_copy, 1u));
+    HIP(ie_event_create_notiming(&b->kv_reuse));
+    HIP(ie_event_create_notiming(&b->kv_ready));
+  }
+  HIP(H.EventRecord(b->kv_reuse, cur_stream));
+  HIP(H.StreamWaitEvent(b->kv_copy, b->kv_reuse, 0));
+  size_t bytes = (size_t)pos * b->kvrowb;
+  IE_RSI_ENV(q4_stage_gpu, "IE_QWEN4_KV_COPY_GPU", 1);
+  if (q4_stage_gpu && b->k[K_QSA_STAGE_Q8] && !(bytes & 15u) && bytes / 16u <= UINT32_MAX) {
+    u32 nv = (u32)(bytes / 16u);
+    void *a[] = {&b->kcl[layer], &b->vcl[layer], &b->kv_stage[0], &b->kv_stage[1], &nv};
+    hip_launch_raw(b, K_QSA_STAGE_Q8, (nv + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, 0u, b->kv_copy, a);
+  } else {
+    HIP(H.MemcpyAsync(b->kv_stage[0], b->kcl[layer], bytes, hipMemcpyHostToDevice, b->kv_copy));
+    HIP(H.MemcpyAsync(b->kv_stage[1], b->vcl[layer], bytes, hipMemcpyHostToDevice, b->kv_copy));
+  }
+  HIP(H.EventRecord(b->kv_ready, b->kv_copy));
+  b->kv_pending = layer + 1u;
+}
+
+static void qwen4_kv_wait(gpu_backend *b) {
+  HIP(H.StreamWaitEvent(cur_stream, b->kv_ready, 0));
+  b->kv_pending = 0;
+}
+
 /* IE_KV_GROW: back positions 0 .. need - 1 (and KV_SLACK rows more) of every attention layer with physical memory: whole
  * chunks, a step of kv_step positions at a time. Nothing is copied, the arrays keep their addresses. */
 static void kv_ensure(gpu_backend *b, u32 need) {
   const graph *g = b->g;
+  if (b->kv_hot && need > b->kv_hot_stride - KV_SLACK)
+    qwen4_kv_residency(b, 0, b->kv_hot_stride - KV_SLACK);
   if (b->kv_grow != 1 || need <= b->kv_cap) return;
   if (need > g->n_ctx) ie_die("KV cache: %u positions needed, the context is %u", need, g->n_ctx);
   u32 want = need + b->kv_step - 1u;
@@ -6740,7 +6881,7 @@ static void kv_ensure(gpu_backend *b, u32 need) {
   const size_t na = b->m->n_kvl ? b->m->n_kvl : 1u;
   if (bytes > b->kv_mapped) {
     for (size_t a = 0; a < na * 2u; a++) {
-      if (g->kv_len[a >> 1] < g->n_ctx) continue;
+      if ((a >> 1) < b->kv_host_layers || g->kv_len[a >> 1] < g->n_ctx) continue;
       char *base = (char *)(a & 1u ? b->vcl[a >> 1] : b->kcl[a >> 1]);
       for (size_t off = b->kv_mapped; off < bytes; off += b->kv_chunk) {
         void **h = &b->kv_h[a * b->kv_nchunk + off / b->kv_chunk];
@@ -6844,6 +6985,8 @@ static void dsa_refresh_cfg(gpu_backend *b) {
   const char *tv2_e = getenv("IE_DSA_TOK_V2");
   const int want_tv2 = !(tv2_e && tv2_e[0] == '0');
   b->dsa_tok_v2 = want_tv2 && b->k[K_ATTN_DSA_TOK_V2];
+  /* The RDNA4 Q8 module has the i8 scorer and v2 gather only. */
+  if (b->kvq8 && (!b->dsa_i8 || !b->dsa_tok_v2)) b->dsa_on = 0;
   b->dsa_tc_max = b->dsa_i8 ? 128u : 64u;
   if (b->dsa_i8 != old_i8) {
     if (b->dsa_cap || b->dsa_tcap || b->dsa_scap) HIP(H.StreamSynchronize(cur_stream));
@@ -6922,21 +7065,23 @@ static void dsa_ensure_pos(gpu_backend *b, u32 need) {
   const u32 nk = m->n_kvl ? m->n_kvl : 1u;
   for (u32 kvi = 0; kvi < nk; kvi++) {
     if (!b->dsa_wqk[kvi]) continue;
-    uint16_t *nr = NULL;
-    HIP(H.Malloc((void **)&nr, (size_t)ncap * 128u * sizeof(uint16_t)));
+    /* Only the pooled rows need to grow. On gfx12 Q8, the projection and
+     * pooling kernels share the same ring across all chunk boundaries. */
+    uint16_t *nr = b->kvq8 ? b->dsa_kraw[kvi] : NULL;
+    if (!nr) HIP(H.Malloc((void **)&nr, (size_t)(b->kvq8 ? IE_QSA_RAW_ROWS : ncap) * 128u * sizeof(uint16_t)));
     if (b->dsa_i8) {
       int8_t *nq = NULL;
       float *ns = NULL;
       HIP(H.Malloc((void **)&nq, (size_t)(ncap / 4u + 1u) * 128u * sizeof(int8_t)));
       HIP(H.Malloc((void **)&ns, (size_t)(ncap / 4u + 1u) * sizeof(float)));
       if (old_cap > 0u) {
-        HIP(H.MemcpyAsync(nr, b->dsa_kraw[kvi], (size_t)old_cap * 128u * sizeof(uint16_t), hipMemcpyDeviceToDevice, cur_stream));
+        if (!b->kvq8) HIP(H.MemcpyAsync(nr, b->dsa_kraw[kvi], (size_t)old_cap * 128u * sizeof(uint16_t), hipMemcpyDeviceToDevice, cur_stream));
         HIP(H.MemcpyAsync(nq, b->dsa_kpool_q[kvi], (size_t)(old_cap / 4u) * 128u * sizeof(int8_t), hipMemcpyDeviceToDevice, cur_stream));
         HIP(H.MemcpyAsync(ns, b->dsa_kpool_s[kvi], (size_t)(old_cap / 4u) * sizeof(float), hipMemcpyDeviceToDevice, cur_stream));
       }
       if (b->dsa_kraw[kvi]) {
         HIP(H.StreamSynchronize(cur_stream));
-        H.Free(b->dsa_kraw[kvi]);
+        if (!b->kvq8) H.Free(b->dsa_kraw[kvi]);
         H.Free(b->dsa_kpool_q[kvi]);
         H.Free(b->dsa_kpool_s[kvi]);
       }
@@ -6947,12 +7092,12 @@ static void dsa_ensure_pos(gpu_backend *b, u32 need) {
       uint16_t *np = NULL;
       HIP(H.Malloc((void **)&np, (size_t)(ncap / 4u + 1u) * 128u * sizeof(uint16_t)));
       if (old_cap > 0u) {
-        HIP(H.MemcpyAsync(nr, b->dsa_kraw[kvi], (size_t)old_cap * 128u * sizeof(uint16_t), hipMemcpyDeviceToDevice, cur_stream));
+        if (!b->kvq8) HIP(H.MemcpyAsync(nr, b->dsa_kraw[kvi], (size_t)old_cap * 128u * sizeof(uint16_t), hipMemcpyDeviceToDevice, cur_stream));
         HIP(H.MemcpyAsync(np, b->dsa_kpool[kvi], (size_t)(old_cap / 4u) * 128u * sizeof(uint16_t), hipMemcpyDeviceToDevice, cur_stream));
       }
       if (b->dsa_kraw[kvi]) {
         HIP(H.StreamSynchronize(cur_stream));
-        H.Free(b->dsa_kraw[kvi]);
+        if (!b->kvq8) H.Free(b->dsa_kraw[kvi]);
         H.Free(b->dsa_kpool[kvi]);
       }
       b->dsa_kraw[kvi] = nr;
@@ -7061,7 +7206,7 @@ static size_t kv_shrink(gpu_backend *b, u32 keep) {
   const size_t na = b->m->n_kvl ? b->m->n_kvl : 1u;
   size_t freed = 0;
   for (size_t a = 0; a < na * 2u; a++) {
-    if (g->kv_len[a >> 1] < g->n_ctx) continue;
+    if ((a >> 1) < b->kv_host_layers || g->kv_len[a >> 1] < g->n_ctx) continue;
     char *base = (char *)(a & 1u ? b->vcl[a >> 1] : b->kcl[a >> 1]);
     for (size_t off = bytes; off < b->kv_mapped; off += b->kv_chunk) {
       void **h = &b->kv_h[a * b->kv_nchunk + off / b->kv_chunk];
@@ -7339,6 +7484,11 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
             void *args[] = {&A, &t0, &t1, &nb, &tok, &sc};
             launch(b, tm->kind == MAT_Q4 ? K_EMBED_Q4 : K_EMBED_Q8, 1, args);
           }
+        } else if (tm->kind == MAT_EMBED_BF16) {
+          u32 cols = tm->cols, os = 0;
+          void *nul = NULL;
+          void *args[] = {&A, &t0, &cols, &tok, &sc, &nul, &os};
+          launch(b, K_EMBED_BF16_QWEN4, (cols + 255u) / 256u, args);
         } else {
           u32 cols = tm->cols;
           void *args[] = {&A, &t0, &cols, &tok, &sc};
@@ -8698,6 +8848,28 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
           if (b->ink_iq3_flute && w->sub == 18u)
             ie_die("OP_GEMV_EXP: FLUTE IQ3_XXS repacked weights reached AoS fallback (T=%u)", T);
           u32 rows = w->rows, nb = w->nb, as = o->astr, bs = o->bstr, type = w->sub, q_bytes = (u32)ie_rawq_bytes(w);
+          IE_RSI_ENV(q4_moe, "IE_QWEN4_MOE", 1);
+          IE_RSI_ENV(q4_min, "IE_QWEN4_MOE_MIN", 96);
+          if (q4_moe && m->arch == ARCH_QWEN4 && type != GGML_Q2_K && !mk.rec && nb >= 8u && !(nb & 7u)) {
+            const int idx = raw_kernel(type) - K_GEMV_RAW_IQ2XXS;
+            const int slot = K_GEXP_SLOT_IQ2XXS + idx, gemm = K_GEMM_RQ_EXP_IQ2XXS + idx;
+            u32 K = o->nh, xs = as ? as : g->bufs[o->a].stride, xdiv = as ? 1u : K;
+            if (T > 1u && (g->bufs[o->b].stride != K * bs || (as && g->bufs[o->a].stride != K * as)))
+              ie_die("Qwen4 expert projection: invalid token strides");
+            if (b->k[slot] && (T == 1u || (int)T < q4_min)) {
+              u32 rst = g->bufs[o->c].stride;
+              void *ta[] = {&w1, &A, &B, &rows, &nb, &C, &rst, &K, &q_bytes, &xs, &bs, &xdiv};
+              launch_t(b, slot, gemv_groups(rows), T * K, ta);
+              break;
+            }
+            if (b->k[gemm] && T > 1u && (int)T >= q4_min && !(rows & 31u) && !getenv("IE_GEMM_RQ_EXP_NO")) {
+              u32 zero = 0u;
+              void *nul = NULL;
+              void *ta[] = {&w1, &A, &B, &rows, &nb, &b->ms_list, &b->ms_offs, &zero, &q_bytes, &xs, &bs, &xdiv, &nul, &zero};
+              launch_t(b, gemm, (rows + 127u) / 128u, m->n_exp, ta);
+              break;
+            }
+          }
           if (T > 1u) {
             if (g->bufs[o->b].rows && T > g->bufs[o->b].rows)
               ie_die("OP_GEMV_EXP: exp_gu capped to %u rows (T=%u) but fused IQ3+SITU R6 did not run", g->bufs[o->b].rows, T);
@@ -9863,6 +10035,23 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
         b->q16_ready_op = -1;
         const u32 kvi = m->arch == ARCH_INKLING2 ? o->kvi : m->l[o->layer].kvi;
         void *kc = kv_ptr(b, 0, kvi, 0), *vc = kv_ptr(b, 1, kvi, 0);
+        int staged_prefix = 0;
+        const int sparse_stage = kvi < b->kv_host_layers && !b->kv_hot && qwen4_kv_sparse(b, pos, T);
+        if (sparse_stage) {
+          if (b->kv_pending) qwen4_kv_wait(b);
+          b->kv_epoch = 0;
+          HIP(H.MemsetAsync(b->kv_tags, 0, (((size_t)pos + T + 127u) / 128u) * sizeof(u32), cur_stream));
+        } else if (kvi < b->kv_host_layers && !b->kv_hot && b->kv_stage[0] && T >= b->kv_stage_min && !b->tr_on) {
+          staged_prefix = (b->kv_pending == kvi + 1u);
+          b->kv_epoch = 0;
+          if (b->kv_pending) qwen4_kv_wait(b);
+          const size_t off = staged_prefix ? (size_t)pos * b->kvrowb : 0;
+          const size_t bytes = ((size_t)pos + T) * b->kvrowb - off;
+          HIP(H.MemcpyAsync((char *)b->kv_stage[0] + off, (char *)kc + off, bytes, hipMemcpyHostToDevice, cur_stream));
+          HIP(H.MemcpyAsync((char *)b->kv_stage[1] + off, (char *)vc + off, bytes, hipMemcpyHostToDevice, cur_stream));
+          kc = b->kv_stage[0];
+          vc = b->kv_stage[1];
+        }
         if (m->arch == ARCH_FLINT || m->arch == ARCH_RICURSIVE) { /* one token: window, ring, sinks (ie_attn_sw) */
           if (T > 1u) { /* a prompt chunk: ie_attn_fa_sw (window, ring, sinks), then the Q8 copy */
             u32 len = g->kv_len[kvi], win = o->win, qs = g->bufs[o->a].stride, os = g->bufs[o->b].stride;
@@ -9911,7 +10100,7 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
         if (b->dsa_on && o->layer >= 0 && m->l[o->layer].idx_kpool == 4u &&
             (b->dsa_i8 ? (b->dsa_kpool_q[kvi] != NULL) : (b->dsa_kpool[kvi] != NULL)) &&
             !(b->tr_on && o->layer == (int)m->n_layer) &&
-            !b->kvq8 && !b->kvq4 && !b->kvrot && !mk.rec && hd == 256u && nhd == nkv * 8u) {
+            !b->kvq4 && !b->kvrot && !mk.rec && hd == 256u && nhd == nkv * 8u) {
           const u32 n_pool_max = b->tr_on ? (pos >> 2) : ((pos + T) >> 2);
           const u32 dsa_min_pool = b->dsa_min_tok >> 2;
           if (n_pool_max > dsa_min_pool) {
@@ -9949,7 +10138,10 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
                 c0_start = dense_T;
               }
             }
-            const u32 c_step = b->dsa_tc_max;
+            IE_RSI_ENV(q4_cache, "IE_QWEN4_KV_CACHE", 1);
+            const int use_packed = !sparse_stage && q4_cache && b->kv_tags && kvi < b->kv_host_layers &&
+                !b->kv_hot && kc != b->kv_stage[0] && pos / 4u >= top_b && top_b <= 512u;
+            const u32 c_step = use_packed && b->dsa_tc_max > 16u ? 16u : b->dsa_tc_max;
             for (u32 c0 = c0_start; c0 < T; c0 += c_step) {
               u32 Tc = T - c0 < c_step ? T - c0 : c_step;
               u32 pos_c = b->tr_on ? pos : (pos + c0);
@@ -10092,8 +10284,28 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
                 if (max_sa_mem < 1u) max_sa_mem = 1u;
                 if (nsplit_a > max_sa_mem) nsplit_a = max_sa_mem;
                 if (b->dsa_tok_v2 || ucnt_fb) {
+                  void *pk = NULL, *pv = NULL;
+                  if (sparse_stage) {
+                    pk = b->kv_stage[0];
+                    pv = b->kv_stage[1];
+                    u32 nsel = Tc * tb_a;
+                    void *sa[] = {&kc, &vc, &pk, &pv, &b->dsa_sel, &b->kv_tags, &nsel};
+                    launch(b, K_QSA_SPARSE_Q8, (nsel + 255u) / 256u, sa);
+                  } else if (use_packed) {
+                    if (!b->kv_epoch || b->kv_epoch == UINT32_MAX) {
+                      HIP(H.MemsetAsync(b->kv_tags, 0, (size_t)b->kv_slots * b->kv_host_layers * sizeof(uint64_t), cur_stream));
+                      b->kv_epoch = 0;
+                    }
+                    u32 epoch = ++b->kv_epoch, first = 8192u + kvi * b->kv_slots;
+                    u32 slots = q4_cache == 2 ? 0u : b->kv_slots;
+                    uint64_t *tags = b->kv_tags + (size_t)kvi * b->kv_slots;
+                    pk = b->kv_stage[0];
+                    pv = b->kv_stage[1];
+                    void *ca[] = {&kc, &vc, &pk, &pv, &b->dsa_sel, &tags, &pos_c, &epoch, &first, &slots};
+                    launch(b, K_QSA_CACHE_Q8, Tc * tb_a, ca);
+                  }
                   void *da[] = {&Aq, &kc, &vc, &b->dsa_sel, &b->dsa_part, &Bq, &pos_c, &nhv, &nkvv, &Tc,
-                                &tb_a, &nsplit_a, &b->dsa_count, &Qq, &Gq, &gsv, &qsv, &osv, &oqsv, &gstv, &trp, &ucnt_fb};
+                                &tb_a, &nsplit_a, &b->dsa_count, &Qq, &Gq, &gsv, &qsv, &osv, &oqsv, &gstv, &trp, &ucnt_fb, &pk, &pv};
                   launch(b, K_ATTN_DSA_TOK_V2, Tc * nkv * nsplit_a, da);
                 } else {
                   void *da[] = {&Aq, &kc, &vc, &b->dsa_sel, &b->dsa_part, &Bq, &pos_c, &nhv, &nkvv, &Tc,
@@ -10102,6 +10314,7 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
                 }
               }
             }
+            if (staged_prefix) qwen4_kv_prefetch(b, kvi + 1u, pos);
             break;
           }
         }
@@ -16320,7 +16533,20 @@ static void run_ops(gpu_backend *b, uint32_t i0, uint32_t i1, const u32 *toks, u
   }
   u32 kv_need = kv_base + T;
   if (b->tr_on && pos + (u32)b->tr_tab[IE_TR_KEND] > kv_need) kv_need = pos + (u32)b->tr_tab[IE_TR_KEND];
+  if (b->kv_hot_stride && !b->kv_hot && !i0 && kv_need <= (b->kv_hot_stride - KV_SLACK) / 2u)
+    qwen4_kv_residency(b, 1, pos);
   kv_ensure(b, kv_need);
+  if (!i0 && b->kv_tags) {
+    if (pos < b->kv_tag_pos || !pos) b->kv_epoch = 0;
+    /* Complete blocks are immutable up to pos. A long uncommitted verify
+     * is split into several packs and must not leave speculative rows live. */
+    b->kv_tag_pos = T > 16u ? pos + T : pos;
+  }
+  if (!i0 && !b->kv_hot && b->kv_stage[0] && T >= b->kv_stage_min && !b->tr_on &&
+      b->dsa_on && pos >= b->dsa_min_tok && !getenv("IE_GEMV_NOBATCH")) {
+    IE_RSI_ENV(q4_prefetch, "IE_QWEN4_KV_PREFETCH", 1);
+    if (q4_prefetch && !qwen4_kv_sparse(b, pos, T)) qwen4_kv_prefetch(b, 0, pos);
+  }
   if (b->rope_otf && !b->tr_on && T > 0u) rope_ensure_range(b, pos, T);
   int lazy_in_1p = 0;
   if (b->lazy_mask) {
@@ -16415,7 +16641,8 @@ static void run_ops(gpu_backend *b, uint32_t i0, uint32_t i1, const u32 *toks, u
         (emb_ink || (b->k[K_EMBED_Q8_T] && b->ink_toks_dev && !mk.rec)) && !gdump_on()) {
       const op *oe = &g->ops[i];
       const mat *tm = oe->w ? oe->w : &b->m->tok;
-      if (tm->kind == MAT_Q8 && (!emb_ink || oe->escale <= 0.0f || oe->escale == 1.0f) && tm->nb > 0u) {
+      if ((tm->kind == MAT_Q8 && (!emb_ink || oe->escale <= 0.0f || oe->escale == 1.0f) && tm->nb > 0u) ||
+          (tm->kind == MAT_EMBED_BF16 && !mk.rec && b->ink_toks_dev && !nobatch)) {
         if (T > b->ink_toks_cap) {
           if (b->ink_toks_dev) H.Free(b->ink_toks_dev);
           HIP(H.Malloc((void **)&b->ink_toks_dev, (size_t)T * 4u));
@@ -16435,7 +16662,12 @@ static void run_ops(gpu_backend *b, uint32_t i0, uint32_t i1, const u32 *toks, u
         void *t0 = oe->w ? b->d[i].w0 : b->tok0, *t1 = oe->w ? b->d[i].w1 : b->tok1;
         void *out = b->arena + g->bufs[oe->a].off + oe->aoff;
         u32 nb = tm->nb, os = g->bufs[oe->a].stride, TT = T;
-        if (emb_ink) {
+        if (tm->kind == MAT_EMBED_BF16) {
+          u32 cols = tm->cols, unused = 0;
+          float sc = oe->escale > 0.0f ? oe->escale : 1.0f;
+          void *ea[] = {&out, &t0, &cols, &unused, &sc, &b->ink_toks_dev, &os};
+          launch_t(b, K_EMBED_BF16_QWEN4, (cols + 255u) / 256u, T, ea);
+        } else if (emb_ink) {
           void *ea[] = {&t0, &t1, &b->ink_toks_dev, &out, &nb, &os, &TT};
           launch_t(b, K_INK_EMBED_Q8_BATCH_R2, (nb + 7u) / 8u, T, ea);
         } else {
@@ -16780,6 +17012,7 @@ static void run_ops(gpu_backend *b, uint32_t i0, uint32_t i1, const u32 *toks, u
     hs_after(b, (u32)b->hs_pending);
     b->hs_pending = -1;
   }
+  if (b->kv_pending) qwen4_kv_wait(b);
   if (b->pf_state == 1 && T == 1u && i1 >= g->n_main) pf_finish(b);
 }
 
@@ -18708,6 +18941,7 @@ static void snap_async_shutdown(gpu_backend *b) { (void)b; }
 #endif
 static void gpu_snap(backend *bk, int save, int k, int hbuf, uint32_t pos) {
   gpu_backend *b = (gpu_backend *)bk;
+  if (!save) b->kv_epoch = 0;
   gpu_kv_io_sync(bk);
   ds_ctx_drain(b);
   snap_async_join(b);
@@ -18786,7 +19020,7 @@ static void gpu_snap(backend *bk, int save, int k, int hbuf, uint32_t pos) {
         }
       }
       if (ntail && b->snap_dsa_kraw[k]) {
-        const u32 base_row = pos - ntail;
+        const u32 base_row = b->kvq8 ? ie_qsa_raw_row(pos - ntail) : pos - ntail;
         const size_t tb = (size_t)ntail * 128u * sizeof(uint16_t);
         for (u32 i = 0; i < nk_d; i++) {
           if (!b->dsa_wqk[i] || !b->dsa_kraw[i] || base_row + ntail > b->dsa_cap) continue;
@@ -18795,7 +19029,7 @@ static void gpu_snap(backend *bk, int save, int k, int hbuf, uint32_t pos) {
         }
       }
     } else if (ntail && b->snap_dsa_pos[k] == pos && b->snap_dsa_kraw[k]) {
-      const u32 base_row = pos - ntail;
+      const u32 base_row = b->kvq8 ? ie_qsa_raw_row(pos - ntail) : pos - ntail;
       const size_t tb = (size_t)ntail * 128u * sizeof(uint16_t);
       dsa_ensure_pos(b, pos);
       for (u32 i = 0; i < nk_d; i++) {
@@ -19410,6 +19644,7 @@ static int gpu_kv_ephem_copy(backend *bk, int save, uint32_t pos) {
 
 static void gpu_synth_kv_seed(backend *bk, uint32_t synth_pos) {
   gpu_backend *b = (gpu_backend *)bk;
+  b->kv_epoch = 0;
   const graph *g = b->g;
   const model *m = b->m;
   if (!synth_pos) return;
@@ -19444,14 +19679,14 @@ static void gpu_synth_kv_seed(backend *bk, uint32_t synth_pos) {
           u32 mode = (is_glob && b->ink_glob_kv_mode == 2) ? 0u : 1u;
           u32 wg = (u32)((nb + 8191ull) / 8192ull);
           u32 sd0 = i * 2u + 1u, sd1 = i * 2u + 2u;
-          void *dk = b->kcl[i], *dv = b->vcl[i];
+          void *dk = kv_ptr(b, 0, i, 0), *dv = kv_ptr(b, 1, i, 0);
           void *ak[] = {&dk, &nb, &mode, &sd0};
           void *av[] = {&dv, &nb, &mode, &sd1};
           launch(b, K_INK_KV_SYNTH_FILL_R15, wg, ak);
           launch(b, K_INK_KV_SYNTH_FILL_R15, wg, av);
         } else {
-          HIP(H.MemsetAsync(b->kcl[i], fill_byte, len, cur_stream));
-          HIP(H.MemsetAsync(b->vcl[i], fill_byte, len, cur_stream));
+          HIP(H.MemsetAsync(kv_ptr(b, 0, i, 0), fill_byte, len, cur_stream));
+          HIP(H.MemsetAsync(kv_ptr(b, 1, i, 0), fill_byte, len, cur_stream));
         }
         if (is_glob) glob_b += 2u * len;
         else swa_b += 2u * len;
@@ -19512,7 +19747,7 @@ static void gpu_synth_kv_seed(backend *bk, uint32_t synth_pos) {
   if (b->dsa_on) {
     dsa_ensure_pos(b, need);
     const u32 nk = m->n_kvl ? m->n_kvl : 1u;
-    const size_t raw_b = (size_t)synth_pos * 128u * sizeof(uint16_t);
+    const size_t raw_b = (size_t)(b->kvq8 ? IE_QSA_RAW_ROWS : synth_pos) * 128u * sizeof(uint16_t);
     const size_t n_pb = (size_t)(synth_pos >> 2);
     const size_t pool_b = n_pb * 128u * (b->dsa_i8 ? sizeof(int8_t) : sizeof(uint16_t));
     const size_t pool_sb = n_pb * sizeof(float);
@@ -19900,7 +20135,9 @@ static void gpu_accept_tree(backend *bk, const uint8_t *path, uint32_t k) {
           const size_t lrb = kv_layer_rowb(b, L->kvi);
           for (int v = 0; v < 2; v++) CL(kv_ptr(b, v, L->kvi, (pos + f) % kl), kv_ptr(b, v, L->kvi, (pos + i) % kl), lrb);
           if (b->dsa_on && L->idx_kpool == 4u && b->dsa_kraw[L->kvi]) {
-            CL(b->dsa_kraw[L->kvi] + (size_t)(pos + f) * 128u, b->dsa_kraw[L->kvi] + (size_t)(pos + i) * 128u, 128u * sizeof(uint16_t));
+            const u32 dst_row = b->kvq8 ? ie_qsa_raw_row(pos + f) : pos + f;
+            const u32 src_row = b->kvq8 ? ie_qsa_raw_row(pos + i) : pos + i;
+            CL(b->dsa_kraw[L->kvi] + (size_t)dst_row * 128u, b->dsa_kraw[L->kvi] + (size_t)src_row * 128u, 128u * sizeof(uint16_t));
           }
         }
       }
@@ -20257,6 +20494,7 @@ static int op_kernel(const gpu_backend *b, const op *o) {
   switch (o->kind) {
     case OP_EMBED: {
       const mat *tm = o->w ? o->w : &m->tok;
+      if (tm->kind == MAT_EMBED_BF16) return K_EMBED_BF16_QWEN4;
       return tm->kind == MAT_Q4 ? K_EMBED_Q4 : tm->kind == MAT_Q8 ? K_EMBED_Q8 : K_EMBED_F32;
     }
     case OP_QKN_ROPE_KV: return K_QKN_ROPE_KV;
@@ -20750,10 +20988,19 @@ static void gpu_close(backend *bk) {
     if (b->ds.p_w1) H.Free(b->ds.p_w0), H.Free(b->ds.p_w1), H.Free(b->ds.base), H.Free(b->ds.hq);
     if (b->ds.zero) H.Free(b->ds.zero);
   }
+  if (b->kv_copy) {
+    H.EventDestroy(b->kv_reuse);
+    H.EventDestroy(b->kv_ready);
+    if (H.StreamDestroy) H.StreamDestroy(b->kv_copy);
+  }
+  for (u32 i = 0; i < b->kv_host_layers; i++) {
+    H.HostFree(b->kcl[i]);
+    H.HostFree(b->vcl[i]);
+  }
   if (b->kv_grow == 1) {
     const size_t na = b->m->n_kvl ? b->m->n_kvl : 1u;
     for (size_t a = 0; a < na * 2u; a++) {
-      if (b->g->kv_len[a >> 1] < b->g->n_ctx) continue;
+      if ((a >> 1) < b->kv_host_layers || b->g->kv_len[a >> 1] < b->g->n_ctx) continue;
       char *base = (char *)(a & 1u ? b->vcl[a >> 1] : b->kcl[a >> 1]);
       for (size_t off = 0; off < b->kv_mapped; off += b->kv_chunk) {
         H.MemUnmap(base + off, b->kv_chunk);

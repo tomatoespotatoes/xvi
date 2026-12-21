@@ -376,11 +376,47 @@ static void ple_rows(const model *m, const uint32_t *toks, uint32_t p, uint64_t 
   }
 }
 
+#ifdef _WIN32
+/* The second shard is a multi-GB mapping, with up to 32 independent hashed
+ * lookups per token. Ask Windows to page in a batch of actual rows, keeping
+ * the working set proportional to the prompt. The call is only a hint. */
+static void ple_prefetch_win(const model *m, const uint32_t *toks, uint32_t pos, uint32_t T) {
+  typedef struct { void *addr; SIZE_T bytes; } row_range;
+  typedef BOOL (WINAPI *prefetch_fn)(HANDLE, ULONG_PTR, row_range *, ULONG);
+  static prefetch_fn prefetch;
+  static int init;
+  if (T < 16u) return;
+  if (!init) {
+    const char *e = getenv("IE_PLE_PREFETCH");
+    if (!e || atoi(e)) prefetch = (prefetch_fn)dlsym(GetModuleHandleA("kernel32.dll"), "PrefetchVirtualMemory");
+    init = 1;
+  }
+  if (!prefetch) return;
+  row_range batch[1024];
+  uint32_t n = 0;
+  for (uint32_t t = 0; t < T; t++) {
+    uint64_t rows[32];
+    ple_rows(m, toks, pos + t, rows);
+    for (uint32_t h = 0; h < m->ple_n_heads; h++) {
+      batch[n].addr = (void *)(m->ple_data + rows[h] * m->ple_row_bytes);
+      batch[n++].bytes = m->ple_row_bytes;
+      if (n == 1024u) {
+        prefetch(GetCurrentProcess(), n, batch, 0);
+        n = 0;
+      }
+    }
+  }
+  if (n) prefetch(GetCurrentProcess(), n, batch, 0);
+}
+#endif
+
 void model_ple_gather(const model *m, const uint32_t *toks, uint32_t pos, uint32_t T, float *out, uint32_t out_stride_f) {
   if (!m->n_ple || !m->ple_data) return;
   const uint32_t hd = m->ple_hd, nh = m->ple_n_heads, rb = m->ple_row_bytes;
   uint64_t rows[32];
-#ifndef _WIN32
+#ifdef _WIN32
+  ple_prefetch_win(m, toks, pos, T);
+#else
   /* The table (tens of GB) stays in the mmapped file and the rows of a prompt are random, so most are not in the page
    * cache: read one by one, each page fault waits for its own disk read (a 1024-token prompt waited ~4 s for ~8000
    * faults). Ask for every page of the chunk first, so the reads run in parallel while the loop below dequantizes. */
@@ -2095,8 +2131,21 @@ void model_load_lora(model *m, gguf_file *g, const gguf_file *adapter) {
   const gguf_tensor *te = need_tensor(g, "token_embd.weight");
   m->vocab = (uint32_t)te->ne[1];
   uint64_t wb = 0;
-  /* qwen35, flint, ricursive, inkling2, qwen4: a Q8_0 embedding stays Q8_0 */
-  load_mat(&m->tok, g, "token_embd.weight", m->vocab, m->dim, &wb, q35 || fl || ric || ink || q4);
+  /* Only the untied, untransformed input table can take this path. Keeping
+   * the GGUF representation saves a GiB of pinned RAM on Qwen4-35B. */
+  const char *ebf = getenv("IE_QWEN4_EMBED_BF16");
+  if (q4 && ie_mat_sink && ebf && atoi(ebf) && !emb_had && te->type == GGML_BF16 &&
+      gguf_tensor_find(g, "output.weight") && te->ne[0] == m->dim && te->ne[2] == 1u && te->ne[3] == 1u) {
+    m->tok.kind = MAT_EMBED_BF16;
+    m->tok.rows = m->vocab;
+    m->tok.cols = m->dim;
+    wb = (uint64_t)m->dim * m->vocab * sizeof(uint16_t);
+    m->tok.qs = ie_alloc((size_t)wb);
+    memcpy(m->tok.qs, te->data, (size_t)wb);
+    tref_add("token_embd.weight", &m->tok, NULL, te, m->vocab, m->dim, 1, 1, q4_as_q8);
+  } else {
+    load_mat(&m->tok, g, "token_embd.weight", m->vocab, m->dim, &wb, q35 || fl || ric || ink || q4);
+  }
   /* an untied embedding is read one row per token: it can stay in host
    * memory (IE_EMBED_HOST=0: in VRAM); a tied one is also the output matrix */
   const char *eh = getenv("IE_EMBED_HOST");
@@ -3364,6 +3413,10 @@ void model_make_draft_head(model *m, gguf_file *g) {
       fprintf(stderr, "mtp: draft vocabulary: %u of %u tokens (special + BPE core + ASCII/code shortlist)\n", n, m->vocab);
     }
   }
+  /* Qwen4 with DFlash alone needs the row map and its length here.
+   * model_make_df_head reads output.weight directly. There is no MTP
+   * graph to consume a second copy of the shortlist weights. */
+  if (m->arch == ARCH_QWEN4 && !m->has_mtp) return;
   if ((want_q == 1 || want_q == 2) && (w->rows == 0u || w->nb < 8u || w->nb % 8u != 0u)) want_q = 4;
   if (want_q == 12 && (w->rows == 0u || !ie_q4k_sizes_ok(w->rows, w->nb))) want_q = 4;
   if ((want_q == 4 && !ie_sizes_ok(w->rows, w->nb)) || (want_q == 8 && !ie_q8_sizes_ok(w->rows, w->nb))) {

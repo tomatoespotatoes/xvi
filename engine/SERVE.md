@@ -6,7 +6,7 @@
 
 From the repository root, `.\rafer-rdna4.cmd muse -Open` or `.\rafer-rdna4.cmd qwen -Open` starts the server on loopback. The launcher sets `IE_WEBUI` to the absolute path of `engine/web/index.html`. When set, `GET /` serves that single local file. The UI uses the same origin for all requests and requires no second process. `GET /v1/models` also reports `context_length`, `chunk_size` and `draft_tokens`.
 
-Muse uses the text chat template for system, user and assistant messages. Its default is a direct answer. Set `chat_template_kwargs.enable_thinking` to true with `reasoning_effort` set to `low`, `medium` or `high` to enable reasoning. The API separates `reasoning_content` and `content`. The chat page shows a thinking indicator and displays the answer. Muse accepts image inputs (`image_url` content parts and browser image attachments) when `models\mmproj-Muse-Glimmer-1.5-30B-Uncensored-F16.gguf` is loaded; Qwen4 uses `models\mmproj-Qwen4-35B-A3B-F16.gguf` the same way. Tool calls are not supported and return HTTP 400. For either profile, streaming clients can opt into completed prefill counts and interval rates with `stream_options.include_progress` set to true. The resulting chunks have an empty `choices` array and a `prefill` object. See the [Muse guide](../docs/muse-rdna4.md) and [Qwen4 guide](../docs/qwen4-rdna4.md) for examples and memory settings.
+Muse uses the chat template in its model file (system, user, assistant, tool and images). Its default is a direct answer. Set `chat_template_kwargs.enable_thinking` to true with `reasoning_effort` set to `low`, `medium` or `high` to enable reasoning. The API separates `reasoning_content` and `content`. The chat page shows a thinking indicator and displays the answer. Muse accepts image inputs (`image_url` content parts and browser image attachments) when `models\mmproj-Muse-Glimmer-1.5-30B-Uncensored-F16.gguf` is loaded; Qwen4 uses `models\mmproj-Qwen4-35B-A3B-F16.gguf` the same way. Both models support OpenAI-style `tools` and return `tool_calls` (Muse uses the template's ATEM `<atem:function_calls>` recipient format internally and converts to standard `tool_calls` for the API). For either profile, streaming clients can opt into completed prefill counts and interval rates with `stream_options.include_progress` set to true. The resulting chunks have an empty `choices` array and a `prefill` object. See the [Muse guide](../docs/muse-rdna4.md) and [Qwen4 guide](../docs/qwen4-rdna4.md) for examples and memory settings.
 
 ## Terms
 
@@ -127,16 +127,16 @@ The template code is in `src/chat.c`. `build/chat_render request.json` prints th
 
 Term: a **tool call** is when the model does not answer directly but asks the client to run a function and send the result back to the model.
 
-1. When the request has `tools`, the server writes the tool definitions into the leading system message according to the template. Each tool is written as one line of JSON, in the same format as Python's `json.dumps(ensure_ascii=False)`.
-2. The model calls a tool in its own format: `<tool_call>\n<function=name>\n<parameter=param>\nvalue\n</parameter>\n</function>\n</tool_call>`.
-3. The server looks for `<tool_call>` only after the reasoning (`</think>`). Once it finds one, the text after it is no longer sent as content; at the end it is converted into OpenAI `tool_calls`, and `finish_reason` is `tool_calls`. When streaming, `tool_calls` is sent at once in the last chunk.
+1. When the request has `tools`, the server writes the tool definitions into the leading system message according to the template. For Qwen4 each tool is written as one line of JSON in the template format; for Muse the template's ATEM instructions, metadata, JSON-Schema lines, examples and valid recipients are rendered.
+2. Qwen4 calls a tool as `<tool_call>\n<function=name>\n<parameter=param>\nvalue\n</parameter>\n</function>\n</tool_call>`. Muse calls a tool in its recipient message as `<atem:function_calls>\n<atem:invoke name="name">\n<atem:parameter name="param">value</atem:parameter>\n</atem:invoke>\n</atem:function_calls>` (the model may emit the block in a self/commentary message or a tool-recipient message; the server extracts any closed ATEM block).
+3. The server converts calls into OpenAI `tool_calls`, sets `finish_reason` to `tool_calls`, and removes the call body from `content`/`reasoning_content`. When streaming, the completed `tool_calls` are sent in the final tool delta before the finish chunk; Muse tool requests buffer each recipient body until its end marker so partial ATEM markup is never streamed as text.
 4. Parameter values are converted according to the tool's JSON Schema: `string` type stays a string; for `integer`, `number`, `boolean`, `object` and `array` types, a value that is valid JSON is converted to the matching JSON value.
-5. The assistant `tool_calls` in the history (`arguments` is a JSON string) and the results with the `tool` role are written back into the prompt according to the template.
-6. If a `<tool_call>` block is incomplete (for example `max_tokens` was reached), the server returns it as plain text.
+5. The assistant `tool_calls` in the history (`arguments` is a JSON string) and the results with the `tool` role are written back into the prompt according to the template. Muse renders assistant calls as `to=<name>` ATEM messages and tool results as `<|start|>tool <name>...<tool_output name="name">...</tool_output>` messages.
+6. If a call block is incomplete (for example `max_tokens` was reached), the server does not emit `tool_calls` and returns the text normally.
 
-This is the Qwen format. Muse Glimmer 1.5 does not define a tool-call template in its model file; requests with `tools` are rejected by the Muse profile.
+Both Qwen4 and Muse Glimmer 1.5 support OpenAI-style tool calling. `python scripts/check_rafer.py --port PORT` exercises the tool path on either loaded model.
 
-To use tools in Open WebUI: Admin Panel → Settings → Models → edit Qwen3.8 27B → Advanced Params → set Function Calling to "Native".
+To use tools in Open WebUI: Admin Panel → Settings → Models → edit the Qwen4 or Muse model → Advanced Params → set Function Calling to "Native".
 
 Example:
 

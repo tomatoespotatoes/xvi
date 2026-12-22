@@ -356,12 +356,304 @@ static int muse_text(sbuf *out, const jval *value) {
   return 1;
 }
 
+/* Muse markup escaping: attribute values (esc_attr) and plain data. */
+static void muse_attr(sbuf *b, const char *s, size_t n) {
+  for (size_t i = 0; i < n; i++) {
+    const unsigned char c = (unsigned char)s[i];
+    if (c == '&') sb_puts(b, "&amp;");
+    else if (c == '"') sb_puts(b, "&quot;");
+    else if (c == '\'') sb_puts(b, "&#39;");
+    else if (c == '<') sb_puts(b, "&lt;");
+    else if (c == '>') sb_puts(b, "&gt;");
+    else if (c == '\r' || c == '\n') sb_add(b, " ", 1);
+    else sb_add(b, (const char *)&c, 1);
+  }
+}
+static void muse_unescape(sbuf *b, const char *s, size_t n) {
+  for (size_t i = 0; i < n;) {
+    if (s[i] == '&') {
+      if (i + 5 <= n && !memcmp(s + i, "&amp;", 5)) { sb_add(b, "&", 1); i += 5; continue; }
+      if (i + 4 <= n && !memcmp(s + i, "&lt;", 4)) { sb_add(b, "<", 1); i += 4; continue; }
+      if (i + 4 <= n && !memcmp(s + i, "&gt;", 4)) { sb_add(b, ">", 1); i += 4; continue; }
+      if (i + 6 <= n && !memcmp(s + i, "&quot;", 6)) { sb_add(b, "\"", 1); i += 6; continue; }
+      if (i + 5 <= n && !memcmp(s + i, "&#39;", 5)) { sb_add(b, "'", 1); i += 5; continue; }
+    }
+    sb_add(b, s + i, 1), i++;
+  }
+}
+static void muse_json_esc(sbuf *b, const jval *v) {
+  sbuf t = {0};
+  py_json(&t, v);
+  muse_append_escaped(b, t.p, t.n);
+  sb_free(&t);
+}
+static void muse_seg_text(chat_prompt *p, const char *s, size_t n) {
+  if (!n) return;
+  const size_t off = p->text.n;
+  muse_append_escaped(&p->text, s, n);
+  if (p->text.n > off) seg_push(p, SEG_TEXT, off, p->text.n - off);
+}
+static int muse_fn_line(sbuf *b, const char *name, size_t nn, const jval *fn) {
+  const jval *desc = json_get(fn, "description");
+  const jval *par = json_get(fn, "parameters");
+  sb_puts(b, "\n{\"name\": ");
+  sbuf tmp = {0};
+  sb_add(&tmp, "\"", 1);
+  /* JSON-escape the tool name */
+  for (size_t i = 0; i < nn; i++) {
+    const unsigned char c = (unsigned char)name[i];
+    if (c == '"') sb_puts(&tmp, "\\\"");
+    else if (c == '\\') sb_puts(&tmp, "\\\\");
+    else if (c == '\n') sb_puts(&tmp, "\\n");
+    else if (c < 0x20) sb_printf(&tmp, "\\u%04x", (unsigned)c);
+    else sb_add(&tmp, (const char *)&c, 1);
+  }
+  sb_add(&tmp, "\"", 1);
+  muse_append_escaped(b, tmp.p, tmp.n);
+  sb_free(&tmp);
+  sb_puts(b, ", \"description\": ");
+  if (desc && desc->t == J_STR) muse_json_esc(b, desc);
+  else sb_puts(b, "\"\"");
+  sb_puts(b, ", \"parameters\": ");
+  if (!par || par->t == J_NULL || (par->t == J_OBJ && !par->kid)) {
+    sb_puts(b, "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}");
+  } else {
+    sbuf ps = {0};
+    py_json(&ps, par);
+    const int has_ap = strstr(ps.p, "\"additionalProperties\"") != NULL;
+    muse_append_escaped(b, ps.p, has_ap ? ps.n : ps.n - 1);
+    if (!has_ap) sb_puts(b, ", \"additionalProperties\": false}");
+    sb_free(&ps);
+  }
+  sb_puts(b, "}");
+  return 1;
+}
+static int muse_tool_name_cmp(const void *a, const void *b) {
+  return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+/* Collect function names for the valid-recipient list; returns count. Names are owned by the request tree. */
+static size_t muse_tool_names(const jval *tools, const char **out, size_t cap, const char **ns_out, size_t ns_cap, size_t *n_ns) {
+  size_t n = 0, nn = 0;
+  for (const jval *t = (tools && tools->t == J_ARR ? tools->kid : tools); t && t->t == J_OBJ; t = t->next) {
+    const jval *ty = json_get(t, "type");
+    if (ty && ty->t == J_STR && !strcmp(ty->str, "namespace")) {
+      const jval *nm = json_get(t, "name");
+      if (nm && nm->t == J_STR && nn < ns_cap) ns_out[nn++] = nm->str;
+      continue;
+    }
+    const jval *f = json_get(t, "function");
+    const jval *fn = f && f->t == J_OBJ ? f : t;
+    const jval *nm = json_get(fn, "name");
+    if (nm && nm->t == J_STR && n < cap) {
+      int seen = 0;
+      for (size_t i = 0; i < n; i++) if (!strcmp(out[i], nm->str)) { seen = 1; break; }
+      if (!seen) out[n++] = nm->str;
+    }
+  }
+  *n_ns = nn;
+  return n;
+}
+static int muse_tool_defs(sbuf *b, const jval *tools) {
+  sb_puts(b,
+          "In this environment you have access to a set of tools you can use to answer the user's question.\n\n"
+          "You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n"
+          "<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n"
+          "<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n"
+          "</atem:invoke>\n</atem:function_calls>\n\n"
+          "String and scalar parameters should be specified as is, while lists and objects should use JSON format. "
+          "Note that spaces for string values are not stripped. The output is not expected to be valid XML and is "
+          "parsed with regular expressions.\n"
+          "Here are the functions available in JSONSchema format:\n// Tool metadata");
+  int loose = 0;
+  sbuf fns = {0};
+  for (const jval *t = (tools && tools->t == J_ARR ? tools->kid : tools); t && t->t == J_OBJ; t = t->next) {
+    const jval *ty = json_get(t, "type");
+    if (ty && ty->t == J_STR && !strcmp(ty->str, "namespace")) {
+      const jval *nm = json_get(t, "name"), *ds = json_get(t, "description");
+      sb_puts(b, "\n{\"name\": ");
+      const jval *tmp = nm && nm->t == J_STR ? nm : NULL;
+      if (tmp) { sbuf q = {0}; py_json(&q, tmp); muse_append_escaped(b, q.p, q.n); sb_free(&q); }
+      else sb_puts(b, "\"\"");
+      sb_puts(b, ", \"description\": ");
+      if (ds && ds->t == J_STR) { sbuf q = {0}; py_json(&q, ds); muse_append_escaped(b, q.p, q.n); sb_free(&q); }
+      else sb_puts(b, "\"\"");
+      sb_puts(b, "}");
+      const jval *members = json_get(t, "tools");
+      if (members && members->t == J_ARR)
+        for (const jval *m = members->kid; m; m = m->next) {
+          if (m->t != J_OBJ) continue;
+          const jval *f = json_get(m, "function");
+          const jval *fmt = f && f->t == J_OBJ ? f : m;
+          const jval *mn = json_get(fmt, "name");
+          if (mn && mn->t == J_STR && nm && nm->t == J_STR) {
+            sbuf full = {0};
+            sb_add(&full, nm->str, nm->slen);
+            sb_add(&full, ".", 1);
+            sb_add(&full, mn->str, mn->slen);
+            muse_fn_line(&fns, full.p, full.n, fmt);
+            sb_free(&full);
+          }
+        }
+      continue;
+    }
+    const jval *f = json_get(t, "function");
+    const jval *fn = f && f->t == J_OBJ ? f : t;
+    const jval *nm = json_get(fn, "name");
+    if (!nm || nm->t != J_STR) { sb_free(&fns); return 0; }
+    if (!loose) { sb_puts(b, "\n{\"name\": \"\", \"description\": \"\"}"); loose = 1; }
+    muse_fn_line(&fns, nm->str, nm->slen, fn);
+  }
+  sb_puts(b, "\n// Function schemas");
+  sb_add(b, fns.p, fns.n);
+  sb_free(&fns);
+  sb_puts(b,
+          "\n\nHere are examples of how to call functions in the tool set. To make parallel tool calls, emit each "
+          "call as its own message (one tool call per message) in consecutive messages, as shown below:\n"
+          "(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` "
+          "rather than `example_tool_name_1.example_function_name_1`)\n\n"
+          "to=example_tool_name_1.example_function_name_1\n\n"
+          "<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n"
+          "<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n"
+          "</atem:invoke>\n</atem:function_calls>\n\n"
+          "to=example_tool_name_2.example_function_name_2\n\n"
+          "<atem:function_calls>\n<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n"
+          "<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\n"
+          "that can span\n\"multiple\" lines\n</atem:parameter>\n"
+          "<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n"
+          "</atem:invoke>\n</atem:function_calls>\n\n"
+          "Tool Use Constraints:\n"
+          "You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them "
+          "across separate messages in the same assistant turn, one per message.");
+  return 1;
+}
+static void muse_valid_recipients(sbuf *b, const jval *tools) {
+  sb_puts(b, "Use the appropriate recipient for each message:\n\n"
+             "- \"self\": private reasoning and tool planning.\n"
+             "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n");
+  if (tools) sb_puts(b, "- \"tool\" or \"[tool name]\": the name of the tool to call.\n");
+  sb_puts(b, "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\"");
+  if (tools) {
+    const char *names[128], *ns[32];
+    size_t nn = 0;
+    const size_t n = muse_tool_names(tools, names, 128, ns, 32, &nn);
+    qsort(names, n, sizeof names[0], muse_tool_name_cmp);
+    const char *first = NULL;
+    for (const jval *t = (tools && tools->t == J_ARR ? tools->kid : tools); t && t->t == J_OBJ; t = t->next) {
+      const jval *ty = json_get(t, "type");
+      if (ty && ty->t == J_STR && !strcmp(ty->str, "namespace")) continue;
+      const jval *f = json_get(t, "function");
+      const jval *fn = f && f->t == J_OBJ ? f : t;
+      const jval *nm = json_get(fn, "name");
+      if (nm && nm->t == J_STR) { first = nm->str; break; }
+    }
+    if (first) {
+      sb_puts(b, ", \"[func_name] (e.g., ");
+      muse_append_escaped(b, first, strlen(first));
+      sb_puts(b, ")\"");
+    }
+    for (size_t i = 0; i < nn; i++) {
+      sb_puts(b, ", \"");
+      muse_append_escaped(b, ns[i], strlen(ns[i]));
+      sb_puts(b, ".*\"");
+    }
+    for (size_t i = 0; i < n; i++) {
+      sb_puts(b, ", \"");
+      muse_attr(b, names[i], strlen(names[i]));
+      sb_puts(b, "\"");
+    }
+  }
+  sb_puts(b, ", \"user\".");
+}
+static int muse_has_recipient(const jval *tools, const char *name, size_t nn) {
+  if (!tools) return 0;
+  for (const jval *t = (tools && tools->t == J_ARR ? tools->kid : tools); t && t->t == J_OBJ; t = t->next) {
+    const jval *ty = json_get(t, "type");
+    if (ty && ty->t == J_STR && !strcmp(ty->str, "namespace")) {
+      const jval *nm = json_get(t, "name");
+      if (nm && nm->t == J_STR && nm->slen == nn && !memcmp(nm->str, name, nn)) return 1;
+      const jval *ms = json_get(t, "tools");
+      if (ms && ms->t == J_ARR && nm && nm->t == J_STR)
+        for (const jval *m = ms->kid; m; m = m->next) {
+          if (m->t != J_OBJ) continue;
+          const jval *f = json_get(m, "function");
+          const jval *fmt = f && f->t == J_OBJ ? f : m;
+          const jval *mn = json_get(fmt, "name");
+          if (mn && mn->t == J_STR && mn->slen + nm->slen + 1 == nn && !memcmp(name, nm->str, nm->slen) &&
+              name[nm->slen] == '.' && !memcmp(name + nm->slen + 1, mn->str, mn->slen))
+            return 1;
+        }
+      continue;
+    }
+    const jval *f = json_get(t, "function");
+    const jval *fn = f && f->t == J_OBJ ? f : t;
+    const jval *nm = json_get(fn, "name");
+    if (nm && nm->t == J_STR && nm->slen == nn && !memcmp(nm->str, name, nn)) return 1;
+  }
+  return 0;
+}
+int chat_muse_is_tool(const jval *tools, const char *name, size_t nn) { return muse_has_recipient(tools, name, nn); }
+static int muse_render_call(sbuf *b, const jval *tc, char *err, size_t errn) {
+  const jval *f = json_get(tc, "function");
+  if (f) tc = f;
+  const jval *name = json_get(tc, "name"), *args = json_get(tc, "arguments");
+  if (!name || name->t != J_STR) { snprintf(err, errn, "a tool call has no function name"); return 0; }
+  jval *parsed = NULL;
+  if (args && args->t == J_STR && args->slen) {
+    char e2[128];
+    parsed = json_parse(args->str, args->slen, e2, sizeof e2);
+    if (!parsed || parsed->t != J_OBJ) {
+      json_free(parsed);
+      snprintf(err, errn, "the arguments of a tool call are not a JSON object");
+      return 0;
+    }
+    args = parsed;
+  }
+  sb_puts(b, "<atem:function_calls>\n<atem:invoke name=\"");
+  muse_attr(b, name->str, name->slen);
+  sb_puts(b, "\">\n");
+  if (args && args->t == J_OBJ)
+    for (const jval *a = args->kid; a; a = a->next) {
+      sb_puts(b, "<atem:parameter name=\"");
+      muse_attr(b, a->key, strlen(a->key));
+      sb_puts(b, "\">");
+      if (a->t == J_STR) muse_append_escaped(b, a->str, a->slen);
+      else py_json(b, a);
+      sb_puts(b, "</atem:parameter>\n");
+    }
+  sb_puts(b, "</atem:invoke>\n</atem:function_calls>");
+  json_free(parsed);
+  return 1;
+}
+static int muse_tool_msg_name(const jval *messages, const jval *m, const char **name, size_t *nn, sbuf *tmp) {
+  const jval *nm = json_get(m, "name");
+  if (nm && nm->t == J_STR && nm->slen) { *name = nm->str; *nn = nm->slen; return 1; }
+  const jval *cid = json_get(m, "tool_call_id");
+  if (cid && cid->t == J_STR) {
+    for (const jval *x = messages; x; x = x->next) {
+      const jval *tcs = json_get(x, "tool_calls");
+      if (!tcs || tcs->t != J_ARR) continue;
+      for (const jval *tc = tcs->kid; tc; tc = tc->next) {
+        if (tc->t != J_OBJ) continue;
+        const jval *id = json_get(tc, "id");
+        if (!id || id->t != J_STR || id->slen != cid->slen || memcmp(id->str, cid->str, cid->slen)) continue;
+        const jval *f = json_get(tc, "function");
+        const jval *tn = json_get(f ? f : tc, "name");
+        if (tn && tn->t == J_STR) { *name = tn->str; *nn = tn->slen; return 1; }
+      }
+    }
+    *name = cid->str, *nn = cid->slen;
+    (void)tmp;
+    return 1;
+  }
+  return 0;
+}
 int chat_render_muse(const jval *messages, const jval *tools, int think, const char *effort, int allow_images,
                      chat_prompt *p, char *err, size_t errn) {
   memset(p, 0, sizeof *p);
-  if (tools) { snprintf(err, errn, "Muse currently supports text chat without tools"); return 0; }
-  const jval *m = messages && messages->t == J_ARR ? messages->kid : NULL;
-  if (!m) { snprintf(err, errn, "messages must be a non-empty array"); return 0; }
+  if (tools && (tools->t != J_ARR || !tools->kid)) tools = NULL;
+  const jval *first = messages && messages->t == J_ARR ? messages->kid : NULL;
+  if (!first) { snprintf(err, errn, "messages must be a non-empty array"); return 0; }
+  const jval *m = first;
   msg_imgs mi[1];
   memset(mi, 0, sizeof mi);
   const int strength = !think || !effort || !strcmp(effort, "low") || !strcmp(effort, "minimal") ? 8
@@ -378,7 +670,8 @@ int chat_render_muse(const jval *messages, const jval *tools, int think, const c
   sbuf *b = &p->text;
   sb_printf(b, "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs"
             "\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: %s.", date);
-  if (role_of(m) && !strcmp(role_of(m), "system")) {
+  const char *r0 = role_of(m);
+  if (r0 && !strcmp(r0, "system")) {
     sb_puts(b, "\n\n");
     memset(&mi[0], 0, sizeof mi[0]);
     if (!muse_prompt_content(p, json_get(m, "content"), &mi[0])) goto invalid;
@@ -386,35 +679,83 @@ int chat_render_muse(const jval *messages, const jval *tools, int think, const c
     memset(&mi[0], 0, sizeof mi[0]);
     m = m->next;
   }
+  if (tools) {
+    sb_puts(b, "\n\n");
+    if (!muse_tool_defs(b, tools)) goto invalid;
+  }
   sb_printf(b, "\n\nReasoning strength: %d.\n\n", strength);
-  sb_puts(b, "Use the appropriate recipient for each message:\n"
-             "\n"
-             "- \"self\": private reasoning and tool planning.\n"
-             "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n"
-             "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n"
-             "\n"
-             "# Valid recipients: \"self\", \"commentary\", \"user\"."
-             "<|eot|>");
+  muse_valid_recipients(b, tools);
+  sb_puts(b, "<|eot|>");
   int user = 0;
   for (; m; m = m->next) {
     const char *role = role_of(m);
-    if (!role || json_get(m, "tool_calls")) goto invalid;
+    if (!role) goto invalid;
+    const jval *tcs = json_get(m, "tool_calls");
     if (!strcmp(role, "assistant")) {
       const jval *reason = json_get(m, "reasoning_content");
+      if (!reason) reason = json_get(m, "reasoning");
       if (reason && reason->t == J_STR && reason->slen) {
         sb_puts(b, "<|start|>assistant to=self<|message|>");
-        if (!muse_text(b, reason)) goto invalid;
+        muse_append_escaped(b, reason->str, reason->slen);
         sb_puts(b, "<|eom|>");
       }
-      sb_puts(b, "<|start|>assistant to=user<|message|>");
-    } else if (!strcmp(role, "user") || !strcmp(role, "system")) {
-      if (!strcmp(role, "user")) user = 1;
-      sb_printf(b, "<|start|>%s<|message|>", role);
+      sbuf body = {0};
+      if (!content_of(json_get(m, "content"), &body)) { sb_free(&body); goto invalid; }
+      if (tcs && tcs->t == J_ARR && tcs->kid) {
+        if (body.n) {
+          sb_puts(b, "<|start|>assistant to=commentary<|message|>");
+          muse_append_escaped(b, body.p, body.n);
+          sb_puts(b, "<|eom|>");
+        }
+        const jval *nx = m->next;
+        const int same_next = nx && role_of(nx) && !strcmp(role_of(nx), "assistant");
+        for (const jval *tc = tcs->kid; tc; tc = tc->next) {
+          if (tc->t != J_OBJ) { sb_free(&body); goto invalid; }
+          const jval *f = json_get(tc, "function");
+          const jval *nm = json_get(f ? f : tc, "name");
+          if (!nm || nm->t != J_STR) { sb_free(&body); goto invalid; }
+          sb_puts(b, "<|start|>assistant to=");
+          muse_attr(b, nm->str, nm->slen);
+          sb_puts(b, "<|message|>");
+          if (!muse_render_call(b, tc, err, errn)) { sb_free(&body); goto invalid; }
+          sb_puts(b, tc->next ? "<|eom|>" : (same_next ? "<|eom|>" : "<|eot|>"));
+        }
+      } else {
+        sb_puts(b, "<|start|>assistant to=user<|message|>");
+        muse_append_escaped(b, body.p, body.n);
+        sb_puts(b, "<|eot|>");
+      }
+      sb_free(&body);
+    } else if (!strcmp(role, "user")) {
+      user = 1;
+      sb_puts(b, "<|start|>user<|message|>");
+      if (!muse_prompt_content(p, json_get(m, "content"), &mi[0])) goto invalid;
+      free(mi[0].v);
+      memset(&mi[0], 0, sizeof mi[0]);
+      sb_puts(b, "<|eot|>");
+    } else if (!strcmp(role, "system")) {
+      sb_puts(b, "<|start|>system<|message|>");
+      if (!muse_prompt_content(p, json_get(m, "content"), &mi[0])) goto invalid;
+      free(mi[0].v);
+      memset(&mi[0], 0, sizeof mi[0]);
+      sb_puts(b, "<|eot|>");
+    } else if (!strcmp(role, "tool")) {
+      const char *nm = NULL;
+      size_t nn = 0;
+      sbuf tmp = {0};
+      if (!muse_tool_msg_name(messages, m, &nm, &nn, &tmp)) { sb_free(&tmp); goto invalid; }
+      sb_puts(b, "<|start|>tool ");
+      muse_append_escaped(b, nm, nn);
+      sb_puts(b, "<|message|><tool_output name=\"");
+      muse_attr(b, nm, nn);
+      sb_puts(b, "\">\n");
+      sbuf body = {0};
+      if (!content_of(json_get(m, "content"), &body)) { sb_free(&body); sb_free(&tmp); goto invalid; }
+      muse_seg_text(p, body.p, body.n);
+      sb_free(&body);
+      sb_puts(b, "\n</tool_output><|eot|>");
+      sb_free(&tmp);
     } else goto invalid;
-    if (!muse_prompt_content(p, json_get(m, "content"), &mi[0])) goto invalid;
-    free(mi[0].v);
-    memset(&mi[0], 0, sizeof mi[0]);
-    sb_puts(b, "<|eot|>");
   }
   if (!user) goto invalid;
   if (p->n_imgs && !allow_images) {
@@ -423,12 +764,11 @@ int chat_render_muse(const jval *messages, const jval *tools, int think, const c
     return 0;
   }
   sb_puts(b, "<|start|>assistant");
-  /* Direct mode starts the final recipient explicitly, keeping reasoning
-   * outside the budget for clients that set enable_thinking=false. */
-  if (!think) sb_puts(b, " to=user<|message|>");
+  /* Direct mode starts the final recipient explicitly when there are no tools to choose from. */
+  if (!think && !tools) sb_puts(b, " to=user<|message|>");
   return 1;
 invalid:
-  snprintf(err, errn, "Muse expects text system, user and assistant messages with at least one user turn");
+  snprintf(err, errn, "Muse expects system, user, assistant and tool messages with at least one user turn");
   chat_prompt_free(p);
   return 0;
 }
@@ -736,6 +1076,97 @@ static const char *param_type(const jval *tools, const char *name, size_t nn, co
 
 const char *chat_param_type(const jval *tools, const char *name, size_t nn, const char *key, size_t kn) {
   return param_type(tools, name, nn, key, kn);
+}
+
+/* Muse ATEM tool calls:
+ * <atem:function_calls>
+ * <atem:invoke name="NAME">
+ * <atem:parameter name="KEY">VALUE</atem:parameter>
+ * </atem:invoke>
+ * </atem:function_calls>
+ * Returns the OpenAI tool_calls JSON array in out's format (as chat_tool_calls). */
+int chat_muse_tool_calls(const char *s, size_t n, const jval *tools, const char *id_prefix, sbuf *out) {
+  const char *e = s + n, *q = s;
+  sbuf arr = {0};
+  int k = 0;
+  sb_add(&arr, "[", 1);
+  while ((q = find(q, e, "<atem:function_calls"))) {
+    const char *fc_end = find(q, e, "</atem:function_calls>");
+    if (!fc_end) goto bad;
+    const char *inv = q;
+    while ((inv = find(inv, fc_end, "<atem:invoke")) && inv < fc_end) {
+      const char *ns = find(inv, fc_end, "name=\"");
+      if (!ns) goto bad;
+      ns += 6;
+      const char *ne = find(ns, fc_end, "\"");
+      if (!ne) goto bad;
+      const char *gt = find(ne, fc_end, ">");
+      if (!gt) goto bad;
+      const char *ie = find(gt, fc_end, "</atem:invoke>");
+      if (!ie) goto bad;
+      sbuf nm = {0}, args = {0};
+      muse_unescape(&nm, ns, (size_t)(ne - ns));
+      if (tools && !muse_has_recipient(tools, nm.p, nm.n) && nm.n > 10 &&
+          !memcmp(nm.p, "functions.", 10) && muse_has_recipient(tools, nm.p + 10, nm.n - 10)) {
+        nm.n -= 10;
+        memmove(nm.p, nm.p + 10, nm.n);
+        nm.p[nm.n] = 0;
+      }
+      sb_add(&args, "{", 1);
+      int np = 0;
+      const char *pp = gt + 1;
+      int ok = 1;
+      while (pp < ie && (pp = find(pp, ie, "<atem:parameter")) != NULL) {
+        const char *ps = find(pp, ie, "name=\"");
+        if (!ps) { ok = 0; break; }
+        ps += 6;
+        const char *pe_name = find(ps, ie, "\"");
+        if (!pe_name) { ok = 0; break; }
+        const char *pgt = find(pe_name, ie, ">");
+        if (!pgt) { ok = 0; break; }
+        const char *ve = find(pgt + 1, ie, "</atem:parameter>");
+        if (!ve) ve = ie;
+        sbuf key = {0};
+        muse_unescape(&key, ps, (size_t)(pe_name - ps));
+        const char *val = pgt + 1;
+        const size_t vn = (size_t)(ve - val);
+        if (np++) sb_add(&args, ", ", 2);
+        sb_json_str(&args, key.p, key.n);
+        sb_add(&args, ": ", 2);
+        const char *ty = param_type(tools, nm.p, nm.n, key.p, key.n);
+        jval *jv = NULL;
+        if (strcmp(ty, "string") && *ty) {
+          char e2[64];
+          jv = json_parse(val, vn, e2, sizeof e2);
+        }
+        if (jv) py_json(&args, jv);
+        else sb_json_str(&args, val, vn);
+        json_free(jv);
+        sb_free(&key);
+        pp = ve < ie ? ve + 17 : ie;
+      }
+      if (!ok) { sb_free(&nm), sb_free(&args); goto bad; }
+      sb_add(&args, "}", 1);
+      if (k) sb_add(&arr, ",", 1);
+      sb_printf(&arr, "{\"id\":\"%s%d\",\"type\":\"function\",\"function\":{\"name\":", id_prefix, k);
+      sb_json_str(&arr, nm.p, nm.n);
+      sb_puts(&arr, ",\"arguments\":");
+      sb_json_str(&arr, args.p, args.n);
+      sb_puts(&arr, "}}");
+      sb_free(&nm), sb_free(&args);
+      k++;
+      inv = ie + 14;
+    }
+    q = fc_end + 22;
+  }
+  sb_add(&arr, "]", 1);
+  if (!k) goto bad;
+  sb_add(out, arr.p, arr.n);
+  sb_free(&arr);
+  return k;
+bad:
+  sb_free(&arr);
+  return 0;
 }
 
 int chat_tool_calls(const char *s, size_t n, const jval *tools, const char *id_prefix, sbuf *out) {

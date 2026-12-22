@@ -14,7 +14,9 @@ This checkout keeps two model families: **Qwen4 35B A3B** and **Muse Glimmer 1.5
 - `IE_QWEN4_EMBED_BF16=1` — server fast profile reads BF16 embeddings from pinned host memory. Direct `ie-run.exe` defaults to the F32 embedding path (the two are within noise on 1024-token prefill; both keep greedy output parity).
 - `IE_DSA=1` — sparse long-context attention index, used by `serve-qwen4-35b.ps1` and the shared launcher.
 - gfx12 HC upmix (`ie_hc_upmix_t`) and RN (`ie_hc_upmix_rn_t`) kernels live in `engine/kernels/ie_hc_upmix_g12.inc`; the RN path matches the baseline greedy IDs bit-for-bit.
-- DFlash2: `--dflash models/dflash2/qwen4-dflash2-q8_0.gguf --draft 7`; `-DFlash off` disables drafting.
+- Fused Qwen4 HC blocks are selected for batches with `T >= IE_HC_FUSE_MIN` (default **256**: prefill chunks), while decode and small DFlash verify batches use the faster unfused launch path with identical results. `IE_HC_FUSE_DECODE=1` forces decode fusion, `IE_HC_FUSE=0` disables all HC fusion, and `IE_HC_FUSE_PREFILL=0` disables the large-batch fusion.
+- Decode weight prefetch is enabled by default (`IE_PF=1`); `IE_PF=0` disables the overlap stream. `IE_PF_MB` (default 24) and `IE_PF_WG` (default 24) adjust its window and workgroup count.
+- DFlash2: `--dflash models/dflash2/qwen4-dflash2-q8_0.gguf --draft 7`; `-DFlash off` disables drafting. The DFlash verify batch sizes (up to 128 tokens) stay on the unfused HC path so drafting speeds up on RDNA4.
 
 ## Muse Glimmer 1.5 30B
 

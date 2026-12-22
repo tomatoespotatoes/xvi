@@ -14896,6 +14896,24 @@ static int hc_fuse_on(void) {
   if (on < 0) on = !(getenv("IE_HC_FUSE") && getenv("IE_HC_FUSE")[0] == '0');
   return on;
 }
+static int hc_fuse_decode_on(void) {
+  static int on = -1;
+  { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; on = -1; } }
+  if (on < 0) on = getenv("IE_HC_FUSE_DECODE") && getenv("IE_HC_FUSE_DECODE")[0] != '0';
+  return on;
+}
+static int hc_fuse_min(void) {
+  static int v = -1;
+  { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; v = -1; } }
+  if (v < 0) { const char *e = getenv("IE_HC_FUSE_MIN"); v = (e && *e) ? atoi(e) : 256; if (v < 2) v = 2; }
+  return v;
+}
+static int hc_fuse_prefill_on(void) {
+  static int on = -1;
+  { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; on = -1; } }
+  if (on < 0) on = !(getenv("IE_HC_FUSE_PREFILL") && getenv("IE_HC_FUSE_PREFILL")[0] == '0');
+  return on;
+}
 static int hc_xn_recomp_on(void) {
   static int on = -1;
   { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; on = -1; } }
@@ -16828,7 +16846,9 @@ static void run_ops(gpu_backend *b, uint32_t i0, uint32_t i1, const u32 *toks, u
     /* Qwen4 HC blocks: combine + norm in one launch, at decode silu + w_up + mix in another (qwen4_hc_fuse) */
     if (b->m->arch == ARCH_QWEN4 &&
         (T == 1u ? b->has_hc_fuse : (b->k[K_HC_NORM_T] && k == OP_HC_COMBINE) || (b->k[K_HC_UPMIX_T] && k == OP_HC_SILU)) &&
-        hc_fuse_on() && !nobatch && !mk.rec && !gdump_on() && (k == OP_HC_COMBINE || k == OP_HC_SILU)) {
+        hc_fuse_on() && hc_fuse_prefill_on() &&
+        ((T == 1u && hc_fuse_decode_on()) || (T > 1u && (int)T >= hc_fuse_min())) &&
+        !nobatch && !mk.rec && !gdump_on() && (k == OP_HC_COMBINE || k == OP_HC_SILU)) {
       const u32 nf = qwen4_hc_fuse(b, i, i1, T);
       if (nf) {
         if (b->prof)

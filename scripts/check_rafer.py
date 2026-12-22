@@ -97,17 +97,29 @@ def main():
         check_answer(msg["content"])
         require("323" in msg["content"], "reasoning mode arithmetic failed")
         print("Reasoning mode and recipient handling passed", flush=True)
-        for messages, opts in (
-            ([], {}),
-            (question, {"tools": [{"type": "function", "function": {"name": "example"}}]}),
-            ([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:text/plain,px"}}]}], {}),
-        ):
-            try:
-                with post(messages, **opts):
-                    raise RuntimeError("unsupported request unexpectedly succeeded")
-            except HTTPError as exc:
-                require(exc.code == 400 and json.load(exc)["error"]["message"], "expected HTTP 400 with message")
-        print("Malformed requests, tools and non-image URLs rejected", flush=True)
+    tools = [{"type": "function", "function": {
+        "name": "get_weather", "description": "Get the current weather for a city",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}},
+                       "required": ["city"]}}}]
+    with post([{"role": "user", "content": "What is the weather in Paris? Call get_weather."}],
+              tools=tools, max_tokens=192) as response:
+        result = json.load(response)
+    check_usage(result["usage"])
+    tmsg = result["choices"][0]["message"]
+    calls = tmsg.get("tool_calls") or []
+    require(calls and calls[0]["function"]["name"] == "get_weather" and
+            "Paris" in calls[0]["function"]["arguments"], "tool call failed")
+    print("Tool calling passed", flush=True)
+    for messages, opts in (
+        ([], {}),
+        ([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:text/plain,px"}}]}], {}),
+    ):
+        try:
+            with post(messages, **opts):
+                raise RuntimeError("unsupported request unexpectedly succeeded")
+        except HTTPError as exc:
+            require(exc.code == 400 and json.load(exc)["error"]["message"], "expected HTTP 400 with message")
+    print("Malformed requests and non-image URLs rejected", flush=True)
     if args.vision:
         import base64
         from pathlib import Path

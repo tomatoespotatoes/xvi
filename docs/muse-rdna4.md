@@ -45,7 +45,7 @@ This checkout supports one Muse target: `Muse-Glimmer-1.5-30B-Uncensored-RCO-870
 
 ## Chat and API
 
-The browser streams text and renders code blocks. It accepts UTF-8 text attachments up to 4 MiB per file. Messages stay in the current page and the running model's prompt cache. Refreshing the page clears its conversation. The browser stores the theme preference locally. Muse accepts text system, user and assistant messages. Image attachments and data:image image_url content parts are accepted when `mmproj-Muse-Glimmer-1.5-30B-Uncensored-F16.gguf` is in `models/`; tool calls remain unsupported and return HTTP 400.
+The browser streams text and renders code blocks. It accepts UTF-8 text attachments up to 4 MiB per file. Messages stay in the current page and the running model's prompt cache. Refreshing the page clears its conversation. The browser stores the theme preference locally. Muse accepts system, user, assistant and tool messages. Image attachments and data:image image_url content parts are accepted when `mmproj-Muse-Glimmer-1.5-30B-Uncensored-F16.gguf` is in `models/`. OpenAI-style `tools` are rendered with Muse's ATEM `<atem:function_calls>` format and assistant tool calls are returned as standard `tool_calls` with `arguments` JSON strings, both in non-streaming and streaming responses; tool results are rendered as `<tool_output>` messages and the model answers the follow-up turn.
 
 For image input, keep `mmproj-Muse-Glimmer-1.5-30B-Uncensored-F16.gguf` beside the weights. The launcher loads it automatically and the server logs `vision: loaded ... (muse)` when it is active.
 
@@ -95,11 +95,13 @@ Use `-Temperature 1` with `bench` to measure Muse's usual chat sampling. Add `-R
 
 The current native path was re-measured after the final kernel work on the same RX 9070 XT / Ryzen 7 5700G machine:
 
-- **Prefill:** 1,024 tokens in **537-565 ms** (`1,811-1,907 t/s`, clean `ie-run.exe` runs; representative **1,811 t/s**). Exact per-256 activation requantization (`ie_requant_sb` + `ie_gemm_ri_*`) is enabled by default on Muse and is bit-identical to the baseline greedy token stream.
-- **Decode:** **54.5-59.5 t/s** (`16.8-18.35 ms/token` over 128 steps; representative **54.5 t/s** wall).
-- **Server code decode (256 output tokens, greedy, DFlash):** **128.3 t/s** (`response_token/s`).
-- **Server prose decode (256 output tokens, greedy, DFlash):** **67.4 t/s**.
-- **Vision:** see the Muse vision checks below; the F16 `mmproj` is loaded automatically by `rafer-rdna4.cmd muse`.
+- **Prefill:** 1,024 tokens in **502-516 ms** (`1,985-2,040 t/s`, clean `ie-run.exe` runs; representative **2,040 t/s**). Exact per-256 activation requantization (`ie_requant_sb` + `ie_gemm_ri_*`) is enabled by default on Muse and is bit-identical to the baseline greedy token stream.
+- **Decode:** **61.0-61.3 t/s** (`16.3-16.4 ms/token` over 128 steps; representative **61.3 t/s**).
+- **Server code decode (256 output tokens, greedy, DFlash):** **130.4-140.0 t/s** (`response_token/s`, warm runs).
+- **Server prose decode (256 output tokens, greedy, DFlash):** **72.5-73.8 t/s**.
+- **Server short-benchmark prefill (5,739-token review):** **1,806-1,808 tokens/s**.
+- **256K Q8 context:** 263,398-token recall prompt passed with the exact code from the start at a 270,336-token context budget.
+- **Tool calling and vision:** `scripts/check_rafer.py --vision <png>` verifies direct chat, streaming, reasoning recipients, ATEM tool calling, malformed-request rejection and vision input on Muse (`Tool calling passed`, `Vision image input passed`). The F16 `mmproj` is loaded automatically by `rafer-rdna4.cmd muse`.
 
 ## Measurements on this machine
 

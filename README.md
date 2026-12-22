@@ -1,6 +1,6 @@
 # rafer-rdna4
 
-Run **Qwen4 35B A3B** and **Muse Glimmer 1.5 30B** on a Radeon RX 9070 XT (16 GiB, `gfx1201`) under Windows 11. The local launcher starts a background server and opens the built-in chat page at [127.0.0.1:8090](http://127.0.0.1:8090/). The same port serves the OpenAI-compatible API under `/v1`. The chat page reports prefill, decode and cache statistics for each reply. Both models support text and image input through their matching `mmproj` files.
+Run **Qwen4 35B A3B** and **Muse Glimmer 1.5 30B** on a Radeon RX 9070 XT (16 GiB, `gfx1201`) under Windows 11. The local launcher starts a background server and opens the built-in chat page at [127.0.0.1:8090](http://127.0.0.1:8090/). The same port serves the OpenAI-compatible API under `/v1`. The chat page reports prefill, decode and cache statistics for each reply. Both models support text, image input through their matching `mmproj` files, and OpenAI-style tool calling (`tools`, `tool_calls`, `tool` results). Q8 KV context is verified to 256K tokens (262,144+) on both models.
 
 No Python or other scripting runtime is used by the engine or its hot paths. The runtime is a C11 host engine (`ie-run.exe` and `ie-serve.exe`) with native `gfx1201` HIP kernels compiled to `.hsaco` code objects. Direct inference is reproducible with `ie-run.exe`.
 
@@ -21,8 +21,10 @@ Measured on Windows 11, AMD RX 9070 XT 16 GiB, Ryzen 7 5700G and 32 GiB RAM. Pre
 
 | Model | Prefill | Decode | Code decode | Prose decode |
 |---|---:|---:|---:|---:|
-| **Muse Glimmer 1.5 30B** | **1,811 t/s** (1024 tokens in 565 ms) | **54.5 t/s** (18.35 ms/token) | **128.3 t/s** | **67.4 t/s** |
-| **Qwen4 35B A3B** | **4,170 t/s** (1024 tokens in 244 ms) | **137 t/s** (7.30 ms/token) | **206.8 t/s** | **143.7 t/s** |
+| **Muse Glimmer 1.5 30B** | **2,040 t/s** (1024 tokens in 502 ms) | **61.3 t/s** (16.32 ms/token) | **140.0 t/s** | **73.8 t/s** |
+| **Qwen4 35B A3B** | **4,514 t/s** (1024 tokens in 227 ms) | **154.6 t/s** (6.47 ms/token) | **265.1 t/s** | **150.7 t/s** |
+
+Both models passed a 256K-context Q8 recall test through the server: Qwen4 processed 264,670 tokens and Muse Glimmer processed 263,398 tokens, each returning the exact code placed near the start. Qwen4's server short benchmark also measured 3,870-3,886 tokens/s prefill for the 6,167-token review at a 270,336-token context budget.
 
 The direct prefill path uses batched token embeddings, Saluki raw GEMM kernels, gfx12 HC upmix/RN fusion for Qwen4, and exact per-256 raw activation requantization on Muse. The direct Qwen4 embedding and HC kernels keep token-for-token parity against the baseline greedy run. The Muse fused prompt path also keeps identical greedy outputs.
 

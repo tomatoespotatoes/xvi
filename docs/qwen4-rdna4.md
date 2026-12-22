@@ -64,11 +64,13 @@ The launcher checks dedicated GPU memory in use before loading. It chooses a pre
 
 The current Qwen4 native path on the RX 9070 XT / Ryzen 7 5700G machine:
 
-- **Prefill:** 1,024 tokens in **228-260 ms** (`3,934-4,479 t/s`, clean `ie-run.exe` runs; representative **4,170 t/s** at 244 ms). Batched embeddings, gfx12 HC upmix/RN fusion and the Saluki raw GEMM kernels keep all 1,025 greedy token IDs identical to the baseline run.
-- **Decode:** **137 t/s** (`7.27-7.32 ms/token` over 128 steps).
-- **Server code decode (256 output tokens, greedy, DFlash):** **205.7-206.8 t/s** (`response_token/s` in warm runs).
-- **Server prose decode (256 output tokens, greedy, DFlash):** **143.7-146.7 t/s**.
-- **Vision:** `mmproj-Qwen4-35B-A3B-F16.gguf` is loaded automatically by `rafer-rdna4.cmd qwen`; `ie-run.exe --mmproj ... --image ...` exercises the same path.
+- **Prefill:** 1,024 tokens in **223-229 ms** (`4,475-4,588 t/s`, clean `ie-run.exe` runs; representative **4,514 t/s** at 227 ms). Batched embeddings, gfx12 HC upmix/RN fusion (`T >= 256`) and the Saluki raw GEMM kernels keep all greedy token IDs identical to the baseline run.
+- **Decode:** **153.6-154.8 t/s** (`6.46-6.51 ms/token` over 128 steps; representative **154.6 t/s**).
+- **Server code decode (256 output tokens, greedy, DFlash):** **249.8-265.1 t/s** (`response_token/s`, representative warm run **265.1 t/s**).
+- **Server prose decode (256 output tokens, greedy, DFlash):** **150.7 t/s** (warm runs 149.7-150.7 t/s).
+- **Server short-benchmark prefill (6,167-token review, 270,336-token context):** **3,870-3,886 tokens/s**.
+- **256K Q8 context:** 264,670-token recall prompt passed with the exact code from the start (prefill **1,468 tokens/s** from a cold cache).
+- **Tool calling and vision:** `rafer-rdna4.cmd qwen` loads `mmproj-Qwen4-35B-A3B-F16.gguf` automatically; `scripts/check_rafer.py --vision <png>` verifies tool calling, vision and streaming (`Tool calling passed`, `Vision image input passed`).
 
 ## RX 9070 XT measurements
 
@@ -89,7 +91,7 @@ The automatic profile selected chunk 1,024 on the busier desktop. It processed t
 
 The shared launcher loaded the same Qwen4 weights, Q8 KV and DFlash2 profile. With a fresh prompt cache, `.\rafer-rdna4.cmd bench -Long -Tokens 256` recovered all three codes from 262,306 tokens. Prefill took 146.22 seconds at 1,794 tokens/s. The 24-token recall answer decoded at 86.1 tokens/s. The long story and Python follow-ups reached 68.1 and 81.4 tokens/s after 506 ms and 342 ms of prompt processing.
 
-The short benchmark processed the 6,167-token review at 3,199 tokens/s with 16 tokens cached. Review, story and Python decode measured 85.7, 80.2 and 154.5 tokens/s over 256 output tokens each. Both the direct and streaming multi-turn chat checks passed. These are single runs at temperature zero on the same desktop.
+The current short benchmark processed the 6,167-token review at 3,870-3,886 tokens/s, with the 6,167-token prompt cached in part after the earlier table cases. Code and prose decode measured 249.8-265.1 and 149.7-150.7 tokens/s over 256 output tokens each (warm representative 265.1 and 150.7); review decode measured 104-122 tokens/s. Both the direct and streaming multi-turn chat checks, the tool-calling check and vision input passed at temperature zero on the same desktop. The 256K Q8 recall test used 12,600 records (264,670 prompt tokens) and returned LARCH-7815 exactly. The numbers in the older table below are historical measurements kept for comparison.
 
 ## How memory is used
 

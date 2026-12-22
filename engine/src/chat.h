@@ -48,6 +48,10 @@ const char *chat_qwen4_effort(int think, const char *e);
 
 int chat_render_muse(const jval *messages, const jval *tools, int think, const char *effort, int allow_images,
                      chat_prompt *p, char *err, size_t errn);
+/* Muse ATEM tool calls from a recipient body (<atem:function_calls>...</atem:function_calls>) as OpenAI
+ * tool_calls JSON (as chat_tool_calls). Returns the number of calls. */
+int chat_muse_tool_calls(const char *s, size_t n, const jval *tools, const char *id_prefix, sbuf *out);
+int chat_muse_is_tool(const jval *tools, const char *name, size_t nn);
 
 /* flint (Recursive): its chat template (tokenizer.chat_template of the
  * model; reasoning effort and enable_thinking do not exist there: the model

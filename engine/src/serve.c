@@ -165,7 +165,10 @@ typedef struct job {
   uint32_t n_tok;      /* output tokens, without the stop token */
   int finish;          /* 0: length, 1: stop, 2: client gone */
   int think;           /* the answer text starts with the opening of a reasoning block (rp bytes) */
-  int muse_part; /* 0 recipient header, 1 self, 2 user/commentary */
+  int muse_part; /* 0 recipient header, 1 self, 2 user/commentary, 3 tool recipient */
+  int muse_body_valid; /* a recipient body is being buffered (tool requests) */
+  size_t muse_body_start; /* start of that body in all */
+  sbuf muse_tc_raw; /* ATEM blocks extracted from assistant messages */
   int auto_think;      /* flint: think is set by the first token (<think>) */
   size_t rp;           /* the bytes of that opening: 8 ("<think>\n", Qwen: the prompt's), 7 ("<think>", flint) */
   int content_started; /* split reasoning: a content character after </think> was sent */
@@ -852,8 +855,36 @@ static void ink_flush(job *j, int final) {
 /* split reasoning: all = "<think>\n" reasoning "</think>" white space content */
 static int split_think(const job *j) { return j->think && !O.raw_think; }
 static size_t reason_end(const job *j, size_t e) { return j->think_end >= 0 && (size_t)j->think_end - 8 < e ? (size_t)j->think_end - 8 : e; }
+static void muse_process_message(job *j, int part, size_t end) {
+  if (!j->tools || !j->muse_body_valid) return;
+  j->muse_body_valid = 0;
+  if (end > j->all.n) end = j->all.n;
+  if (end <= j->muse_body_start) return;
+  const char *s = j->all.p + j->muse_body_start;
+  const size_t n = end - j->muse_body_start;
+  sbuf txt = {0};
+  size_t pos = 0;
+  int found = 0;
+  while (pos < n) {
+    const char *p = find_in(s, pos, n, "<atem:function_calls");
+    if (!p) break;
+    const char *q = find_in(s, (size_t)(p - s), n, "</atem:function_calls>");
+    if (!q) break;
+    const size_t a = (size_t)(p - s), b = (size_t)(q - s) + 22;
+    if (a > pos) sb_add(&txt, s + pos, a - pos);
+    sb_add(&j->muse_tc_raw, s + a, b - a);
+    sb_add(&j->muse_tc_raw, "\n", 1);
+    pos = b;
+    found = 1;
+  }
+  if (pos < n) sb_add(&txt, s + pos, n - pos);
+  if ((part == 1 || part == 2) && txt.n) ink_out_text(j, part == 1, txt.p, txt.n);
+  (void)found;
+  sb_free(&txt);
+}
 static void flush_text(job *j, int final) {
   if (MUSE) {
+    if (j->tools) return;
     if (!j->muse_part || j->sent >= j->all.n) return;
     const char *s = j->all.p + j->sent;
     size_t n = j->all.n - j->sent;
@@ -917,6 +948,7 @@ static int on_tokens(void *ctx, const uint32_t *t, uint32_t n) {
   }
   for (uint32_t i = 0; i < n; i++) {
     if (is_stop(t[i])) {
+      if (MUSE && j->tools) muse_process_message(j, j->muse_part, j->all.n);
       j->finish = 1;
       PACE_DUE = 0;
       return 1;
@@ -925,11 +957,19 @@ static int on_tokens(void *ctx, const uint32_t *t, uint32_t n) {
       /* Headers are split over several BPE tokens. Only a message marker
        * opens a body, so a truncated header is never returned as content. */
       flush_text(j, 1);
+      if (MUSE && j->tools) muse_process_message(j, j->muse_part, j->all.n);
       if (t[i] == MUSE_MSG) {
-        const char *header = j->all.p + j->sent;
+        const char *hs = j->all.p + j->sent;
+        size_t hlen = j->all.n - j->sent;
         /* A complete, recognized recipient is required for public output. */
-        if (!strncmp(header, "assistant", 9)) header += 9;
-        j->muse_part = !strcmp(header, " to=user") || !strcmp(header, " to=commentary") ? 2 : 1;
+        if (hlen >= 9 && !memcmp(hs, "assistant", 9)) hs += 9, hlen -= 9;
+        int is_tool = 0;
+        if (j->tools && hlen >= 4 && !memcmp(hs, " to=", 4))
+          is_tool = chat_muse_is_tool(j->tools, hs + 4, hlen - 4);
+        j->muse_part = is_tool ? 3
+                     : (((hlen == 8 && !memcmp(hs, " to=user", 8)) ||
+                         (hlen == 14 && !memcmp(hs, " to=commentary", 14))) ? 2 : 1);
+        if (j->tools) j->muse_body_valid = 1, j->muse_body_start = j->all.n;
         if (j->muse_part == 1 && O.raw_think) ink_out_text(j, 0, "<think>\n", 8);
       } else {
         if (j->muse_part == 1 && O.raw_think) ink_out_text(j, 0, "\n</think>\n\n", 11);
@@ -1087,11 +1127,16 @@ static void run_job(job *j) {
     j->gp.imgs = NULL, j->gp.n_imgs = 0;
   }
 
-  /* tool calls: the text from the first <tool_call> */
+  /* tool calls: the text from the first <tool_call> (Qwen4/...) or the ATEM recipient messages (Muse) */
   sbuf calls = {0};
   const char *idp = j->tcs_idp;
   int n_calls = 0;
-  if (!INKLING2 && j->tc_at >= 0 && j->finish != 2) {
+  if (MUSE && j->finish != 2) {
+    if (j->tools && j->muse_body_valid) muse_process_message(j, j->muse_part, j->all.n);
+    if (j->muse_tc_raw.n)
+      n_calls = chat_muse_tool_calls(j->muse_tc_raw.p, j->muse_tc_raw.n, j->tools, idp, &calls);
+  }
+  if (!INKLING2 && !MUSE && j->tc_at >= 0 && j->finish != 2) {
     n_calls = FLINT ? chat_tool_calls_flint(j->all.p + j->tc_at, j->all.n - (size_t)j->tc_at, j->tools, idp, &calls)
                     : chat_tool_calls(j->all.p + j->tc_at, j->all.n - (size_t)j->tc_at, j->tools, idp, &calls);
     if (!n_calls) j->tc_at = -1; /* not valid: send it as text */
@@ -1145,7 +1190,11 @@ static void run_job(job *j) {
         sb_puts(&b, ",\"reasoning_content\":");
         sb_json_str(&b, j->ink_reason.p, j->ink_reason.n);
       }
-      if (n_calls) sb_puts(&b, ",\"tool_calls\":"), sb_add(&b, j->ink_calls.p, j->ink_calls.n);
+      if (n_calls) {
+        sb_puts(&b, ",\"tool_calls\":");
+        if (MUSE) sb_add(&b, calls.p, calls.n);
+        else sb_add(&b, j->ink_calls.p, j->ink_calls.n);
+      }
     } else {
       size_t cn = j->sent; /* the content: the text before the tool calls, without the white space before them */
       if (n_calls)
@@ -1201,6 +1250,7 @@ static void job_free(job *j) {
   sb_free(&j->ink_reason);
   sb_free(&j->ink_content);
   sb_free(&j->ink_calls);
+  sb_free(&j->muse_tc_raw);
   json_free(j->req);
   free(j);
 }
@@ -1984,6 +2034,7 @@ static void handle_chat(int fd, const request *r) {
   const jval *tools = json_get(root, "tools"), *tc = json_get(root, "tool_choice");
   if (!tools || tools->t != J_ARR || !tools->kid || (tc && tc->t == J_STR && !strcmp(tc->str, "none"))) tools = NULL;
   j->tools = tools;
+  if (MUSE && tools) j->muse_part = 0;
   const char *dtp = getenv("IE_DRY_TOOL_PAUSE");
   if (tools && (!dtp || strcmp(dtp, "0") != 0) && TOOL_CALL_OPEN_ID >= 0 && TOOL_CALL_CLOSE_ID >= 0) {
     j->gp.dry_pause_open_plus_one = (uint32_t)TOOL_CALL_OPEN_ID + 1u;

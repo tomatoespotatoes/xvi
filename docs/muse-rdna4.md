@@ -1,6 +1,6 @@
-# Muse Glimmer 1.5 30B on rafer-rdna4
+﻿# Muse Glimmer 1.5 30B on rafer-rdna4
 
-Run `.\rafer-rdna4.cmd` to open [local chat](http://127.0.0.1:8090/). It starts Muse when the server is idle. The local API is at `http://127.0.0.1:8090/v1`. The runner listens on loopback without an API key.
+Run `.\rafer-rdna4.exe` to open [local chat](http://127.0.0.1:8090/) (or `.\rafer-rdna4.exe --muse` directly; add `--nowebui` to skip opening the browser). The local API is at `http://127.0.0.1:8090/v1`. The runner listens on loopback without an API key.
 
 The RX 9070 XT has 16 GiB of VRAM. [AtomicChat's full Q8_0 weights](https://huggingface.co/AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF) alone occupy 29.61 GB. This profile uses the publisher's mixed-IQ weights, **Q8_0 keys and values on all 52 layers** and an optional Q4_0 DFlash2 draft model. The target model verifies the draft. The auxiliary drafter has a separate short FP16 cache.
 
@@ -21,13 +21,13 @@ OPENBLAS_NUM_THREADS=1 sh engine/build-win.sh test
 In PowerShell, use the following commands. Downloads go in `models`. The fetcher pins the [AtomicChat release](https://huggingface.co/AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF/tree/f20fac75066605b274f66f86defa22bc4533fe5f) and checks each file's byte count and SHA-256. It uses `huggingface_hub` when installed and can resume a curl download otherwise.
 
 ```powershell
-.\rafer-rdna4.cmd fetch
-.\rafer-rdna4.cmd muse -Open
-.\rafer-rdna4.cmd status
-.\rafer-rdna4.cmd bench
-.\rafer-rdna4.cmd bench -Long
-.\rafer-rdna4.cmd qwen -Open
-.\rafer-rdna4.cmd stop
+.\rafer-rdna4.exe --fetch
+.\rafer-rdna4.exe --muse
+.\rafer-rdna4.exe --status
+python scripts\bench_qwen4.py --tokens 256 --table
+python scripts\bench_qwen4.py --records 18710 --multi --followup --min-context 262144 --progress --tokens 256 --table
+.\rafer-rdna4.exe --qwen
+.\rafer-rdna4.exe --stop
 ```
 
 The runner checks that an existing process belongs to this checkout, port and model family before switching or stopping it. A switch ends any current generation and releases the old model. Open tabs refresh their model name on focus. Start a new chat to discard previous turns. The standalone [Qwen4 guide](qwen4-rdna4.md) documents its profile; `Launch-Qwen4.bat` and `Launch-Glimmer-1.5.bat` in the parent folder start either supported model.
@@ -37,11 +37,11 @@ The runner checks that an existing process belongs to this checkout, port and mo
 This checkout supports one Muse target: `Muse-Glimmer-1.5-30B-Uncensored-RCO-8700M-IQ2_XXS_RM.gguf` (8.70 GB). The separate `dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf` adds 1.57 GB. Only this target and its optional drafter are provisioned or supported by the launcher.
 
 ```powershell
-.\rafer-rdna4.cmd fetch
-.\rafer-rdna4.cmd muse
+.\rafer-rdna4.exe --fetch
+.\rafer-rdna4.exe --muse
 ```
 
-`-DFlash off` disables speculation. Use `-Ctx` to change the total capacity and `-Chunk` for prefill batch size. `-DryRun` prints the launch command. `-Restart` reloads the profile and clears the prompt cache. `-Port` selects a different loopback port. Server logs go to `logs\rafer-8090.log` for the default port. Large batches and other GPU applications can trigger Windows paging even when some VRAM looks free. Check dedicated and shared memory with `status`.
+`--no-draft` disables speculation. Use `--ctx` to change the total capacity, `--chunk` for prefill batch size, `--dry-run` to print the launch command, `--restart` to reload and clear the prompt cache, and `--port` to select a loopback port. Server logs go to `logs\rafer-8090.log` for the default port. Large batches and other GPU applications can trigger Windows paging even when some VRAM looks free; check the running server with `--status`.
 
 ## Chat and API
 
@@ -79,16 +79,16 @@ For a streamed request, set `stream_options.include_progress` to true to receive
 Start from a fresh model process for uncached results. The quick benchmark asks an arithmetic question, requests code and prose, then reviews tokenizer source. The long benchmark places three distinct codes near the beginning, middle and end of an 18,710-record manifest. Two follow-ups change the ending to measure prose and code generation against the same long context.
 
 ```powershell
-.\rafer-rdna4.cmd muse -Restart
-.\rafer-rdna4.cmd bench -Long -Tokens 256
-.\rafer-rdna4.cmd bench -Tokens 256
+.\rafer-rdna4.exe --muse --restart
+python scripts\bench_qwen4.py --records 18710 --multi --followup --min-context 262144 --progress --tokens 256 --table
+python scripts\bench_qwen4.py --tokens 256 --table
 python scripts/check_rafer.py --cancel
-.\rafer-rdna4.cmd stop
+.\rafer-rdna4.exe --stop
 $env:OPENBLAS_NUM_THREADS = '1'
 .\.rocm-venv\Scripts\python.exe engine/tools/muse_check.py --bench
 ```
 
-Use `-Temperature 1` with `bench` to measure Muse's usual chat sampling. Add `-Results logs\run.jsonl` to append each complete benchmark answer and its timings to a local file. The smoke test's optional `--cancel` flag disconnects after the first long-prompt progress update and checks that a new request succeeds. The Python benchmark also accepts `--out path.jsonl` for complete responses and timings, `--progress` to stream prefill updates and `--min-context 262144` to enforce the input size. It discovers the model using `/v1/models`.
+Use `python scripts\bench_qwen4.py --temperature 1 --tokens 256 --table` to measure Muse's usual chat sampling. Add `--out logs\run.jsonl` to append each complete benchmark answer and its timings to a local file. The smoke test's optional `--cancel` flag disconnects after the first long-prompt progress update and checks that a new request succeeds. The Python benchmark also accepts `--out path.jsonl` for complete responses and timings, `--progress` to stream prefill updates and `--min-context 262144` to enforce the input size. It discovers the model using `/v1/models`.
 
 
 ### Latest optimized run
@@ -98,10 +98,11 @@ The current native path was re-measured after the final kernel work on the same 
 - **Prefill:** 1,024 tokens in **502-516 ms** (`1,985-2,040 t/s`, clean `ie-run.exe` runs; representative **2,040 t/s**). Exact per-256 activation requantization (`ie_requant_sb` + `ie_gemm_ri_*`) is enabled by default on Muse and is bit-identical to the baseline greedy token stream.
 - **Decode:** **61.0-61.3 t/s** (`16.3-16.4 ms/token` over 128 steps; representative **61.3 t/s**).
 - **Server code decode (256 output tokens, greedy, DFlash):** **130.4-140.0 t/s** (`response_token/s`, warm runs).
-- **Server prose decode (256 output tokens, greedy, DFlash):** **72.5-73.8 t/s**.
+- **Server prose decode (256 output tokens, greedy, DFlash):** **72.5-74.9 t/s**.
 - **Server short-benchmark prefill (5,739-token review):** **1,806-1,808 tokens/s**.
 - **256K Q8 context:** 263,398-token recall prompt passed with the exact code from the start at a 270,336-token context budget.
-- **Tool calling and vision:** `scripts/check_rafer.py --vision <png>` verifies direct chat, streaming, reasoning recipients, ATEM tool calling, malformed-request rejection and vision input on Muse (`Tool calling passed`, `Vision image input passed`). The F16 `mmproj` is loaded automatically by `rafer-rdna4.cmd muse`.
+- **DFlash verdict:** enabled by default. Same-session 256-token greedy runs with DFlash versus --no-draft: code **134.3 vs 57.4 t/s**, prose **74.1 vs 57.4 t/s**; DFlash wins on both.
+- **Tool calling and vision:** scripts/check_rafer.py --vision <png>` verifies direct chat, streaming, reasoning recipients, ATEM tool calling, malformed-request rejection and vision input on Muse (`Tool calling passed`, `Vision image input passed`). The F16 `mmproj` is loaded automatically by `rafer-rdna4.exe --muse`.
 
 ## Measurements on this machine
 
@@ -199,3 +200,4 @@ These are Windows GPU process and adapter counters near completion, in MiB. Free
 | 8.70 GB with draft | 12,559 | 93 | 1,987 |
 
 The kernel test checks Q2_K token lookup, Q4_0 draft projections, rotary positions across a ring wrap, local and global Q8 attention and split reductions. For Muse vision, `engine/tests/muse_vision_test.c` compares the GPU encoder against the exact CPU reference (erf GELU, interleaved-pair 2D RoPE, channel-outer pixel shuffle and 3-layer projector). The launcher loads `mmproj-Muse-Glimmer-1.5-30B-Uncensored-F16.gguf` for image input.
+

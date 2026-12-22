@@ -1,4 +1,5 @@
 build/
+dist/
 engine/build/
 models/
 cache/

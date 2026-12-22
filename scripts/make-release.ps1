@@ -1,0 +1,87 @@
+param(
+    [string]$Version = '1.0.0'
+)
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$name = "rafer-rdna4-v$Version-win-x64"
+$dist = Join-Path $root 'dist'
+$stage = Join-Path $dist $name
+$zip = Join-Path $dist "$name.zip"
+
+$files = @(
+    'rafer-rdna4.exe',
+    'rafer-rdna4.cmd',
+    'Launch-Qwen4.bat',
+    'Launch-Glimmer-1.5.bat',
+    'README.md',
+    'engine\build\ie-serve.exe',
+    'engine\build\ie-run.exe',
+    'engine\build\ie_kernels_q8.hsaco',
+    'engine\build\ie_saluki_kernels.hsaco',
+    'engine\build\ie_vision_kernels.hsaco',
+    'engine\web\index.html',
+    'docs\qwen4-rdna4.md',
+    'docs\muse-rdna4.md',
+    'docs\kernel-controls.md',
+    'engine\SERVE.md',
+    'scripts\bench_qwen4.py',
+    'scripts\check_rafer.py'
+)
+foreach ($f in $files) {
+    $src = Join-Path $root $f
+    if (!(Test-Path -LiteralPath $src -PathType Leaf)) { throw "Missing release file: $src" }
+}
+$core = Join-Path $root '.rocm-venv\Lib\site-packages\_rocm_sdk_core\bin'
+$runtime = @('amdhip64_7.dll', 'rocm_kpack.dll', 'hipInfo.exe')
+foreach ($r in $runtime) {
+    if (!(Test-Path -LiteralPath (Join-Path $core $r) -PathType Leaf)) { throw "Missing ROCm runtime file: $core\$r" }
+}
+
+if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
+New-Item -ItemType Directory -Force -Path (Join-Path $stage 'runtime') | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $stage 'models\dflash2') | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $stage 'engine\build') | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $stage 'engine\web') | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $stage 'docs') | Out-Null
+
+foreach ($f in $files) {
+    $src = Join-Path $root $f
+    $dst = Join-Path $stage $f
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dst) | Out-Null
+    Copy-Item -LiteralPath $src -Destination $dst -Force
+}
+foreach ($r in $runtime) {
+    Copy-Item -LiteralPath (Join-Path $core $r) -Destination (Join-Path $stage "runtime\$r") -Force
+}
+
+@'
+rafer-rdna4 v1.0.0 release layout
+
+Required model files (put them under models/):
+
+Qwen4 35B A3B:
+  models\Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf
+  models\Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00002-of-00002.gguf
+  models\mmproj-Qwen4-35B-A3B-F16.gguf
+  models\dflash2\qwen4-dflash2-q8_0.gguf
+
+Muse Glimmer 1.5 30B:
+  models\Muse-Glimmer-1.5-30B-Uncensored-RCO-8700M-IQ2_XXS_RM.gguf
+  models\dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf
+  models\mmproj-Muse-Glimmer-1.5-30B-Uncensored-F16.gguf
+
+Run `rafer-rdna4.exe --fetch` to download and SHA-256 verify the Muse weights, drafter and mmproj with curl.
+Place the Qwen files manually (they are not hosted by this repository).
+Only Radeon RX 9070 / RX 9070 XT (16 GiB, gfx1201) are supported. Both models launch with
+Q8 KV, the full 270,336-token context (256K + verification room), vision, tool calling and
+DFlash enabled by default when the drafter is present. Use --no-draft to disable drafting,
+--nowebui to skip opening the browser, or --help for all options.
+'@ | Set-Content -LiteralPath (Join-Path $stage 'models\README.txt') -Encoding ASCII
+
+Compress-Archive -LiteralPath $stage -DestinationPath $zip -CompressionLevel Optimal
+$hash = Get-FileHash -LiteralPath $zip -Algorithm SHA256
+"$($hash.Hash.ToLower())  $name.zip" | Set-Content -LiteralPath "$zip.sha256" -Encoding ASCII
+$size = [math]::Round((Get-Item -LiteralPath $zip).Length / 1MB, 2)
+Write-Host "Built $zip ($size MiB)"
+Write-Host "SHA-256 $($hash.Hash.ToLower())"

@@ -4,7 +4,7 @@
 
 ## rafer-rdna4 on Windows
 
-From the repository root, `.\rafer-rdna4.cmd muse -Open` or `.\rafer-rdna4.cmd qwen -Open` starts the server on loopback. The launcher sets `IE_WEBUI` to the absolute path of `engine/web/index.html`. When set, `GET /` serves that single local file. The UI uses the same origin for all requests and requires no second process. `GET /v1/models` also reports `context_length`, `chunk_size` and `draft_tokens`.
+From the repository root, `.\rafer-rdna4.exe --muse` or `.\rafer-rdna4.exe --qwen` starts the server on loopback. Without `--qwen` or `--muse`, the native executable asks which model to load. Add `--nowebui` to skip opening the browser automatically; the server still serves the local page. The default profile is a 270,336-token Q8 context with the matching vision `mmproj` and DFlash enabled automatically when its drafter is present (`--no-draft` disables it). Only RX 9070 / RX 9070 XT 16 GiB cards are supported. The launcher sets `IE_WEBUI` to the absolute path of `engine/web/index.html`. When set, `GET /` serves that single local file. The UI uses the same origin for all requests and requires no second process. `GET /v1/models` also reports `context_length`, `chunk_size` and `draft_tokens`.
 
 Muse uses the chat template in its model file (system, user, assistant, tool and images). Its default is a direct answer. Set `chat_template_kwargs.enable_thinking` to true with `reasoning_effort` set to `low`, `medium` or `high` to enable reasoning. The API separates `reasoning_content` and `content`. The chat page shows a thinking indicator and displays the answer. Muse accepts image inputs (`image_url` content parts and browser image attachments) when `models\mmproj-Muse-Glimmer-1.5-30B-Uncensored-F16.gguf` is loaded; Qwen4 uses `models\mmproj-Qwen4-35B-A3B-F16.gguf` the same way. Both models support OpenAI-style `tools` and return `tool_calls` (Muse uses the template's ATEM `<atem:function_calls>` recipient format internally and converts to standard `tool_calls` for the API). For either profile, streaming clients can opt into completed prefill counts and interval rates with `stream_options.include_progress` set to true. The resulting chunks have an empty `choices` array and a `prefill` object. See the [Muse guide](../docs/muse-rdna4.md) and [Qwen4 guide](../docs/qwen4-rdna4.md) for examples and memory settings.
 
@@ -33,14 +33,14 @@ Both build `ie-serve`, `ie-run` and every code object in `build/`: `ie_kernels.h
 
 ## 2. Start
 
-On Windows, the supported launchers are in the parent repository root and call `rafer-rdna4.cmd`:
+On Windows, the supported launchers are `rafer-rdna4.exe` and the two parent-folder bats:
 
 ```
-Launch-Qwen4.bat          # Qwen4-35B-A3B (split GSQ-RCO-IQ2_S, mmproj, DFlash2)
-Launch-Glimmer-1.5.bat    # Muse Glimmer 1.5 30B (8700M IQ2_XXS, mmproj, DFlash2)
+Launch-Qwen4.bat          # rafer-rdna4.exe --qwen %*  (Qwen4-35B-A3B, mmproj, DFlash2)
+Launch-Glimmer-1.5.bat    # rafer-rdna4.exe --muse %*  (Muse Glimmer 1.5 30B, mmproj, DFlash2)
 ```
 
-From the repository root, `.\rafer-rdna4.cmd qwen -Open` and `.\rafer-rdna4.cmd muse -Open` switch the shared background server between the two supported models. Qwen4's [long-context profile](../docs/qwen4-rdna4.md) enables a 270,336-token context, Q8 KV, sparse attention, and optional DFlash2. Muse's [profile](../docs/muse-rdna4.md) uses the 8.70 GB target, Q8 KV, bit-identical raw prefill requantization and optional Q4_0 DFlash2. Use `-DFlash off` for ordinary decoding or `-DryRun` to inspect the command.
+From the repository root, `.\rafer-rdna4.exe --qwen` and `.\rafer-rdna4.exe --muse` switch the shared background server between the two supported models. Qwen4's [long-context profile](../docs/qwen4-rdna4.md) enables a 270,336-token context, Q8 KV, sparse attention, and DFlash2 when its drafter exists. Muse's [profile](../docs/muse-rdna4.md) uses the 8.70 GB target, Q8 KV, bit-identical raw prefill requantization and Q4_0 DFlash2. Use `--no-draft` for ordinary decoding, `--nowebui` to skip the browser, or `--dry-run` to inspect the command. `rafer-rdna4.cmd` is only a thin compatibility shim.
 
 Any model can also be started directly. This example runs Qwen4 with its mmproj and DFlash2 drafter on a 16 GB card:
 
@@ -247,7 +247,7 @@ Note: on first start Open WebUI downloads a text embedding model; if the downloa
 
 ## 4b. Connecting omp (the oh-my-pi coding assistant)
 
-1. You edit `~/.omp/agent/models.yml` and add the provider below. `baseUrl` is the server's address (`http://127.0.0.1:8090/v1` with the launchers) and `id` is the server's `--name` (`qwen4-35b-a3b` for `.\rafer-rdna4.cmd qwen`, `muse-glimmer-1.5-30b-uncensored` for `.\rafer-rdna4.cmd muse`).
+1. You edit `~/.omp/agent/models.yml` and add the provider below. `baseUrl` is the server's address (`http://127.0.0.1:8090/v1` with the launchers) and `id` is the server's `--name` (`qwen4-35b-a3b` for `.\rafer-rdna4.exe --qwen`, `muse-glimmer-1.5-30b-uncensored` for `.\rafer-rdna4.exe --muse`).
 2. You run `omp --model local/qwen4-35b-a3b`, or pick it in omp with `/model`.
 
 ```yaml

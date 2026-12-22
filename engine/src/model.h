@@ -8,7 +8,7 @@
 
 #include "gguf.h"
 
-enum { ARCH_LLAMA = 0, ARCH_QWEN2 = 1, ARCH_QWEN35 = 2, ARCH_FLINT = 3, ARCH_RICURSIVE = 4, ARCH_INKLING2 = 5, ARCH_QWEN4 = 6 };
+enum { ARCH_LLAMA = 0, ARCH_QWEN2 = 1, ARCH_QWEN35 = 2, ARCH_FLINT = 3, ARCH_RICURSIVE = 4, ARCH_INKLING2 = 5, ARCH_QWEN4 = 6, ARCH_MUSE = 7 };
 enum { ROPE_NORM = 0, ROPE_NEOX = 1 }; /* NORM: pairs (2i, 2i+1); NEOX: (i, i + hd/2) */
 
 /* A weight matrix: rows x cols, y = W x. */
@@ -215,6 +215,7 @@ typedef struct {
   /* ricursive: the embedding row scale (0: none, a folded checkpoint) and the
    * FFN clamp bound (0: none) */
   float emb_scale, swiglu_clamp;
+  float logit_scale; /* Muse Glimmer: multiplier before softcapping */
   /* inkling2 / inkling2_loop */
   uint32_t n_visits, loop_start, loop_end, n_loops, loop_rank, attn_res_bs;
   uint32_t d_rel, rel_extent, d_sconv, vocab_unpadded;
@@ -367,6 +368,7 @@ char *model_detok(const model *m, uint32_t t, uint32_t *len);
 enum {
   OP_EMBED,   /* a = x <- row tok of token_embd */
   OP_RMSNORM, /* b = rmsnorm(a) * w */
+  OP_RMSNORM_ADD, /* c = a + rmsnorm(b) * v */
   OP_QUANT,   /* b = Q8(a) */
   OP_GEMV_Q4, /* b = W a (a is a Q8 buffer) */
   OP_GEMV_Q4K, /* the same for a MAT_Q4K matrix */
@@ -531,6 +533,7 @@ typedef struct {
    * EMBED: the row is multiplied by escale (ricursive embed_scale; 0: none).
    * VRES: lam, the pre-sigmoid value-residual weight of the layer. */
   float clamp, escale, lam;
+  float norm_eps; /* zero uses model.eps, Muse post-norms use 1e-8 */
   /* 1: f32 output b (or a for SWIGLU, where a == b) has no consumer and is not
    * host-visible; qo >= 0 holds the live Q8 output. GPU kernels may skip writing b. */
   uint8_t dead_b;

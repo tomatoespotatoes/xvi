@@ -7,18 +7,21 @@ param(
   [ValidateRange(1,4096)][int]$Chunk,
   [ValidateSet('auto','on','off')][string]$DFlash = 'auto',
   [string]$Drafter,
+  [string]$Mmproj,
   [ValidateSet('none','minimal','low','medium','high','xhigh','max')][string]$Effort = 'medium',
   [double]$DryMultiplier = 0,
   [string]$Name = 'qwen4-35b-a3b',
   [string]$Model,
   [switch]$Stop,
+  [switch]$Plan,
+  [int]$ReplacingProcess,
   [switch]$DryRun
 )
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
 $root = Split-Path -Parent $here
 $exe = Join-Path $here 'build\ie-serve.exe'
-if (-not $DryRun) {
+if (-not $DryRun -and -not $Plan) {
   $listener = Get-NetTCPConnection -State Listen -LocalPort $Port -LocalAddress '127.0.0.1' -ErrorAction SilentlyContinue |
     Select-Object -First 1
   if ($listener) {
@@ -38,11 +41,8 @@ if (-not $DryRun) {
   if ($Stop) { Write-Host "No Qwen4 server is listening on port $Port."; return }
 }
 $iq2 = Join-Path $root 'models\Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf'
-$ud = Join-Path $root 'models\Qwen4-35B-A3B\UD-Q2_K_XL\Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf'
-if (-not $Model) {
-  if (Test-Path -LiteralPath $iq2 -PathType Leaf) { $Model = $iq2 } else { $Model = $ud }
-}
-if (-not (Test-Path -LiteralPath $Model -PathType Leaf)) { throw "Missing $Model. Supply -Model with the first Qwen4 GGUF shard." }
+if (-not $Model) { $Model = $iq2 }
+if (-not (Test-Path -LiteralPath $Model -PathType Leaf)) { throw "Missing $Model. Supply the Qwen4-35B-A3B GGUF first shard with -Model." }
 $modelPath = (Resolve-Path -LiteralPath $Model).Path
 if ($modelPath -match '-00001-of-00002\.gguf$') {
   $second = $modelPath -replace '-00001-of-00002\.gguf$', '-00002-of-00002.gguf'
@@ -60,6 +60,12 @@ if (-not $Chunk) {
       Measure-Object -Property DedicatedUsage -Maximum
     if ($null -ne $memory.Maximum) {
       $used = [long]$memory.Maximum
+      if ($Plan -and $ReplacingProcess) {
+        # The unified runner resolves this plan before unloading the other model.
+        $resident = Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUProcessMemory -ErrorAction SilentlyContinue |
+          Where-Object Name -Like "pid_${ReplacingProcess}_*" | Measure-Object -Property DedicatedUsage -Maximum
+        if ($null -ne $resident.Maximum) { $used = [math]::Max([long]0, $used - [long]$resident.Maximum) }
+      }
       if ($used -le 768MB) { $Chunk = 4096 }
       elseif ($used -le 1024MB) { $Chunk = 3072 }
       elseif ($used -le 1280MB) { $Chunk = 2048 }
@@ -74,6 +80,18 @@ $hasDraft = Test-Path -LiteralPath $Drafter -PathType Leaf
 $useDraft = $DFlash -eq 'on' -or ($DFlash -eq 'auto' -and $fast -and $hasDraft -and $Chunk -ge 16)
 if ($useDraft -and -not $hasDraft) { throw "Missing $Drafter. Run scripts\qwen4_dflash_convert.py or use -DFlash off." }
 if ($useDraft -and $Chunk -lt 16) { throw 'Use -Chunk 16 or larger for DFlash.' }
+if (-not $Mmproj) {
+  $candidate = Join-Path $root 'models\mmproj-Qwen4-35B-A3B-F16.gguf'
+  if (Test-Path -LiteralPath $candidate -PathType Leaf) { $Mmproj = $candidate }
+}
+$mmprojPath = $null
+if ($Mmproj) {
+  if (!(Test-Path -LiteralPath $Mmproj -PathType Leaf)) { throw "Missing $Mmproj. Omit -Mmproj to run without vision." }
+  $mmprojPath = (Resolve-Path -LiteralPath $Mmproj).Path
+}
+if ($mmprojPath -and [string]::IsNullOrEmpty([Environment]::GetEnvironmentVariable('IE_IMAGE_MAX_TOKENS'))) {
+  [Environment]::SetEnvironmentVariable('IE_IMAGE_MAX_TOKENS', '4096', 'Process')
+}
 
 function Set-QwenDefault([string]$Variable, [string]$Value) {
   if ([string]::IsNullOrEmpty([Environment]::GetEnvironmentVariable($Variable))) {
@@ -124,6 +142,7 @@ $hsaco = Join-Path $here $(if ($Kv -eq 'q8') { 'build\ie_kernels_q8.hsaco' } els
 foreach ($file in @($exe, $hsaco)) {
   if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing $file. Build the Windows engine first." }
 }
+$env:IE_WEBUI = Join-Path $here 'web\index.html'
 $serveArgs = @(
   $modelPath, '--backend', 'gpu', '--hsaco', $hsaco,
   '--port', "$Port", '--ctx', "$Ctx", '--chunk', "$Chunk", '--name', $Name,
@@ -134,15 +153,21 @@ if ($useDraft) {
 } else {
   $serveArgs += @('--draft', '0')
 }
+if ($mmprojPath) {
+  $serveArgs += @('--mmproj', $mmprojPath)
+}
 if ($DryMultiplier -gt 0) {
   $dryStr = $DryMultiplier.ToString([Globalization.CultureInfo]::InvariantCulture)
   $serveArgs += @('--dry-multiplier', $dryStr, '--dry-base', '1.75', '--dry-allowed-length', '24')
 }
 $serveArgs += @(foreach ($x in $args) { if ($x -is [array]) { $x -join ',' } else { "$x" } })
+if ($Plan) {
+  return [pscustomobject]@{ Arguments = $serveArgs; Model = $Name; Context = $Ctx; Chunk = $Chunk; DFlash = $useDraft }
+}
 if ($DryRun) {
-  Write-Output ("KV=$Kv hostLayers=$env:IE_QWEN4_KV_HOST QSA=$env:IE_DSA DFlash=$useDraft | $exe " + ($serveArgs -join ' '))
+  Write-Output ("KV=$Kv hostLayers=$env:IE_QWEN4_KV_HOST QSA=$env:IE_DSA DFlash=$useDraft Vision=$([bool]$mmprojPath) | $exe " + ($serveArgs -join ' '))
   return
 }
-Write-Host "Starting $Name with $Ctx context tokens, chunk $Chunk, $Kv KV, DFlash $useDraft."
+Write-Host "Starting $Name with $Ctx context tokens, chunk $Chunk, $Kv KV, DFlash $useDraft, vision $([bool]$mmprojPath)."
 & $exe @serveArgs
 exit $LASTEXITCODE

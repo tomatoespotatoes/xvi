@@ -113,6 +113,63 @@ KERNEL ie_rmsnorm_mt(const G float *x, const G float *w, G float *y, u32 n, floa
   nf_rmsnorm_slice_f32(x, w, y, n, eps, 1.0f, (G float *)0, q, 0u, n >> 5, wgid());
 }
 
+/* 1b. Fused post-norm + residual add: y = res + rmsnorm(x) * w.
+ *     Grid: launch_t(b, K_RMSNORM_ADD_MT, (n + 1023u) / 1024u, T, args). */
+KERNEL ie_rmsnorm_add_mt(const G float *x, const G float *w, const G float *res, G float *y,
+                         u32 n, float eps, u32 xs, u32 rs, u32 ys) {
+  x = TOKC(x, xs), res = TOKC(res, rs), y = TOK(y, ys);
+  const u32 g = wgid(), th = tid(), wv = th >> 5, l = lane();
+  const u32 nb = n >> 5, b0 = g * 32u + wv * 4u, base = g * 1024u + th * 4u;
+  f32x4 own_x = {0.0f, 0.0f, 0.0f, 0.0f};
+  f32x4 own_w = {0.0f, 0.0f, 0.0f, 0.0f};
+  float ss = 0.0f;
+
+  if ((n & 1023u) == 0u && n <= 16384u) {
+    f32x4 v[16];
+#pragma unroll
+    for (u32 k = 0; k < 16u; k++)
+      v[k] = (k * 1024u < n) ? *(const G f32x4 *)(x + k * 1024u + th * 4u) : (f32x4){0.0f, 0.0f, 0.0f, 0.0f};
+    if (base < n) own_w = *(const G f32x4 *)(w + base);
+#pragma unroll
+    for (u32 k = 0; k < 16u; k++) {
+      if (k * 1024u < n) {
+        ss += (v[k].x * v[k].x + v[k].y * v[k].y) + (v[k].z * v[k].z + v[k].w * v[k].w);
+        if (k == g) own_x = v[k];
+      }
+    }
+  } else {
+    u32 k = 0u;
+    for (; (k + 1u) * 1024u <= n; k++) {
+      const f32x4 vk = *(const G f32x4 *)(x + k * 1024u + th * 4u);
+      ss += (vk.x * vk.x + vk.y * vk.y) + (vk.z * vk.z + vk.w * vk.w);
+      if (k == g) own_x = vk;
+    }
+    for (u32 i = k * 1024u + th; i < n; i += NT) {
+      const float xi = x[i];
+      ss += xi * xi;
+    }
+    if ((g + 1u) * 1024u <= n) own_w = *(const G f32x4 *)(w + base);
+  }
+
+  ss = wg_sum(ss);
+  const float s = 1.0f / __builtin_sqrtf(ss / (float)n + eps);
+
+  if ((g + 1u) * 1024u <= n) {
+    const f32x4 y4 = own_x * s * own_w;
+    const f32x4 r4 = *(const G f32x4 *)(res + base);
+    *(G f32x4 *)(y + base) = r4 + y4;
+  } else {
+    for (u32 m = 0; m < 4u; m++) {
+      const u32 b = b0 + m;
+      if (b < nb) {
+        const u32 i = b * 32u + l;
+        const float v = x[i] * s * w[i];
+        y[i] = res[i] + v;
+      }
+    }
+  }
+}
+
 /* 2. Multi-token RMSNorm with optional fused residual add (u = res + x -> optional x_out).
  *    Grid: launch_t(b, K_RMSNORM_RES_MT, (n + 1023u) / 1024u, T, args).
  *    Note: if x_out aliases x or res (in-place residual update), launch with grid_x = 1u;

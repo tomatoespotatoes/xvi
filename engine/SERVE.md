@@ -2,6 +2,12 @@
 
 `ie-serve` turns the engine into an HTTP server. Chat front ends (for example Open WebUI) can connect to it directly.
 
+## rafer-rdna4 on Windows
+
+From the repository root, `.\rafer-rdna4.cmd muse -Open` or `.\rafer-rdna4.cmd qwen -Open` starts the server on loopback. The launcher sets `IE_WEBUI` to the absolute path of `engine/web/index.html`. When set, `GET /` serves that single local file. The UI uses the same origin for all requests and requires no second process. `GET /v1/models` also reports `context_length`, `chunk_size` and `draft_tokens`.
+
+Muse uses the text chat template for system, user and assistant messages. Its default is a direct answer. Set `chat_template_kwargs.enable_thinking` to true with `reasoning_effort` set to `low`, `medium` or `high` to enable reasoning. The API separates `reasoning_content` and `content`. The chat page shows a thinking indicator and displays the answer. Muse accepts image inputs (`image_url` content parts and browser image attachments) when `models\mmproj-Muse-Glimmer-1.5-30B-Uncensored-F16.gguf` is loaded; Qwen4 uses `models\mmproj-Qwen4-35B-A3B-F16.gguf` the same way. Tool calls are not supported and return HTTP 400. For either profile, streaming clients can opt into completed prefill counts and interval rates with `stream_options.include_progress` set to true. The resulting chunks have an empty `choices` array and a `prefill` object. See the [Muse guide](../docs/muse-rdna4.md) and [Qwen4 guide](../docs/qwen4-rdna4.md) for examples and memory settings.
+
 ## Terms
 
 - **OpenAI-compatible API**: the paths and JSON format are the same as OpenAI's `/v1/chat/completions`.
@@ -23,46 +29,25 @@ Windows (no ROCm install; the ROCm wheels in `.rocm-venv` supply clang and the H
 sh build-win.sh
 ```
 
-Both build `ie-serve`, `ie-run` and every code object in `build/`: `ie_kernels.hsaco`, `ie_inkling_kernels.hsaco`, `ie_saluki_kernels.hsaco`, `ie_vision_kernels.hsaco`, the q8 and q4 KV variants and the megakernels. `ie-serve` looks for the Inkling, Saluki and vision code objects next to the file given with `--hsaco`.
+Both build `ie-serve`, `ie-run` and every code object in `build/`: `ie_kernels.hsaco`, `ie_saluki_kernels.hsaco`, `ie_vision_kernels.hsaco`, `ie_inkling_kernels.hsaco` (legacy test build), the q8 and q4 KV variants and the megakernels. `ie-serve` looks for the Saluki and vision code objects next to the file given with `--hsaco`.
 
 ## 2. Start
 
-On Windows, the two launchers in `engine/` start a server on port 8090:
+On Windows, the supported launchers are in the parent repository root and call `rafer-rdna4.cmd`:
 
 ```
-powershell -File serve-inkling2.ps1     # Inkling-2-Mini
-powershell -File serve-saluki.ps1       # Saluki-27B
-powershell -File serve-bonsai.ps1       # Ternary Bonsai 2.5 27B
-powershell -File serve-qwen4-35b.ps1    # Qwen4-35B-A3B (IQ2_S or UD-Q2_K_XL)
+Launch-Qwen4.bat          # Qwen4-35B-A3B (split GSQ-RCO-IQ2_S, mmproj, DFlash2)
+Launch-Glimmer-1.5.bat    # Muse Glimmer 1.5 30B (8700M IQ2_XXS, mmproj, DFlash2)
 ```
 
-`serve-qwen4-35b.ps1` prefers the split `GSQ-RCO-IQ2_S` model in `models\`. Its [long-context profile](../docs/qwen4-rdna4.md) enables a 270,336-token context, Q8 KV, sparse attention, and optional DFlash2. Use `-DFlash off` for ordinary decoding or `-DryRun` to inspect the command. Without that model, the launcher falls back to `models\Qwen4-35B-A3B\UD-Q2_K_XL\Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf` with an 8,192-token context, chunk 128 and drafting off.
+From the repository root, `.\rafer-rdna4.cmd qwen -Open` and `.\rafer-rdna4.cmd muse -Open` switch the shared background server between the two supported models. Qwen4's [long-context profile](../docs/qwen4-rdna4.md) enables a 270,336-token context, Q8 KV, sparse attention, and optional DFlash2. Muse's [profile](../docs/muse-rdna4.md) uses the 8.70 GB target, Q8 KV, bit-identical raw prefill requantization and optional Q4_0 DFlash2. Use `-DFlash off` for ordinary decoding or `-DryRun` to inspect the command.
 
-`serve-inkling2.ps1` serves `models\Inkling-2-Mini-Uncensored-IQ3_XXS[-fast].gguf` (`-Model PATH` for another file) with a 96K context, f16 KV, 5 DSpark drafts, the split head and `-Effort high`. `-Ctx 262144` selects the 256K profile. DSpark is used only with `-Kv f16`: `-Kv q8` or `-Kv q4` turn it off. The projector is `models\mmproj-Inkling-2-Mini-Q8_0.gguf`, else `models\mmproj-Inkling-2-Mini-Uncensored-F16.gguf` (`-NoVision` skips it). No disk cache is kept unless `-DiskCache DIR` is given.
-
-`serve-saluki.ps1` serves Saluki-27B with a 128K context, q8 KV, `--draft 7 --draft-pmin 0.4`, `IE_MTP_EMBED=1` (the head reads its own token embedding), a disk cache in `cache\prompt`, and `models\mmproj-Underdog-Saluki-27B-1.0-Q8_0.gguf` when that file exists. `-OpenCodeAdapter` and `-OpenCodeThinking` select the coding-agent profiles.
-
-### Ternary Bonsai 2.5 27B (`Q2_0`)
-
-`serve-bonsai.ps1` serves `models\Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf` (falling back to `models\Ternary-Bonsai-2.5-27B-Q2_0.gguf` with `--draft 0` if the MTP file is absent; `-Model PATH` for another file), plus `models\Ternary-Bonsai-2.5-27B-mmproj-Q8_0.gguf` for vision unless `-NoVision` is set. Defaults on RX 9070 XT (16 GB): 256K context (`-Ctx 262144`), dynamic 2 MiB VMM `q8` KV (`IE_KV_Q8=1`, `IE_KV_GROW=1`, `IE_KV_CHUNK_MB=2`, `IE_KV_PREMAP=1024`), `--chunk 128`, `--draft 7 --draft-pmin 0.42`, `-Effort medium`, `-DryMultiplier 0`, and the model card's sampling: thinking requests at temperature 1.0 (`--think-temp 1.0`), requests without thinking at 0.7, both with top-k 20 and top-p 0.95. The engine has no presence penalty, so the card's presence-penalty values do not apply.
-
-The file is GGUF type `Q2_0` (64 weights in 18 bytes: an f16 scale and 2-bit codes meaning -1, 0, +1) with `prism.hadamard.*` metadata. The weights listed there were multiplied by sign vectors and a block-wise Walsh-Hadamard matrix before quantization, so the engine applies the same rotation to the activation in front of each of them (the `OP_HADQ` op: signs, then the transform per block, then the Q8 quantization) and to the token embedding rows after the lookup. `ssm_alpha` and `ssm_beta` are not rotated and read the plain activation. The `ssm_out` input is first permuted from the tiled to the grouped head order that file stores. The loader reads the block size, the sign vectors, the weight list and `gdn_v_grouped` from the file; it accepts `prism.hadamard.version` 1 with a separate `output.weight` on `qwen35` models.
-
-- RDNA4 (`gfx1201`) custom kernels in `kernels/ie_saluki_q20_bonsai.inc`: 2-bit `Q2_0` GEMV (`t1`/`t4`/`t8`/`t16`), prefill GEMM (`rq128_q20`), and fused Hadamard-1024 RMSNorm / SwiGLU with zero register spills (set `IE_BONSAI_KERNELS=0` paired with `--draft 0` to fall back to generic kernels).
-- Zero-copy CJK+ASCII/code raw `Q2_0` MTP draft head (`98,304` rows indexing `m->out` directly, `0.39 MB` on GPU), dynamic `at_part` scratch growth, arena-shared vision scratch, and Windows DXGI local VRAM reservation (`IDXGIAdapter3::SetVideoMemoryReservation`).
-- `--dflash`, `--dspark`, `--lora` and `IE_MK=1` stop with an error when the model has rotated weights; native MTP (`--draft 1..8`) is supported with the `-mtp.gguf` file (avoid `IE_MTP_Q8=1` at 256K and `IE_FLUSH_EVERY=128` on Windows).
-- The chat template is the Qwen3.8 one (ChatML, `<think>` generation prompt, effort text for `xhigh`, `medium` and `low`), so `--effort` and `--no-think` work as with Saluki.
-- `tools/make_tiny_bonsai_gguf.py` writes a small `qwen35` model with and without the rotation (`--variant plain|hadamard|both`); `tools/cmp_llama_logprobs.py` compares an `ie-run --dump-logits` file with a llama.cpp `llama-server` on the same tokens.
-
-Any model can also be started directly. This example runs Qwen3.8-27B with a DFlash 2 drafter on a 32 GB card:
+Any model can also be started directly. This example runs Qwen4 with its mmproj and DFlash2 drafter on a 16 GB card:
 
 ```
-./build/ie-serve ~/models/q4/Qwen3.8-27B-Q4_K_M.gguf --host 127.0.0.1 --port 8000 --ctx 65536 --draft 7 \
-    --dflash ~/models/dflash2/Qwen3.8-27B-DFlash2-Q4_K_M.gguf
+./build/ie-serve models/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf --host 127.0.0.1 --port 8000 --ctx 65536 --draft 7 \
+    --dflash models/dflash2/qwen4-dflash2-q8_0.gguf --mmproj models/mmproj-Qwen4-35B-A3B-F16.gguf
 ```
-
-Drafter file: `Qwen3.8-27B-DFlash2-Q4_K_M.gguf` from `incoai/Qwen3.8-27B-DFlash2-GGUF` (1.1 GB).
-Note: with `--dflash`, the context is at most 65536 in 32 GB of VRAM. For a 131072 context, remove `--dflash`.
 
 The server binds the port first, then loads the model. When loading finishes, the log has the line `ie-serve: http://127.0.0.1:8000/v1`.
 
@@ -75,19 +60,19 @@ Note: if `--host` is not 127.0.0.1, every device on the network that can reach t
 | `--api-key KEY` | none | Requests must carry `Authorization: Bearer KEY`. The environment variable `IE_API_KEY` can also be used |
 | `--name ID` | the model file's `general.name` | Model name returned by `/v1/models`. Whitespace is replaced with `-` (Open WebUI does not accept model names with spaces), for example `Qwen3.8-27B` |
 | `--ctx N` | 8192 | Maximum number of tokens for prompt plus output. The KV cache is allocated at this size (see "Context length" below) |
-| `--draft D` | 3 when there is an MTP head, `--dflash` or `--dspark`; else 0 | Number of drafts per step (1 to 8, GPU only); 0 turns drafting off. `serve-saluki.ps1` uses 7 and `serve-inkling2.ps1` 5 (context drafting and DFlash also use this verify space) |
+| `--draft D` | 3 when there is an MTP head or `--dflash`; else 0 | Number of drafts per step (1 to 8, GPU only); 0 turns drafting off. Qwen4 and Muse launchers use 7 (context drafting and DFlash also use this verify space) |
 | `--dflash FILE` | none | Also loads the DFlash 2 drafter; at each step, DFlash or MTP is chosen by measured speed. Drafts default to 3 unless `--draft` is given. Not together with `--dspark` |
-| `--dspark FILE` | none | Loads the Inkling-2-Mini DSpark speculative drafter. Drafts default to 3 unless `--draft` is given. Not together with `--dflash`. `serve-inkling2.ps1` auto-detects `models\DSpark\Inkling-2-Mini-DSpark-Q4_K.gguf` |
-| `--hsaco FILE` | `build/ie_kernels.hsaco` | The GPU code object. The Inkling, Saluki and vision code objects are read from the same folder |
-| `--lora FILE` | none | A Qwen3.5/3.8 GGUF LoRA for the target's FFN and full-attention projections (`serve-saluki.ps1 -OpenCodeAdapter` loads one) |
-| `--mmproj FILE` | none | Multimodal ViT vision projector GGUF (`qwen3vl` for Qwen3.5/Saluki, `inkling2v` RDNA4 WMMA for Inkling-2-Mini; `0.00 MiB` persistent VRAM). `serve-inkling2.ps1` auto-detects `models\mmproj-Inkling-2-Mini-Q8_0.gguf` (`-NoVision` disables) |
+| `--dspark FILE` | none | Legacy DSpark speculative drafter option; not used by the Qwen4 or Muse profiles |
+| `--hsaco FILE` | `build/ie_kernels.hsaco` | The GPU code object. The Saluki and vision code objects are read from the same folder |
+| `--lora FILE` | none | A Qwen3.5/3.8 GGUF LoRA for the target's FFN and full-attention projections |
+| `--mmproj FILE` | none | Multimodal ViT vision projector GGUF (`qwen3vl` for Qwen4 and `muse` / `llama` vision tower for Muse Glimmer 1.5). The launchers auto-detect `models\mmproj-Qwen4-35B-A3B-F16.gguf` and `models\mmproj-Muse-Glimmer-1.5-30B-Uncensored-F16.gguf` |
 | `--draft-pmin P`, `--mtp FILE` | 0.6, none | Same as `ie-run` |
-| `--chunk N` | 1024 for Inkling-2, 512 for other models (`IE_CHUNK` overrides) | Tokens per prefill chunk (1 to 1024). `gpu_chunk_clamp()` guards VRAM: at a context of 131072 or more, Inkling-2 is held to 512 unless the q4 global KV and `IE_MOE_CACHE_SLOTS` are set and the DXGI headroom is at least 640 MiB (`IE_CHUNK_FORCE=1` skips this clamp); a chunk above 512 also shrinks while the free VRAM is below `IE_CHUNK_VRAM_MIN_MB` (default 2048) plus the extra the chunk needs. `IE_CHUNK_LONG_512=1` forces 512 at long contexts |
-| `--temp T`, `--top-k K`, `--top-p P` | by thinking mode | Used when the request does not give these parameters. Without them: a thinking request uses the model file's `general.sampling.*` (Qwen3.8 27B: 1.0, 20, 0.95), or 0.6, 20, 0.95 if the file has none; a request without thinking uses 0.7, 20, 0.8. `--think-temp T` then sets the thinking temperature alone (`serve-saluki.ps1` passes 0.6, as Saluki's model card recommends). The values in use are in the log line `ie-serve: default sampling` and in each `queued` line |
-| `--dry-multiplier M`, `--dry-base B`, `--dry-allowed-length N` | 0 (off), 1.75, 24 | The loop penalty, sampling only (`temp > 0`): a candidate that would continue a span of at least N tokens already in this answer loses `M * B^(match - N)` from its logit. Only the output counts, not the prompt; `</think>` starts new spans. A request may set `dry_multiplier`, `dry_base`, `dry_allowed_length`. `serve-inkling2.ps1` and `serve-saluki.ps1` pass 0.8 (`-DryMultiplier 0` off) |
-| `--tool-temp T` | -1 (off) | A non-thinking request that carries `tools` and sets no `temperature` uses T (a thinking request, such as an `omp` session, keeps the thinking temperature and the loop penalty). `serve-saluki.ps1` passes 0, the Saluki card's direct tool-call recipe; sampling only, so 0 (greedy) has no loop penalty. A request's own temperature wins |
+| `--chunk N` | 512 (`IE_CHUNK` overrides) | Tokens per prefill chunk (1 to 1024). `gpu_chunk_clamp()` guards VRAM: a chunk above 512 shrinks while the free VRAM is below `IE_CHUNK_VRAM_MIN_MB` (default 2048) plus the extra the chunk needs. `IE_CHUNK_LONG_512=1` forces 512 at long contexts |
+| `--temp T`, `--top-k K`, `--top-p P` | by thinking mode | Used when the request does not give these parameters. Without them: a thinking request uses the model file's `general.sampling.*`, or 0.6, 20, 0.95 if the file has none; a request without thinking uses 0.7, 20, 0.8. `--think-temp T` then sets the thinking temperature alone (the Qwen4 launcher passes 0.6). The values in use are in the log line `ie-serve: default sampling` and in each `queued` line |
+| `--dry-multiplier M`, `--dry-base B`, `--dry-allowed-length N` | 0 (off), 1.75, 24 | The loop penalty, sampling only (`temp > 0`): a candidate that would continue a span of at least N tokens already in this answer loses `M * B^(match - N)` from its logit. Only the output counts, not the prompt; `</think>` starts new spans. A request may set `dry_multiplier`, `dry_base`, `dry_allowed_length` |
+| `--tool-temp T` | -1 (off) | A non-thinking request that carries `tools` and sets no `temperature` uses T (a thinking request, such as an `omp` session, keeps the thinking temperature and the loop penalty). Sampling only, so 0 (greedy) has no loop penalty. A request's own temperature wins |
 | `--no-think` | off | Appends an empty `<think></think>` to the end of the prompt; the model does not output its reasoning |
-| `--effort E` | xhigh (Qwen), high (Inkling-2) | Reasoning effort when thinking. Qwen: xhigh, medium, low (the template's reasoning_effort). Inkling-2: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or a number from 0 to 0.99; `none` or 0 turns thinking off, and an unknown value is rejected with HTTP 400 (a request's `reasoning_effort` or `chat_template_kwargs.reasoning_effort` takes the same values) |
+| `--effort E` | xhigh | Reasoning effort when thinking: `low`, `medium`, `high` or `xhigh`; an unknown value is rejected with HTTP 400 (a request's `reasoning_effort` or `chat_template_kwargs.reasoning_effort` takes the same values) |
 | `--reasoning-budget N` | 0 (unlimited) | For Qwen chat with thinking enabled, close the reasoning block after N generated tokens and continue the answer within the request's completion limit |
 | `--queue N` | 8 | Maximum number of queued requests. Beyond that, HTTP 503 is returned |
 | `--no-cache` | off | Turns off the prompt cache; every request is computed from position 0 |
@@ -101,25 +86,10 @@ Environment variables that change how the server starts or streams (the cache va
 | `IE_CHUNK` | The prefill chunk when `--chunk` is not given (see `--chunk`) |
 | `IE_STREAM=0` | Keeps every weight in host memory until the whole model is read, instead of sending each finished layer's matrices to the GPU as the file is loaded |
 | `IE_DRAFT_HEAD=q8` | Keeps the MTP draft head at Q8_0 instead of building the smaller draft head |
-| `IE_DRAFT_VOCAB_DIR` | The folder with the draft-vocabulary shortlist maps that `IE_DRAFT_VOCAB` names (`serve-saluki.ps1` points it at `data\mtp-vocab-pilot\maps\default`) |
+| `IE_DRAFT_VOCAB_DIR` | The folder with the draft-vocabulary shortlist maps that `IE_DRAFT_VOCAB` names |
 | `IE_DS_W1_HOST=1` | Keeps the DSpark Markov embedding table (`markov.w1.weight`) in pinned host memory instead of VRAM (default: VRAM) |
 | `IE_DRY_TOOL_PAUSE=0` | Keeps the loop penalty active inside tool-call blocks (it is paused there by default) |
 | `IE_HIP_DEVICE=N` | Windows: picks the GPU for `scripts/env-rocm.ps1` (sets `HIP_VISIBLE_DEVICES`); use it on a PC with an integrated GPU when the detection does not find the RX 9070 XT |
-
-### DSpark drafter for Inkling-2-Mini
-
-No published GGUF is written in the `dspark` layout that `--dspark` reads: Unsloth and AtomicChat
-ship the same 3-layer head in llama.cpp's `dflash` layout. `scripts/inkling2_dspark_convert.py` builds
-the `dspark` file from `mtp.safetensors` and `config.json` of thinkingmachines/Inkling-2-Mini
-(`--type Q4_K` by default, or `Q8_0`; `--ggml-dir` is a llama.cpp release folder):
-
-```bash
-python scripts/inkling2_dspark_convert.py mtp.safetensors config.json \
-    models/DSpark/Inkling-2-Mini-DSpark-Q4_K.gguf --ggml-dir /path/to/llama-bNNNNN-bin-win-vulkan-x64
-```
-
-`serve-inkling2.ps1` then finds it automatically (`models\DSpark\Inkling-2-Mini-DSpark-Q4_K.gguf`, else
-`...-Q8_0.gguf`; `-Dspark PATH` overrides).
 
 ## 3. API
 
@@ -133,27 +103,19 @@ The paths also work without the `/v1` prefix (`/health`, `/models`, `/chat/compl
 
 The role in `messages` can be system, user, assistant or tool (developer is treated as system). Content may be a string or an array of OpenAI content parts (`text`, plus `image_url` when `--mmproj` is loaded).
 
-### Inkling-2-Mini GGUF layouts
+### Quantized model formats
 
-Inkling-2-Mini runs a block of its layers three times (the loop: 24 physical layers, 48 layer visits). `ie-serve` and `ie-run` load two GGUF layouts of it, and the same weights give the same logits in both:
-
-- the engine's own (`general.architecture = inkling2`): `num_loops`, `loop.core_start`, `loop.core_end`, and the combined `loop_res_query.weight` and `loop_kv_res_query.weight` tensors;
-- llama.cpp's converter (`inkling2_loop`, for example AtomicChat's GGUFs): `loop.count`, `loop.start`, `loop.end`, and one `blk.N.loop_msg_query.weight` (`dim x 4`: the q, k, v and ffn queries) per core layer.
-
-At load the engine prints the loop it found, for example `inkling2: loop 3x over layers 6..18 (48 layer visits, 24 physical)`. It refuses a file that has loop tensors but no loop metadata, and a file with `loop.varying` set (variable-depth loops are not supported). Without its loop the model still produces text, but the text degenerates into repetition.
-
-`tools/check_inkling_loop_layouts.sh` (part of `make test` on Linux; run it by hand after `sh build-win.sh test` on Windows) checks both layouts and both refusals on a tiny model, on the CPU backend.
-
-The loader reads expert tensors of type `IQ3_XXS`, `IQ4_NL`, `IQ4_XS`, `IQ3_S`, `Q4_K`, `Q5_K`, `Q6_K` and `Q8_0` (`src/model.c`). The hand-tuned Inkling kernels are written for the `IQ3_XXS` gate/up and `IQ4_NL` down layout of the AtomicChat IQ3_XXS files. `NVFP4` (ggml type 40, used by the unsloth `UD-*` files) and `Q5_0` experts (the AtomicChat `AD-Q4_K` down tensors) are not supported; see [#17](https://github.com/SaloQT/rdna4-amd-infer/issues/17) and the [roadmap](https://github.com/SaloQT/rdna4-amd-infer/issues/29).
+The loader reads Qwen4's mixed IQ/MoE experts and Muse Glimmer 1.5's IQ2_XXS dense matrices through the quantized matmul paths (`src/model.c`, `src/hip.c`). Qwen4's split Engram shard stays memory-mapped on the host, and Muse's Q2_K embedding table is looked up directly on the GPU without a second Q8 copy.
 
 ### Multimodal vision (`--mmproj`)
 
-When started with `--mmproj FILE`, `ie-serve` auto-detects the projector architecture from `clip.vision.projector_type` (`qwen3vl` for Qwen3.5/Saluki, `inkling2v` for Inkling-2-Mini) and accepts OpenAI `image_url` content parts (`data:image/...;base64,...` or `file://` URLs). Images are decoded with Windows WIC on Windows and with libpng/libjpeg on Linux, so image input works on every build; PNG and JPEG are supported and any other format is rejected.
+When started with `--mmproj FILE`, `ie-serve` auto-detects the projector architecture (`qwen3vl` for Qwen4, and the Muse Glimmer 1.5 Llama vision tower with its channel-outer projector) and accepts OpenAI `image_url` content parts (`data:image/...;base64,...` or `file://` URLs). Images are decoded with Windows WIC on Windows and with libpng/libjpeg on Linux, so image input works on every build; PNG and JPEG are supported and any other format is rejected.
 
-- **Inkling-2-Mini (`inkling2v` RDNA4 WMMA):** Uses 10 `gfx1201` WMMA kernels (`kernels/ie_vision_wmma_r14.inc`; `28.8 - 30.1 ms` @ `640x640`, `49.2 - 50.2 ms` @ `1040x1040`, `73.4 - 75.9 ms` @ `1280x1280` with `mmproj-Inkling-2-Mini-Q8_0.gguf`, up to `26.4x` faster than scalar ViT; see the [technical notes](../docs/technical-notes.md)). Double-buffered async H2D streaming borrows the idle LLM prefill arena (`0.00 MiB` persistent VRAM), keeping 64K FP16 and 256K `q4rot` + DSpark + H38 flat within 16 GB VRAM. `serve-inkling2.ps1` auto-detects `models\mmproj-Inkling-2-Mini-Q8_0.gguf` (`-Mmproj PATH` / `-NoVision` overrides).
+- **Qwen4 35B A3B:** `mmproj-Qwen4-35B-A3B-F16.gguf` supplies the Qwen3-VL style patch embedder and merger. The chat page lets you attach PNG/JPEG images directly.
+- **Muse Glimmer 1.5 30B:** `mmproj-Muse-Glimmer-1.5-30B-Uncensored-F16.gguf` supplies the window-permuted 2D RoPE, exact erf GELU and 3-layer channel-outer projector.
 - **Prompt & disk caching:** Repeated images (keyed by decoded image bytes) hit an 8-slot in-memory vision embedding LRU cache (`vision: cache hit`), and multi-turn follow-ups reuse cached vision KV rows in RAM. Disk checkpoints stop at the first image position so pre-image system prompts remain disk-cached without writing non-reconstructible vision KV rows to disk.
 
-The server builds the prompt from the template in the model file (`--show-template`), without handling tools and images. The description below is for the Qwen ChatML template. Inkling-2-Mini, flint and MiMo v2.6 files get their own renderers in `src/chat.c` (`chat_render_inkling2`, `chat_render_flint`, `chat_render_mimo`); For other models, `IE_CHAT_TEMPLATE=qwen|mimo` overrides the detection of the MiMo template.
+The server builds the prompt from the template in the model file (`--show-template`), handling text, images and supported tool calls. The description below is for the Qwen ChatML template. Muse Glimmer 1.5 uses its Llama chat renderer in `src/chat.c`; legacy `IE_CHAT_TEMPLATE=qwen|mimo` overrides remain accepted for compatibility.
 
 - When thinking is on, the prompt starts with a system message holding the reasoning effort instruction (there is none for medium).
 - The prompt ends with `<|im_start|>assistant\n<think>\n`. So the server adds `<think>\n` at the start of the answer, and the client sees a complete `<think>…</think>` block.
@@ -172,7 +134,7 @@ Term: a **tool call** is when the model does not answer directly but asks the cl
 5. The assistant `tool_calls` in the history (`arguments` is a JSON string) and the results with the `tool` role are written back into the prompt according to the template.
 6. If a `<tool_call>` block is incomplete (for example `max_tokens` was reached), the server returns it as plain text.
 
-This is the Qwen format. Inkling-2-Mini writes a tool call as a JSON block between `<|content_invoke_tool_json|>` and `<|end_message|>` (`chat_parse_inkling2_tool`); the server converts it to `tool_calls` the same way.
+This is the Qwen format. Muse Glimmer 1.5 does not define a tool-call template in its model file; requests with `tools` are rejected by the Muse profile.
 
 To use tools in Open WebUI: Admin Panel → Settings → Models → edit Qwen3.8 27B → Advanced Params → set Function Calling to "Native".
 
@@ -189,30 +151,29 @@ The prompt in the example is `用三段话介绍上海的历史` ("Introduce the
 
 Term: the **prompt cache** means that when a new request's prompt starts the same as the previous request's, the server skips the identical part and computes only the new tokens.
 
-1. The KV cache keeps the tokens of the last request at their positions. The linear attention (GDN) state cannot be rolled back to an earlier position, so the server keeps **checkpoints**: copies of the linear attention state, the convolution ring and the MTP h input after the first N tokens (about 160 MB of host memory each for Saluki 27B; the KV cache is not copied).
+1. The KV cache keeps the tokens of the last request at their positions. The linear attention (GDN) state cannot be rolled back to an earlier position, so the server keeps **checkpoints**: copies of the linear attention state, the convolution ring and the MTP h input after the first N tokens (the KV cache is not copied).
 2. A new request continues from the latest checkpoint inside its first tokens that equal the cached ones, and computes only from there. The checkpoints past its first different token are dropped.
 3. A request adds checkpoints:
    - at the start of the line where its prompt first differs from the cached tokens (after the last newline token, at most 512 tokens back), so that the next prompt that changes in the same place (an agent's system prompt with a recalled-memories block, a date or a session id near its end) continues from there, even when its first different token comes a few tokens earlier in that line;
    - every `IE_CACHE_EVERY` positions (default 4096; spaced wider if more would fill half the cache);
    - before the last token of the prompt (the same prompt again);
    - at the end of the answer (the next turn of the conversation).
-4. At most `IE_CACHE_CKPT` checkpoints are kept (default 16, 2 to 64; for models with sliding window layers, 2 in VRAM, or 8 in host RAM on Inkling-2 unless `IE_SNAP_HOST=0`). A full cache first drops periodic ones, then the least recently used; the places where a prompt changed go last.
+4. At most `IE_CACHE_CKPT` checkpoints are kept (default 16, 2 to 64; `IE_SNAP_HOST=0` keeps sliding-window snapshots in VRAM). A full cache first drops periodic ones, then the least recently used; the places where a prompt changed go last.
 5. In a multi-turn conversation, the previous turn's prompt and answer (including the reasoning) are not computed again; only the new user message is computed. A request with another start (an agent's subagent, Open WebUI's title request) writes over the positions past the first different token; the conversation's next request continues from the latest checkpoint before that token.
 6. With the cache, the prompt is split into chunks differently than without it, so the numerical results are close but not bitwise identical. With greedy decoding, the answers in the checks were identical (see section 6).
 7. With MTP, a stop token inside the drafts is no longer accepted, so the model does not compute past the stop token. The output does not change.
 8. The log line of each request: `cached N` with where it continued from (`with the last answer`, `with the last prompt`, `from where a prompt changed`, `from a checkpoint`, `from the disk cache`, `from where a prompt is likely to change`), the tokens in common with the cached ones and the checkpoints kept. With `IE_SERVE_DEBUG=1`, the log prints the tokens around the first different position. Every `IE_HIT_LOG_N` requests (default 10) and when idle, a `cache:` line gives the hit rate: prompt tokens, cached tokens and their share, how many came from the disk cache, and the totals since the start.
 9. **Checkpoints where a prompt is likely to change** (`IE_CACHE_MARKS`, default `256,1024,4096`; `0`: none): agents put what changes per session (recalled memories, date, working directory) at the end of the system prompt. A request that computes a long system prompt adds checkpoints at the starts of the lines about 256, 1024 and 4096 tokens before its end, and one at the start of the last user message (a tool result counts). The next session continues within a few hundred tokens of its change, before any earlier session showed where that is. With the disk cache, the distances to the places where system prompts did differ are kept (`policy-splits.txt`, the last 16) and get checkpoints too. `IE_CACHE_MARK_GAP` (128): the least distance to another checkpoint.
-10. **Disk cache** (`IE_DISK_CACHE=DIR`; off unless set, `serve-saluki.ps1` sets the lab's `cache\prompt`), as DeepSeek's context caching on disk. The memory cache holds one conversation's tokens: another conversation, or a restart, loses them. With the disk cache, checkpoints go to files in DIR, each with the K/V rows of the positions before it. The rows are in blocks of 1024 positions, each named by a hash of every token up to its end, so a conversation's checkpoints share them. A prompt continues from the furthest checkpoint on disk whose tokens it starts with, when that is further than the checkpoints in memory; when that one is still being written (a quick return), the engine finishes writing it first.
-    - **Agent prefixes:** requests whose User-Agent starts with `omp/` or `opencode/` get persistent checkpoints at tool and system boundaries (not on Inkling-2, flint or MiMo; OpenCode requests need `tools` and `IE_OPENCODE_PREFIX=1`). The engine learns additional positions from exact token matches when tool schemas or system text change. It queues new prefix copies after generation. `IE_OMP_PREFIX=0` disables OMP checkpoints. `IE_OPENCODE_PREFIX=1` enables OpenCode checkpoints and is the default of `serve-saluki.ps1 -OpenCodeAdapter` and `-OpenCodeThinking`. Those launcher profiles default to 2 GB each for the RAM tier and the pinned pool, with backpressure on disk writes starting at `IE_DISK_QUEUE_GB=1` (the server's own default is 4, clamped to 0.125 - 4).
+10. **Disk cache** (`IE_DISK_CACHE=DIR`; off unless set), as DeepSeek's context caching on disk. The memory cache holds one conversation's tokens: another conversation, or a restart, loses them. With the disk cache, checkpoints go to files in DIR, each with the K/V rows of the positions before it. The rows are in blocks of 1024 positions, each named by a hash of every token up to its end, so a conversation's checkpoints share them. A prompt continues from the furthest checkpoint on disk whose tokens it starts with, when that is further than the checkpoints in memory; when that one is still being written (a quick return), the engine finishes writing it first.
+    - **Agent prefixes:** requests whose User-Agent starts with `omp/` or `opencode/` get persistent checkpoints at tool and system boundaries (OpenCode requests need `tools` and `IE_OPENCODE_PREFIX=1`). The engine learns additional positions from exact token matches when tool schemas or system text change. It queues new prefix copies after generation. `IE_OMP_PREFIX=0` disables OMP checkpoints. `IE_OPENCODE_PREFIX=1` enables OpenCode checkpoints; set `IE_DISK_QUEUE_GB` (default 4, clamped to 0.125 - 4) to tune backpressure on disk writes.
     - **What is written:** the places where a prompt differed or is likely to, the latest prompt end and answer end, and the deepest periodic checkpoint below them; under 1024 tokens nothing (`IE_DISK_MIN`). `IE_DISK_ADMIT=all`: every checkpoint.
     - **When:** not after each request. When a request leaves the conversation in memory (its checkpoints would be dropped), when no request came for `IE_DISK_IDLE_S` seconds (default 10; 0: after each request), and before a full memory cache drops one. The engine copies them to host memory (pinned, up to `IE_DISK_PINNED_GB`, default 4); a disk thread writes the files while the next request runs. An agent's session writes nothing between its requests; a server stopped within 10 s of a request loses that request's checkpoints.
-    - **Files** (format 3 raw default; opt-in format 4 byte-shuffled adaptive LZ4 via `IE_DISK_LZ4=1` + `IE_DCACHE_UNSHUF=1`, backward-compatible with v3): a 64-byte header with the times the checkpoint was read, sections at 4096-byte offsets, read with unbuffered overlapped / Windows IoRing reads (`IE_DISK_IORING=1` default ON, `=0` opts out; `16 MB` chunks, `8` blocks ahead) and async pipelined H2D KV transfer (`IE_KV_H2D_PIPE=1` default ON, `=0` opts out; `IE_DISK_DIRECT=0`: through the system cache; `IE_DISK_CHUNK_MB`, `IE_DISK_AHEAD`). A snapshot holds the linear attention state, the 3 conv ring slots before its position (the GPU's ring has 32; a resume reads only those) and the MTP h input: 157 MB on Saluki 27B.
+    - **Files** (format 3 raw default; opt-in format 4 byte-shuffled adaptive LZ4 via `IE_DISK_LZ4=1` + `IE_DCACHE_UNSHUF=1`, backward-compatible with v3): a 64-byte header with the times the checkpoint was read, sections at 4096-byte offsets, read with unbuffered overlapped / Windows IoRing reads (`IE_DISK_IORING=1` default ON, `=0` opts out; `16 MB` chunks, `8` blocks ahead) and async pipelined H2D KV transfer (`IE_KV_H2D_PIPE=1` default ON, `=0` opts out; `IE_DISK_DIRECT=0`: through the system cache; `IE_DISK_CHUNK_MB`, `IE_DISK_AHEAD`). A snapshot holds the linear attention state, the 3 conv ring slots before its position (the GPU's ring has 32; a resume reads only those) and the MTP h input.
     - **RAM tier & idle pre-warming:** `IE_DISK_RAM_GB` (default 8) keeps recently written/read blocks in host RAM, and `IE_DISK_PREWARM=1` (default ON, `=0` opts out) warms unwarmed disk blocks into host RAM during idle ticks (<= 16 MiB/tick, 8 GiB OS available-RAM guard, 0 GPU calls). `IE_RAM_CACHE_GB=N` (opt-in, default 0) enables OS-guarded Host-RAM Radix L2 caching (including RAM-only mode when `IE_DISK_CACHE` is unset).
-    - **Ephemeral side-request immunity (Inkling-2):** When a short divergent request arrives while a long conversation is cached, the overwritten KV prefix is stashed and restored afterward so the long conversation survives (`IE_EPHEMERAL_CACHE=0` disables; `IE_EPHEM_FAST=1` default ON uses GPU `K_COPY_LIST` + pinned DMA stash, `=0` falls back to host RAM `kv_io`).
+    - **Ephemeral side-request immunity:** When a short divergent request arrives while a long conversation is cached, the overwritten KV prefix is stashed and restored afterward so the long conversation survives (`IE_EPHEMERAL_CACHE=0` disables; `IE_EPHEM_FAST=1` default ON uses GPU `K_COPY_LIST` + pinned DMA stash, `=0` falls back to host RAM `kv_io`).
     - **Limit** (`IE_DISK_CACHE_GB`, default 100): over it, files of another setup go first (oldest first), then checkpoints never read, then the rest (least recently used first); checkpoints placed at a split or a mark count as read. Blocks go when no checkpoint needs them.
     - The files are tied to the model, MTP head and hsaco files (size and time) and the cache format (`IE_KV_Q4`, `IE_KV_Q8`, `IE_KV_ROT`, `IE_MTP_EMBED`); files of another setup are not read. Not with the CPU backend's sliding window layers or DFlash (`tools/dcache_*_check.c` run it on the CPU with the tiny models).
     - `IE_DISK_STATE16=1` (off): snapshots stored as int16 with a scale per 128 values, files 42% smaller; the first-token logits after a resume moved by up to 0.12, so it is not the default. Lossless compression saves about 14% and makes no load faster.
-    - Measured on Saluki 27B (26.7K-token omp-shaped prompt, 22.9 s to compute): back to it after another prompt 0.85 s (first-token logits identical to a resume from memory); after a restart 0.61 s (739 MB from the disk in 0.39 s); a new session with other memories 0.96 s (continued from 26,413).
 
 ### Context length
 
@@ -286,8 +247,8 @@ Note: on first start Open WebUI downloads a text embedding model; if the downloa
 
 ## 4b. Connecting omp (the oh-my-pi coding assistant)
 
-1. You edit `~/.omp/agent/models.yml` and add the provider below. `baseUrl` is the server's address (`http://127.0.0.1:8090/v1` with the launchers) and `id` is the server's `--name` (`inkling2-uncensored` for `serve-inkling2.ps1`, `saluki` for `serve-saluki.ps1`).
-2. You run `omp --model local/inkling2-uncensored`, or pick it in omp with `/model`.
+1. You edit `~/.omp/agent/models.yml` and add the provider below. `baseUrl` is the server's address (`http://127.0.0.1:8090/v1` with the launchers) and `id` is the server's `--name` (`qwen4-35b-a3b` for `.\rafer-rdna4.cmd qwen`, `muse-glimmer-1.5-30b-uncensored` for `.\rafer-rdna4.cmd muse`).
+2. You run `omp --model local/qwen4-35b-a3b`, or pick it in omp with `/model`.
 
 ```yaml
 providers:
@@ -301,11 +262,11 @@ providers:
       supportsReasoningEffort: true
       supportsStore: false
     models:
-      - id: inkling2-uncensored
-        name: Inkling-2-Mini (ie-serve)
+      - id: qwen4-35b-a3b
+        name: Qwen4 35B A3B (ie-serve)
         reasoning: true
         input: [text, image]
-        contextWindow: 98304
+        contextWindow: 270336
         maxTokens: 16384
         cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0}
 ```
@@ -346,7 +307,7 @@ Each request has one line in the log: the number of prompt tokens, the prefill s
 5. Tool-call generation: the model called two tools in one turn (Shanghai, Beijing, `days` is the integer 2); `tool_calls` was returned when streaming;
    after the tool results were sent back, the model gave the correct final answer.
 
-6. Prompt cache: `build/cache_check` first runs prompt A, then "A plus the answer plus 7 tokens" (continues from the end of the answer), then the same prompt again (from the end of the prompt), then the same prompt without the cache; then three prompts with the same first 100 tokens, a line that starts at 91 and other tails (the third differs earlier in that line, at 95, and continues from the checkpoint the second left at 91) and the third without the cache. On the CPU the answers must be the same. The same check was run with Saluki 27B through ie-serve.
+6. Prompt cache: `build/cache_check` first runs prompt A, then "A plus the answer plus 7 tokens" (continues from the end of the answer), then the same prompt again (from the end of the prompt), then the same prompt without the cache; then three prompts with the same first 100 tokens, a line that starts at 91 and other tails (the third differs earlier in that line, at 95, and continues from the checkpoint the second left at 91) and the third without the cache. On the CPU the answers must be the same. The same cache check was run with the supported GPU models through ie-serve.
    - CPU (computed token by token): the sampled answers are identical for Qwen3.5-0.8B (which has linear attention) and the small model. `make test` includes this check on the small model.
    - GPU (27B): with greedy decoding, the answers are identical with or without the cache and with or without MTP. With temperature-1 full-vocabulary sampling, the answers differ, because the prompt chunking differs.
    - Real conversation: a 5,385-token document plus a question; the second turn skips 5,469 tokens, and prefill drops from 6.7 s to 0.13 s.
@@ -386,5 +347,5 @@ Environment variables for testing: `IE_EXTRA_STOP=ID` adds a stop token; `IE_SER
 - Only one request runs at a time. Other requests queue.
 - There is one KV cache: a request with another start writes over the positions past its first different token (the checkpoints before that token stay).
 - `stop` strings, `logprobs` and `n > 1` are not supported. `tool_choice` only recognizes `"none"`; forcing a call to a specific tool is not supported. Images require `--mmproj`; PNG and JPEG are decoded from `data:image/...` / `file://` URLs.
-- Only GPT2 byte-level vocabularies are supported. Chat templates: ChatML (Qwen2, Qwen3.5, Qwen3.8), Inkling-2-Mini, flint and MiMo v2.6.
+- Only GPT2 byte-level vocabularies are supported. Chat templates: ChatML for Qwen4 and the Llama chat template for Muse Glimmer 1.5.
 - It listens on IPv4 addresses only.

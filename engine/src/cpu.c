@@ -419,7 +419,7 @@ static float silu(float x) { return x / (1.0f + expf(-x)); }
  * the first nrot dims (NEOX pairs; not if norope), into dst. */
 static void qk_head(const model *m, const float *src, const float *w, const float *cs, const float *sn, float *dst, int norope) {
   rmsnorm(src, w, dst, m->hd, m->eps);
-  if (!norope) rope(dst, 1, m->hd, m->n_rot, 1, cs, sn);
+  if (!norope) rope(dst, 1, m->hd, m->n_rot, m->rope == ROPE_NEOX, cs, sn);
 }
 
 /* MoE routing: sigmoid (flint/inkling2) or softmax (qwen4), top K (ties: smaller index),
@@ -852,9 +852,13 @@ static uint32_t cpu_step(backend *bk, uint32_t tok, uint32_t pos, float *logits,
         if (m->arch == ARCH_INKLING2 && B->base.ext_rows && B->base.ext_rows[0] && o->v == &m->tok_norm) {
           memcpy(bb, B->base.ext_rows[0], (size_t)m->dim * 4u);
         } else {
-          rmsnorm(a, o->v->f, bb, o->n, m->eps);
+          rmsnorm(a, o->v->f, bb, o->n, o->norm_eps ? o->norm_eps : m->eps);
         }
         if (qo) cpu_quant_q8(bb, qo, o->n / 32);
+        break;
+      case OP_RMSNORM_ADD:
+        rmsnorm(bb, o->v->f, cc, o->n, o->norm_eps ? o->norm_eps : m->eps);
+        for (u32 j = 0; j < o->n; j++) cc[j] = a[j] + cc[j];
         break;
       case OP_QUANT: cpu_quant_q8(a, (uint8_t *)bb, o->n / 32); break;
       case OP_HADQ: /* the rotated input of a Hadamard-folded matrix (core/ie_hadq.h), then Q8 as OP_QUANT */
@@ -880,7 +884,7 @@ static uint32_t cpu_step(backend *bk, uint32_t tok, uint32_t pos, float *logits,
         }
         if (o->nv) { /* the fused RMSNorm of the result */
           float *ny = (float *)BUF(B, o->nout);
-          rmsnorm(bb, o->nv->f, ny, o->w->rows, m->eps);
+          rmsnorm(bb, o->nv->f, ny, o->w->rows, o->norm_eps ? o->norm_eps : m->eps);
           if (o->nq >= 0) cpu_quant_q8(ny, (uint8_t *)BUF(B, o->nq), o->w->rows / 32);
         }
         break;
@@ -1096,7 +1100,10 @@ static uint32_t cpu_step(backend *bk, uint32_t tok, uint32_t pos, float *logits,
         break;
       }
       case OP_LOGIT_CAP:
-        for (u32 j = 0; j < o->nh; j++) bb[j] = o->clamp > 0.0f ? o->clamp * tanhf(a[j] / o->clamp) : a[j];
+        for (u32 j = 0; j < o->nh; j++) {
+          const float v = a[j] * (o->escale ? o->escale : 1.0f);
+          bb[j] = o->clamp > 0.0f ? o->clamp * tanhf(v / o->clamp) : v;
+        }
         for (u32 j = o->nh; j < o->n; j++) bb[j] = -1e30f;
         break;
       case OP_QSA_INDEX:
@@ -1186,8 +1193,8 @@ static uint32_t cpu_step(backend *bk, uint32_t tok, uint32_t pos, float *logits,
     /* IE_DUMP_OPS=1: the first floats of each op's output buffer, to compare
      * against a reference implementation op by op (debug only). */
     if (B->dump) {
-      /* the op's own output: OP_ADD writes c, OP_GATE rewrites a, the rest write b */
-      const int to_c = o->kind == OP_ADD, to_a = o->kind == OP_GATE;
+      /* the op's own output: OP_ADD/OP_RMSNORM_ADD write c, OP_GATE rewrites a, the rest write b */
+      const int to_c = o->kind == OP_ADD || o->kind == OP_RMSNORM_ADD, to_a = o->kind == OP_GATE;
       const int ob = to_c ? o->c : to_a ? o->a : (o->b >= 0 ? o->b : o->a);
       const uint32_t oo = to_c ? o->coff : to_a ? o->aoff : (o->b >= 0 ? o->boff : o->aoff);
       const float *ov = ob >= 0 ? (const float *)((char *)BUF(B, ob) + oo) : NULL;
@@ -1280,8 +1287,17 @@ void cpu_df_run(backend *bk, int sec, const uint32_t *toks, uint32_t T, uint32_t
         for (u32 t = 0u; t < T; t++) {
           const float *a = (const float *)((const char *)BUF_T(B, o->a, t) + o->aoff);
           float *bb = (float *)((char *)BUF_T(B, o->b, t) + o->boff);
-          rmsnorm(a, o->v->f, bb, o->n, m->eps);
+          rmsnorm(a, o->v->f, bb, o->n, o->norm_eps ? o->norm_eps : m->eps);
           if (o->qo >= 0) cpu_quant_q8(bb, (uint8_t *)BUF_T(B, o->qo, t), o->n / 32u);
+        }
+        break;
+      case OP_RMSNORM_ADD:
+        for (u32 t = 0u; t < T; t++) {
+          const float *a = (const float *)((const char *)BUF_T(B, o->a, t) + o->aoff);
+          const float *bb = (const float *)((const char *)BUF_T(B, o->b, t) + o->boff);
+          float *cc = (float *)((char *)BUF_T(B, o->c, t) + o->coff);
+          rmsnorm(bb, o->v->f, cc, o->n, o->norm_eps ? o->norm_eps : m->eps);
+          for (u32 j = 0u; j < o->n; j++) cc[j] = a[j] + cc[j];
         }
         break;
       case OP_QUANT:
@@ -1320,7 +1336,7 @@ void cpu_df_run(backend *bk, int sec, const uint32_t *toks, uint32_t T, uint32_t
           }
           if (o->nv) {
             float *ny = (float *)BUF_T(B, o->nout, t);
-            rmsnorm(bb, o->nv->f, ny, o->w->rows, m->eps);
+            rmsnorm(bb, o->nv->f, ny, o->w->rows, o->norm_eps ? o->norm_eps : m->eps);
             if (o->nq >= 0) cpu_quant_q8(ny, (uint8_t *)BUF_T(B, o->nq, t), o->w->rows / 32u);
           }
         }

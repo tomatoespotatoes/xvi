@@ -12,6 +12,7 @@ struct backend {
    * not NULL) and returns the argmax token. ms: time of the step. */
   uint32_t (*step)(backend *b, uint32_t tok, uint32_t pos, float *logits, double *ms);
   void (*close)(backend *b);
+  void (*sync)(void); /* optional fence for observable prefill progress */
   /* GPU only (NULL on the CPU). Run section sec of the op list (0: the
    * model, 1: the MTP head, 4: the MTP layer without its output head;
    * DFlash: 2 the drafter context, 3 the drafter block; out unused for

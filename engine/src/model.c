@@ -553,7 +553,9 @@ static void load_vec(vec *v, gguf_file *g, const char *name, uint32_t n, int opt
  * every word once, reads inside the source, and keeps each nibble. */
 void repack_q4(mat *w, const uint8_t *src) {
   uint32_t rows = w->rows, nb = w->nb;
-  if (!ie_sizes_ok(rows, nb)) ie_die("Q4_0 matrix %ux%u: outside ie_sizes_ok (rows < 2^18, blocks < 512)", rows, w->cols);
+  /* Wide DFlash projections use the same indices with the tighter Q8
+   * product bound (rows * nb < 2^26, so even 34-byte blocks fit). */
+  if (!ie_sizes_ok(rows, nb) && !ie_q8_sizes_ok(rows, nb)) ie_die("Q4_0 matrix %ux%u: outside repack bounds", rows, w->cols);
   w->qw = ie_alloc((size_t)rows * nb * 16);
   w->qs = ie_alloc((size_t)rows * nb * 2);
   for (u32 r = 0; r < rows; r++)
@@ -745,6 +747,7 @@ static void quant_q8_0_bytes(const float *x, uint64_t n, uint8_t *out) {
  * half the bytes): it runs one token at a time (drafts, and the last token
  * of a verify), and its results only choose the drafts, not the output. */
 static int q4_as_q8;
+static int df_wide_q4;
 /* Q5_K as MAT_Q5K (1), or requantized to Q8_0 at load (0: the models before
  * flint keep their measured path; IE_Q5K_NATIVE=0/1 overrides) */
 static int native_q5k;
@@ -799,7 +802,8 @@ static void load_mat_src(mat *w, uint32_t ttype, const uint8_t *data, const char
   }
   const int kq = cols % 256 == 0 && ie_q4k_sizes_ok(rows, cols / 32) && emb != 1;
   const uint32_t rqt = rq_tag(ttype); /* the MAT_RAWQ tag (mat.sub) of a raw type */
-  if (ttype == GGML_Q4_0 && ie_sizes_ok(rows, cols / 32) && !q4_as_q8) {
+  if (ttype == GGML_Q4_0 && !q4_as_q8 &&
+      (ie_sizes_ok(rows, cols / 32) || (df_wide_q4 && ie_q8_sizes_ok(rows, cols / 32)))) {
     w->kind = MAT_Q4;
     w->nb = cols / 32;
     repack_q4(w, data);
@@ -1632,7 +1636,9 @@ static void qwen4_layer(model *m, layer *L, gguf_file *g, uint32_t i, uint32_t i
  * embeddings (0) into the normed attention input, so v_proj reads a different
  * vector than q_proj and k_proj; the gate is a full matrix on that same normed
  * input. */
-static void ricursive_layer(model *m, layer *L, gguf_file *g, uint32_t i, uint32_t win, int norope) {
+/* Muse Glimmer shares these projections and pre/post norms, with no
+ * value residual and adjacent-pair RoPE in its sliding layers. */
+static void perinorm_layer(model *m, layer *L, gguf_file *g, uint32_t i, uint32_t win, int norope) {
   const uint32_t qd = m->n_head * m->hd, kvd = m->n_kv * m->hd;
   char n[128];
 #define NAME(s) (snprintf(n, sizeof n, "blk.%u." s, i), n)
@@ -1645,7 +1651,7 @@ static void ricursive_layer(model *m, layer *L, gguf_file *g, uint32_t i, uint32
   load_vec(&L->pffn, g, NAME("post_ffw_norm.weight"), m->dim, 0);
   load_vec(&L->q_norm, g, NAME("attn_q_norm.weight"), m->hd, 0);
   load_vec(&L->k_norm, g, NAME("attn_k_norm.weight"), m->hd, 0);
-  {
+  if (m->arch == ARCH_RICURSIVE) {
     vec lam;
     load_vec(&lam, g, NAME("attn_vres_lambda.weight"), 1, 0);
     L->lam = lam.f[0];
@@ -1901,13 +1907,14 @@ void model_load_lora(model *m, gguf_file *g, const gguf_file *adapter) {
   else if (strcmp(arch, "qwen2") == 0) m->arch = ARCH_QWEN2, m->rope = ROPE_NEOX;
   else if (strcmp(arch, "qwen3") == 0) m->arch = ARCH_QWEN2, m->rope = ROPE_NEOX, m->qk_norm = 1; /* qwen2 + per head QK RMSNorm */
   else if (strcmp(arch, "qwen35") == 0) m->arch = ARCH_QWEN35, m->rope = ROPE_NEOX;
+  else if (strcmp(arch, "muse-glimmer") == 0) m->arch = ARCH_MUSE, m->rope = ROPE_NORM;
   else if (strcmp(arch, "flint") == 0) m->arch = ARCH_FLINT, m->rope = ROPE_NEOX;
   else if (strcmp(arch, "ricursive") == 0) m->arch = ARCH_RICURSIVE, m->rope = ROPE_NEOX; /* Ripple: NeoX-style RoPE */
   else if (strcmp(arch, "inkling2") == 0 || strcmp(arch, "inkling2_loop") == 0) m->arch = ARCH_INKLING2, m->rope = ROPE_NEOX;
   else if (strcmp(arch, "qwen4exp") == 0) m->arch = ARCH_QWEN4, m->rope = ROPE_NEOX;
-  else ie_die("architecture %s is not supported (llama, qwen2, qwen3, qwen35, flint, ricursive, inkling2, qwen4exp)", arch);
+  else ie_die("architecture %s is not supported (llama, qwen2, qwen3, qwen35, flint, ricursive, inkling2, qwen4exp, muse-glimmer)", arch);
   const int q35 = m->arch == ARCH_QWEN35, fl = m->arch == ARCH_FLINT, ric = m->arch == ARCH_RICURSIVE, ink = m->arch == ARCH_INKLING2,
-            q4 = m->arch == ARCH_QWEN4;
+            q4 = m->arch == ARCH_QWEN4, muse = m->arch == ARCH_MUSE;
   lora_load lora = {.file = adapter};
   if (adapter) {
     char *arch_lora = gguf_get_str(adapter, "general.architecture");
@@ -1921,7 +1928,7 @@ void model_load_lora(model *m, gguf_file *g, const gguf_file *adapter) {
   }
   q4_as_q8 = q35;
   emb_had = NULL, emb_had_bs = 0; /* load_hadamard sets them for a Hadamard-latent embedding */
-  native_q5k = fl || ric || q4; /* ricursive / qwen4: keep Q5_K compact */
+  native_q5k = fl || ric || q4 || muse; /* ricursive / qwen4: keep Q5_K compact */
   if (getenv("IE_Q5K_NATIVE")) native_q5k = getenv("IE_Q5K_NATIVE")[0] == '1';
 
   m->n_layer = need_u32(g, arch, "block_count");
@@ -2031,7 +2038,7 @@ void model_load_lora(model *m, gguf_file *g, const gguf_file *adapter) {
     int64_t wn = 1;
     if (gguf_get_int(g, k, &wn) && !wn) ie_die("flint: unnormalized routing weights are not supported");
     if (m->n_used == 0 || m->n_used > 16 || m->n_used > m->n_exp || m->eff % 256 || m->sff % 32) ie_die("flint: unsupported MoE sizes");
-  } else if (ric) { /* Ripple: 80 heads of 128, 8 kv heads, full-head RoPE on the sliding layers only */
+  } else if (ric || muse) { /* Full-head RoPE on sliding layers only. */
     m->hd = need_u32(g, arch, "attention.key_length");
     if (opt_u32(g, arch, "attention.value_length", m->hd) != m->hd) ie_die("key and value head dims differ");
     m->n_rot = opt_u32(g, arch, "rope.dimension_count", m->hd);
@@ -2044,7 +2051,14 @@ void model_load_lora(model *m, gguf_file *g, const gguf_file *adapter) {
         m->mrope_sec[j] = v;
       }
     }
-    if (m->n_rot != m->hd) ie_die("ricursive: partial RoPE is not supported");
+    if (m->n_rot != m->hd) ie_die("%s: partial RoPE is not supported", arch);
+    if (muse) {
+      m->logit_scale = opt_f32(g, arch, "logit_scale", 0.0f);
+      m->logit_cap = opt_f32(g, arch, "final_logit_softcapping", 0.0f);
+      m->rope_base = opt_f32(g, arch, "rope.freq_base_swa", m->rope_base);
+      if (!(m->logit_scale > 0) || m->logit_cap < 0 || m->hd > 128 || m->hd % 32)
+        ie_die("muse-glimmer: invalid logits or unsupported head dimension");
+    }
   } else if (m->qk_norm) { /* qwen3: the head dim is its own (0.6B: 1024 wide, 16 heads of 128) */
     m->hd = opt_u32(g, arch, "attention.key_length", m->dim / m->n_head);
     if (opt_u32(g, arch, "attention.value_length", m->hd) != m->hd) ie_die("key and value head dims differ");
@@ -2134,7 +2148,13 @@ void model_load_lora(model *m, gguf_file *g, const gguf_file *adapter) {
   /* Only the untied, untransformed input table can take this path. Keeping
    * the GGUF representation saves a GiB of pinned RAM on Qwen4-35B. */
   const char *ebf = getenv("IE_QWEN4_EMBED_BF16");
-  if (q4 && ie_mat_sink && ebf && atoi(ebf) && !emb_had && te->type == GGML_BF16 &&
+  if (muse && ie_mat_sink && te->type == GGML_Q2_K && te->ne[0] == m->dim && m->dim % 256u == 0 &&
+      te->ne[2] == 1 && te->ne[3] == 1 && gguf_tensor_find(g, "output.weight") &&
+      !(getenv("IE_MUSE_EMBED") && getenv("IE_MUSE_EMBED")[0] == '0')) {
+    /* Exact GPU lookup from the original GGUF, no 1.43 GB Q8 copy. */
+    load_mat_src(&m->tok, te->type, te->data, "token_embd.weight", m->vocab, m->dim, &wb, 1, 0);
+    tref_add("token_embd.weight", &m->tok, NULL, te, m->vocab, m->dim, 1, 1, q4_as_q8);
+  } else if (q4 && ie_mat_sink && ebf && atoi(ebf) && !emb_had && te->type == GGML_BF16 &&
       gguf_tensor_find(g, "output.weight") && te->ne[0] == m->dim && te->ne[2] == 1u && te->ne[3] == 1u) {
     m->tok.kind = MAT_EMBED_BF16;
     m->tok.rows = m->vocab;
@@ -2144,7 +2164,7 @@ void model_load_lora(model *m, gguf_file *g, const gguf_file *adapter) {
     memcpy(m->tok.qs, te->data, (size_t)wb);
     tref_add("token_embd.weight", &m->tok, NULL, te, m->vocab, m->dim, 1, 1, q4_as_q8);
   } else {
-    load_mat(&m->tok, g, "token_embd.weight", m->vocab, m->dim, &wb, q35 || fl || ric || ink || q4);
+    load_mat(&m->tok, g, "token_embd.weight", m->vocab, m->dim, &wb, q35 || fl || ric || ink || q4 || muse);
   }
   /* an untied embedding is read one row per token: it can stay in host
    * memory (IE_EMBED_HOST=0: in VRAM); a tied one is also the output matrix */
@@ -2171,7 +2191,8 @@ void model_load_lora(model *m, gguf_file *g, const gguf_file *adapter) {
       memset(&m->out, 0, sizeof m->out);
     }
   }
-  m->tok.host = (gguf_tensor_find(g, "output.weight") || tied_native) && !(eh && eh[0] == '0');
+  m->tok.host = (gguf_tensor_find(g, "output.weight") || tied_native) &&
+                (eh ? eh[0] != '0' : !muse);
   if (ie_mat_sink) ie_mat_sink(&m->tok);
   if (tied_native) {
     if (ie_mat_sink) ie_mat_sink(&m->out);
@@ -2205,6 +2226,8 @@ void model_load_lora(model *m, gguf_file *g, const gguf_file *adapter) {
         load_vec_alias(&m->loop_kv_res_q, g, "loop_kv_res_query.weight", "loop_kv_msg_query.weight", 2u * nc * m->dim, 0);
       }
     }
+  }
+  if (ink || muse) {
     m->ones_dim.n = m->dim;
     m->ones_dim.f = ie_alloc((size_t)m->dim * 4);
     for (uint32_t j = 0; j < m->dim; j++) m->ones_dim.f[j] = 1.0f;
@@ -2220,7 +2243,7 @@ void model_load_lora(model *m, gguf_file *g, const gguf_file *adapter) {
    * ricursive: only the sliding window pattern; a global layer has no RoPE. */
   const gguf_kv *swp = NULL, *rpp = NULL;
   uint32_t sw = 0, n_dense = 0;
-  if (fl || ric) {
+  if (fl || ric || muse) {
     snprintf(k, sizeof k, "%s.attention.sliding_window_pattern", arch);
     swp = gguf_find(g, k);
     if (!swp || swp->type != GGUF_ARR || swp->arr_type != GGUF_BOOL || swp->arr_n != m->n_layer)
@@ -2264,9 +2287,9 @@ void model_load_lora(model *m, gguf_file *g, const gguf_file *adapter) {
       flint_layer(m, L, g, i, swp->arr_data[i] ? sw : 0, !rpp->arr_data[i], i >= n_dense);
       continue;
     }
-    if (ric) {
+    if (ric || muse) {
       const int slide = swp->arr_data[i] != 0;
-      ricursive_layer(m, L, g, i, slide ? sw : 0, !slide);
+      perinorm_layer(m, L, g, i, slide ? sw : 0, !slide);
       continue;
     }
     load_vec(&L->attn_norm, g, NAME("attn_norm.weight"), m->dim, 0);
@@ -2325,6 +2348,12 @@ void model_load_lora(model *m, gguf_file *g, const gguf_file *adapter) {
 #undef NAME
   }
   free(ple_mask);
+  if (muse) {
+    /* Checkpoints only need the live sliding window, not the extra ring
+     * slots that keep batched writes from overwriting earlier queries. */
+    m->kv_win = ie_alloc((size_t)m->n_kvl * sizeof(uint32_t));
+    for (uint32_t i = 0; i < m->n_layer; ++i) m->kv_win[m->l[i].kvi] = m->l[i].swin;
+  }
   if (ink) {
     m->n_kvl = m->n_visits;
     m->kv_win = ie_alloc((size_t)(m->n_kvl ? m->n_kvl : 1u) * sizeof(uint32_t));
@@ -2505,7 +2534,8 @@ int model_load_dflash(model *m, gguf_file *g) {
   free(arch);
   if (!ok) return 0;
   if (m->had_bs) ie_die("dflash: DFlash drafts are not supported with Hadamard-rotated weights yet");
-  if (m->arch != ARCH_QWEN35 && m->arch != ARCH_QWEN4 && !m->qk_norm) ie_die("dflash: the target must be a qwen35, qwen4, or qwen3 model");
+  if (m->arch != ARCH_QWEN35 && m->arch != ARCH_QWEN4 && m->arch != ARCH_MUSE && !m->qk_norm)
+    ie_die("dflash: the target must be a qwen35, qwen4, qwen3 or muse-glimmer model");
   dflash *d = calloc(1, sizeof *d);
   if (!d) ie_die("out of memory");
   int64_t v;
@@ -2550,6 +2580,7 @@ int model_load_dflash(model *m, gguf_file *g) {
     ie_die("dflash: unsupported shape");
   const uint32_t qd = d->n_head * d->hd, kvd = d->n_kv * d->hd, cp = d->has_conv ? 2u * d->kernel * (d->dim / d->group) : 0u;
   uint64_t wb = 0;
+  df_wide_q4 = m->arch == ARCH_MUSE;
   load_vec(&d->enc_norm, g, "enc.output_norm.weight", d->dim, 0);
   load_vec(&d->out_norm, g, "output_norm.weight", d->dim, 0);
   load_mat(&d->fc, g, "fc.weight", d->dim, d->n_tl * d->dim, &wb, 1);
@@ -2604,6 +2635,7 @@ int model_load_dflash(model *m, gguf_file *g) {
       for (unsigned i = 0; i < na; i++) ie_mat_sink(all[i]);
     }
   }
+  df_wide_q4 = 0;
   m->df = d;
   fprintf(stderr, "dflash: %s%s, %u layers, block %u, window %u, mask %u, target layers",
           d->has_conv || d->has_sel ? "DFlash2" : "v1", d->is_causal ? " (causal)" : "",
@@ -3128,12 +3160,25 @@ void model_make_df_head(model *m, gguf_file *g) {
   memset(w, 0, sizeof *w);
   const char *e = getenv("IE_DFLASH_HEAD");
   const char *qt = getenv("IE_DRAFT_QTYPE");
-  const int e_opt = e && (!strcmp(e, "draft") || is_q4k_tag(e) || is_q8_tag(e));
+  const int raw_muse = m->arch == ARCH_MUSE && (!e || !strcmp(e, "raw"));
+  const int e_opt = raw_muse || (e && (!strcmp(e, "draft") || is_q4k_tag(e) || is_q8_tag(e)));
   if (!m->df || !m->out_draft.rows || (e && !strcmp(e, "full")) || (m->arch != ARCH_QWEN4 && m->df->has_sel && !e_opt)) return;
   const gguf_tensor *t = gguf_tensor_find(g, "output.weight");
   if (!t) t = need_tensor(g, "token_embd.weight"); /* tied */
-  const int want_q4k = (e && e[0]) ? is_q4k_tag(e) : is_q4k_tag(qt);
+  const int want_q4k = raw_muse || ((e && e[0]) ? is_q4k_tag(e) : is_q4k_tag(qt));
   w->rows = m->out_draft.rows, w->cols = m->dim, w->nb = m->dim / 32;
+  if (raw_muse && m->out.kind == MAT_RAWQ && m->dim % 256u == 0 && ie_rq_bs(rq_tag(t->type))) {
+    /* Preserve the source IQ rows. The verifier still uses the full
+     * vocabulary. Only the speculative predictions use this shortlist. */
+    const size_t stride = (m->dim / 256u) * ie_rq_bs(rq_tag(t->type));
+    w->kind = MAT_RAWQ, w->sub = rq_tag(t->type);
+    w->qs = ie_alloc((size_t)w->rows * stride);
+    for (uint32_t r = 0; r < w->rows; ++r)
+      memcpy((uint8_t *)w->qs + (size_t)r * stride, (const uint8_t *)t->data + (size_t)model_draft_tok(m, r) * stride, stride);
+    if (ie_mat_sink) ie_mat_sink(w);
+    fprintf(stderr, "dflash: head %s (%u rows, %.2f MB)\n", ggml_type_name(t->type), w->rows, (double)stride * w->rows / 1e6);
+    return;
+  }
   if (want_q4k && m->dim % 256u == 0u && ie_q4k_sizes_ok(w->rows, w->nb)) {
     w->kind = MAT_Q4K;
     if (m->out_draft.kind == MAT_Q4K && m->out_draft.rows == w->rows && m->out_draft.cols == w->cols &&
@@ -3413,10 +3458,10 @@ void model_make_draft_head(model *m, gguf_file *g) {
       fprintf(stderr, "mtp: draft vocabulary: %u of %u tokens (special + BPE core + ASCII/code shortlist)\n", n, m->vocab);
     }
   }
-  /* Qwen4 with DFlash alone needs the row map and its length here.
+  /* DFlash without MTP only needs the row map and its length here.
    * model_make_df_head reads output.weight directly. There is no MTP
    * graph to consume a second copy of the shortlist weights. */
-  if (m->arch == ARCH_QWEN4 && !m->has_mtp) return;
+  if ((m->arch == ARCH_QWEN4 || m->arch == ARCH_MUSE) && !m->has_mtp) return;
   if ((want_q == 1 || want_q == 2) && (w->rows == 0u || w->nb < 8u || w->nb % 8u != 0u)) want_q = 4;
   if (want_q == 12 && (w->rows == 0u || !ie_q4k_sizes_ok(w->rows, w->nb))) want_q = 4;
   if ((want_q == 4 && !ie_sizes_ok(w->rows, w->nb)) || (want_q == 8 && !ie_q8_sizes_ok(w->rows, w->nb))) {
@@ -3719,6 +3764,16 @@ static int buf_used_outside(const graph *g, int id, uint32_t lo, uint32_t hi) {
 
 void graph_cap_exp_gu(graph *g, const model *m) {
   if (!m) return;
+  if (m->arch == ARCH_MUSE) {
+    /* The split kernel shares up to 80 scans across eight query tokens.
+     * The scalar fallback uses 128 smaller partials per head. */
+    const uint32_t bytes = m->n_head * (m->df ? 640u : 256u) * (m->hd + 4u) * 4u;
+    for (uint32_t i = 0; i < g->n_ops; i++) {
+      const op *o = &g->ops[i];
+      if (o->kind == OP_ATTN && o->c >= 0 && g->bufs[o->c].size > bytes) g->bufs[o->c].size = bytes;
+    }
+    return;
+  }
   if ((m->arch == ARCH_QWEN4 || m->arch == ARCH_QWEN35) && ie_att_long_ok(m) && !getenv("IE_ATTN")) {
     /* On GPU, T=1 decode uses ie_attn_dec_f16 (<= 64 splits/kv = 128 WGs) and fallback ie_attn_long
      * uses lazy b->at_part, so shared scores only needs max(old_ctx splits, 64 * IE_ATL_PSZ) (~1.06 MiB
@@ -3938,9 +3993,9 @@ static int fuse_quant(gb *B, uint32_t n, const char *name);
  * quantized, its Q8 copy (a new buffer, returned in *q). */
 static int last_out(const graph *g) {
   const op *p = &g->ops[g->n_ops - 1];
-  /* OP_ADD writes its result to c (c = a + b), every other op to b (or a, in
-   * place). Norming p->b after an add would norm one of the addends. */
-  if (p->kind == OP_ADD) return p->c;
+  /* OP_ADD and OP_RMSNORM_ADD write their result to c, every other op to b
+   * (or a, in place). Norming p->b after an add would norm one of the addends. */
+  if (p->kind == OP_ADD || p->kind == OP_RMSNORM_ADD) return p->c;
   return p->b;
 }
 
@@ -4009,7 +4064,7 @@ int ie_att_long_ok(const model *m) {
   const char *al = getenv("IE_ATTN_LONG"), *mk = getenv("IE_MK");
   const uint32_t grp = m->n_kv ? m->n_head / m->n_kv : 0u;
   return !(al && al[0] == '0') && !getenv("IE_ATTN") && !(mk && mk[0] == '1') && m->arch != ARCH_FLINT && (m->hd == 256u || m->hd == 128u /* ie_attn_long128 */) && grp >= 1u &&
-         grp <= 8u && m->n_head % m->n_kv == 0u;
+         (grp <= 8u || (m->arch == ARCH_MUSE && grp == 16u && m->hd == 128u)) && m->n_head % m->n_kv == 0u;
 }
 
 uint32_t ie_att_part_floats(const model *m, uint32_t n_ctx) {
@@ -4504,7 +4559,7 @@ static void df_build(gb *B, const model *m) {
   }
 }
 
-/* Ripple block (ricursive), see ricursive_layer: PeriNorm, value residual,
+/* Ripple block (ricursive), see perinorm_layer: PeriNorm, value residual,
  * gated attention output. x0 = the scaled layer-0 embeddings, held for the
  * whole pass and read by every layer. The gate is a separate multiply (not
  * the attention kernels' gt, which the windowed path does not take). */
@@ -4530,7 +4585,7 @@ static int skip_layer(uint32_t l) {
   return l < 1024u && set[l];
 }
 
-static int ric_block(gb *B, const model *m, const layer *L, uint32_t n_ctx, int x, int x0) {
+static int perinorm_block(gb *B, const model *m, const layer *L, uint32_t n_ctx, int x, int x0) {
   graph *g = B->g;
   const uint32_t dim = m->dim, qd = m->n_head * m->hd, kvd = m->n_kv * m->hd;
   op *o;
@@ -4539,9 +4594,12 @@ static int ric_block(gb *B, const model *m, const layer *L, uint32_t n_ctx, int 
   o = emit(B, OP_RMSNORM, x, xn, -1), o->n = dim, o->v = &L->attn_norm;
   int xq = layer_in_q8(L) ? fuse_quant(B, dim, "attn_in_q8") : -1;
   /* v_in = x0 + (xn - x0) * sigmoid(lam), with its Q8 copy for the wv GEMV */
-  int vin = new_buf(g, "vres", dim * 4);
-  o = emit(B, OP_VRES, xn, vin, x0), o->n = dim, o->lam = L->lam;
-  int vq = L->wv.kind != MAT_F32 ? fuse_quant(B, dim, "vres_q8") : -1;
+  int vin = xn, vq = xq;
+  if (m->arch == ARCH_RICURSIVE) {
+    vin = new_buf(g, "vres", dim * 4);
+    o = emit(B, OP_VRES, xn, vin, x0), o->n = dim, o->lam = L->lam;
+    vq = L->wv.kind != MAT_F32 ? fuse_quant(B, dim, "vres_q8") : -1;
+  }
   /* q and k from the normed input, v from the mix */
   int qkv = new_buf(g, "qkv", (qd + 2 * kvd) * 4);
   matvec_into(B, &L->wq, xn, xq, qkv, 0, "q", NULL, -1);
@@ -4557,12 +4615,19 @@ static int ric_block(gb *B, const model *m, const layer *L, uint32_t n_ctx, int 
   o = emit(B, OP_ATTN, qsrc, att, sc), o->n = qd, o->kvi = L->kvi, o->win = L->swin;
   o = emit(B, OP_GATE, att, gt, -1), o->n = qd; /* att *= sigmoid(g) */
   int aq = fuse_quant(B, qd, "attn_q8");
-  matvec(B, &L->wo, att, aq, "attn_out", NULL, -1);
+  int aout = matvec(B, &L->wo, att, aq, "attn_out", NULL, -1);
   /* x += post_attention_norm(y) */
-  int pq;
-  int pn = fuse_norm(B, &L->pan, dim, "post_attn", 0, NULL, &pq);
+  const int muse_fuse_add = m->arch == ARCH_MUSE && !(getenv("IE_MUSE_NORM_ADD") && getenv("IE_MUSE_NORM_ADD")[0] == '0');
   int nx = new_buf(g, "x", dim * 4);
-  o = emit(B, OP_ADD, x, pn, nx), o->n = dim;
+  if (muse_fuse_add) {
+    o = emit(B, OP_RMSNORM_ADD, x, aout, nx);
+    o->n = dim, o->v = &L->pan, o->norm_eps = 1e-8f;
+  } else {
+    int pq;
+    int pn = fuse_norm(B, &L->pan, dim, "post_attn", 0, NULL, &pq);
+    if (m->arch == ARCH_MUSE) g->ops[g->n_ops - 1].norm_eps = 1e-8f;
+    o = emit(B, OP_ADD, x, pn, nx), o->n = dim;
+  }
   /* the FFN, with the clamp of gate and up */
   int hq;
   int hn = fuse_norm(B, &L->ffn_norm, dim, "ffn_in", 1, "ffn_in_q8", &hq);
@@ -4575,11 +4640,17 @@ static int ric_block(gb *B, const model *m, const layer *L, uint32_t n_ctx, int 
   o = emit(B, OP_SWIGLU, gu, gu, -1), o->n = m->ffn, o->boff = m->ffn * 4, o->clamp = L->fclamp;
   int mq = fuse_quant(B, m->ffn, "ffn_mid_q8");
   use_last(B, hq);
-  matvec(B, &L->wdown, gu, mq, "ffn_out", NULL, -1);
-  int dq;
-  int dn = fuse_norm(B, &L->pffn, dim, "post_ffn", 0, NULL, &dq);
+  int fout = matvec(B, &L->wdown, gu, mq, "ffn_out", NULL, -1);
   int x2 = new_buf(g, "x", dim * 4);
-  o = emit(B, OP_ADD, nx, dn, x2), o->n = dim;
+  if (muse_fuse_add) {
+    o = emit(B, OP_RMSNORM_ADD, nx, fout, x2);
+    o->n = dim, o->v = &L->pffn, o->norm_eps = 1e-8f;
+  } else {
+    int dq;
+    int dn = fuse_norm(B, &L->pffn, dim, "post_ffn", 0, NULL, &dq);
+    if (m->arch == ARCH_MUSE) g->ops[g->n_ops - 1].norm_eps = 1e-8f;
+    o = emit(B, OP_ADD, nx, dn, x2), o->n = dim;
+  }
   return x2;
 }
 
@@ -4930,6 +5001,13 @@ void graph_build(graph *g, const model *m, uint32_t n_ctx, uint32_t T, int mtp) 
   op *o = emit(&B, OP_EMBED, x, -1, -1);
   o->n = dim;
   const int ric = m->arch == ARCH_RICURSIVE, ink = m->arch == ARCH_INKLING2, q4 = m->arch == ARCH_QWEN4;
+  const int muse = m->arch == ARCH_MUSE;
+  if (muse) {
+    int en = new_buf(g, "embd_norm", dim * 4);
+    o = emit(&B, OP_RMSNORM, x, en, -1);
+    o->n = dim, o->v = &m->ones_dim;
+    x = en;
+  }
   if (ric) o->escale = m->emb_scale; /* the value residual reads the scaled embeddings */
   const int x0 = x;                  /* Ripple: the embedding row every layer mixes into v */
   /* the norm of layer 0; the later norms are fused into the residual GEMVs */
@@ -4955,7 +5033,7 @@ void graph_build(graph *g, const model *m, uint32_t n_ctx, uint32_t T, int mtp) 
         }
     }
   } else {
-  if (!ric) {
+  if (!ric && !muse) {
     xn = new_buf(g, "attn_in", dim * 4);
     o = emit(&B, OP_RMSNORM, x, xn, -1);
     o->n = dim, o->v = &m->l[0].attn_norm;
@@ -4964,8 +5042,17 @@ void graph_build(graph *g, const model *m, uint32_t n_ctx, uint32_t T, int mtp) 
   for (uint32_t l = 0; l < m->n_layer; l++) {
     const layer *L = &m->l[l];
     B.layer = (int)l;
-    if (ric) {
-      if (!skip_layer(l)) x = ric_block(&B, m, L, n_ctx, x, x0);
+    if (ric || muse) {
+      /* Muse's drafter consumes the input to each requested layer. The
+       * loader stores the index of the preceding output in d->tl. */
+      if (muse && df) {
+        for (uint32_t j = 0; j < m->df->n_tl; ++j)
+          if (m->df->tl[j] + 1u == l) {
+            o = emit(&B, OP_COPY, x, g->df_feat, -1);
+            o->n = dim, o->boff = j * dim * 4;
+          }
+      }
+      if (muse || !skip_layer(l)) x = perinorm_block(&B, m, L, n_ctx, x, x0);
       continue;
     }
     if (L->rec) {
@@ -5007,14 +5094,14 @@ void graph_build(graph *g, const model *m, uint32_t n_ctx, uint32_t T, int mtp) 
         }
   }
   B.layer = -1;
-  if (ric) xn = fuse_norm(&B, &m->out_norm, dim, "out_in", m->out.kind != MAT_F32, "out_in_q8", &xq);
+  if (ric || muse) xn = fuse_norm(&B, &m->out_norm, dim, "out_in", m->out.kind != MAT_F32, "out_in_q8", &xq);
   }
   g->i_head = g->n_ops; /* the output matrix and the argmax: ops i_head .. n_main - 1 */
   g->logits = matvec(&B, &m->out, xn, xq, "logits", NULL, -1);
   const uint32_t v_unpad = ink && m->vocab_unpadded ? m->vocab_unpadded : m->vocab;
-  if (ink && (m->logit_cap > 0.0f || v_unpad < m->vocab)) {
+  if (muse || (ink && (m->logit_cap > 0.0f || v_unpad < m->vocab))) {
     o = emit(&B, OP_LOGIT_CAP, g->logits, g->logits, -1);
-    o->n = m->vocab, o->nh = v_unpad, o->clamp = m->logit_cap;
+    o->n = m->vocab, o->nh = v_unpad, o->clamp = m->logit_cap, o->escale = m->logit_scale;
   }
   g->argmax = new_buf(g, "argmax", 8); /* [index, probability (float bits)] */
   emit(&B, OP_ARGMAX, g->logits, g->argmax, -1)->n = v_unpad;

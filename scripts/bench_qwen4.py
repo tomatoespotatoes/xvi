@@ -1,4 +1,4 @@
-"""Exercise Qwen4 through the local OpenAI endpoint, including a long-context recall probe."""
+"""Benchmark the active rafer-rdna4 model, including a long-context recall probe."""
 
 import argparse
 import json
@@ -8,18 +8,44 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 
-def complete(base, prompt, count, temperature=0):
-    body = json.dumps({
-        "model": "qwen4-35b-a3b",
+def read_stream(response):
+    text, usage, finish = [], None, None
+    for line in response:
+        if not line.startswith(b"data:"):
+            continue
+        raw = line[5:].strip()
+        if raw == b"[DONE]":
+            if usage is None or not finish:
+                raise RuntimeError("Stream ended without usage or finish reason")
+            return {"usage": usage, "choices": [{"message": {"content": "".join(text)}, "finish_reason": finish}]}
+        event = json.loads(raw)
+        if "error" in event:
+            raise RuntimeError(event["error"])
+        if "prefill" in event:
+            p = event["prefill"]
+            print(f"  Prefill {p['processed']:>7,} / {p['total']:,}   {p['tokens_per_second']:>7,.1f} t/s", flush=True)
+        usage = event.get("usage") or usage
+        for item in event.get("choices", []):
+            text.append(item["delta"].get("content") or "")
+            finish = item.get("finish_reason") or finish
+    raise RuntimeError("Unexpected end of stream")
+
+
+def complete(base, prompt, count, temperature=0, model="qwen4-35b-a3b", progress=False):
+    params = {
+        "model": model,
         "messages": [{"role": "user", "content": prompt}],
-        "temperature": temperature, "max_tokens": count, "stream": False,
+        "temperature": temperature, "max_tokens": count, "stream": progress,
         "chat_template_kwargs": {"enable_thinking": False},
-    }).encode()
+    }
+    if progress:
+        params["stream_options"] = {"include_usage": True, "include_progress": True}
+    body = json.dumps(params).encode()
     req = Request(base + "/v1/chat/completions", body, {"Content-Type": "application/json"})
     start = time.perf_counter()
     try:
         with urlopen(req, timeout=7200) as response:
-            data = json.load(response)
+            data = read_stream(response) if progress else json.load(response)
     except HTTPError as exc:
         raise RuntimeError(exc.read().decode(errors="replace")) from exc
     choice = data["choices"][0]
@@ -75,6 +101,9 @@ def prompts(records, followup=False, multi=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", default="http://127.0.0.1:8090")
+    parser.add_argument("--model", help="Default to the first model reported by /v1/models")
+    parser.add_argument("--progress", action="store_true", help="Stream completed prefill blocks with their rates")
+    parser.add_argument("--table", action="store_true", help="Print a compact timing table")
     parser.add_argument("--records", type=int, default=0, help="Run only the inventory recall test")
     parser.add_argument("--followup", action="store_true", help="Reuse the inventory prefix for story and code requests")
     parser.add_argument("--multi", action="store_true", help="Request three codes from different parts of the inventory")
@@ -89,13 +118,23 @@ def main():
         parser.error("--followup and --min-context require --records.")
     if args.multi and args.records < 200:
         parser.error("--multi requires at least 200 records.")
+    base = args.base.rstrip("/")
+    if not args.model:
+        with urlopen(base + "/v1/models", timeout=10) as response:
+            args.model = json.load(response)["data"][0]["id"]
+    if args.table:
+        print(f"{args.model}\n{'Test':10} {'Prompt':>8} {'Cached':>8} {'Prefill t/s':>12} {'Output':>8} {'Decode t/s':>11} {'Wall s':>9}", flush=True)
     errors = []
     for name, prompt in prompts(args.records, args.followup, args.multi):
         count = min(args.tokens, 64) if name in ("recall", "multi") else args.tokens
-        result = complete(args.base.rstrip("/"), prompt, count, args.temperature)
+        result = complete(base, prompt, count, args.temperature, args.model, args.progress)
+        result["model"] = args.model
+        result["temperature"] = args.temperature
         result["case"] = name
         if not (result["text"] or "").strip():
             errors.append(f"{name} returned no text")
+        if name == "check" and "323" not in (result["text"] or ""):
+            errors.append("arithmetic check failed")
         if name in ("recall", "multi"):
             answer = (result["text"] or "").strip()
             if name == "multi":
@@ -110,7 +149,15 @@ def main():
             args.out.parent.mkdir(parents=True, exist_ok=True)
             with args.out.open("a", encoding="utf-8") as out:
                 print(json.dumps(result), file=out)
-        print(json.dumps({**result, "text": (result["text"] or "")[:120]}), flush=True)
+        if args.table:
+            cached = result.get("prompt_tokens_details", {}).get("cached_tokens", 0)
+            print(f"{name:10} {result['prompt_tokens']:8} {cached:8} {result['prompt_token/s']:12.1f} "
+                  f"{result['completion_tokens']:8} {result['response_token/s']:11.1f} {result['wall_s']:9.2f}",
+                  flush=True)
+            if "recall_ok" in result:
+                print("  Recall", "passed" if result["recall_ok"] else "failed", flush=True)
+        else:
+            print(json.dumps({**result, "text": (result["text"] or "")[:120]}), flush=True)
     if errors:
         raise SystemExit("\n".join(errors))
 

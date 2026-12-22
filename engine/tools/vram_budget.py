@@ -1,6 +1,7 @@
 """The Windows video memory budget of this process on each adapter (DXGI QueryVideoMemoryInfo): what the OS lets one
 process keep in VRAM (local) before new allocations go to system memory, and how much it could reserve.
-usage: python tools/vram_budget.py"""
+usage: python tools/vram_budget.py [--capacities]"""
+import argparse
 import ctypes as C
 import ctypes.wintypes as W
 
@@ -30,6 +31,10 @@ def method(obj, index, restype, *argtypes):
     return C.WINFUNCTYPE(restype, C.c_void_p, *argtypes)(vt[index])
 
 
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--capacities", action="store_true", help="Print Windows GPU counter names and dedicated bytes")
+args = parser.parse_args()
+
 dxgi = C.WinDLL("dxgi")
 fac = C.c_void_p()
 if dxgi.CreateDXGIFactory1(C.byref(guid("770aae78-f26f-4dba-a829-253c83d1b387")), C.byref(fac)):
@@ -41,6 +46,10 @@ for i in range(8):
         break
     d = DESC1()
     method(ad, 10, C.c_long, C.POINTER(DESC1))(ad, C.byref(d))  # GetDesc1
+    if args.capacities:
+        hi, lo = (d.luid >> 32) & 0xffffffff, d.luid & 0xffffffff
+        print(f"luid_0x{hi:08X}_0x{lo:08X}_phys_0 {d.dedvid}")
+        continue
     a3 = C.c_void_p()
     if method(ad, 0, C.c_long, C.POINTER(GUID), C.POINTER(C.c_void_p))(ad, C.byref(guid("645967a4-1392-4310-a798-8053ce3e93fd")), C.byref(a3)):
         print("%d %s: no IDXGIAdapter3" % (i, d.desc))

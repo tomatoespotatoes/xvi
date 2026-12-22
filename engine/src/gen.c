@@ -5153,14 +5153,25 @@ static const float *img_row_at(const gen_img *imgs, uint32_t n_imgs, uint32_t di
   return NULL;
 }
 
+/* One clock per request, spanning checkpoint boundaries. */
+typedef struct {
+  const gen_params *params;
+  uint32_t interval, cached, last;
+  double last_ms;
+  int log, cancelled;
+} prefill_meter;
+
 /* The prompt tokens toks[start .. end) at their positions, in chunks (GPU),
  * as prefill does but from any start: the MTP h input for start (row 0 of
  * mtp_h) is already set. When need_last == 0 (intermediate checkpoint spans)
  * or on non-final chunks, passes out = NULL so output.weight + D2H sync are
  * skipped, and runs MTP catch-up via sec = 4 (async KV-only). Returns the
  * greedy token after the last one when need_last != 0; *hrow: row T - 1. */
-static uint32_t prefill_range(backend *b, const graph *g, const uint32_t *toks, uint32_t start, uint32_t end, uint32_t chunk,
-                              int mtp, int need_last, uint32_t *hrow, const gen_img *imgs, uint32_t n_imgs, uint32_t dim) {
+static uint32_t prefill_range(backend *b, const graph *g, const uint32_t *toks, uint32_t start, uint32_t end, prefill_meter *meter,
+                              int mtp, int need_last, uint32_t *hrow, uint32_t dim) {
+  const gen_params *params = meter->params;
+  const gen_img *imgs = params->imgs;
+  uint32_t chunk = params->chunk, n_imgs = params->n_imgs;
   if (chunk > g->T) chunk = g->T;
   if (chunk < 1u) chunk = 1u;
   uint32_t *a = need_last ? malloc((size_t)chunk * 4) : NULL, last = 0, T = 1;
@@ -5168,9 +5179,6 @@ static uint32_t prefill_range(backend *b, const graph *g, const uint32_t *toks, 
   if ((need_last && !a) || (n_imgs && !erows)) ie_die("prefill_range: out of memory");
   mtp = mtp && g->mtp_h >= 0; /* a DFlash drafter alone: no MTP head to keep current */
   b->all_logits = 0;
-  const char *pe = getenv("IE_PREFILL_PROGRESS");
-  const uint32_t progress = pe && atoi(pe) > 0 ? (uint32_t)atoi(pe) : 0u;
-  const double begin_ms = progress ? now_ms() : 0.0;
   if (b->kv_io && end > start) b->kv_io(b, 0, end, 0, NULL); /* pre-map up to end in 1 idle VMM batch */
   for (uint32_t p0 = start; p0 < end; p0 += T) {
     T = next_chunk_len(end - p0, chunk);
@@ -5194,10 +5202,27 @@ static uint32_t prefill_range(backend *b, const graph *g, const uint32_t *toks, 
       b->run(b, 4, toks + p0, T, p0, 1, NULL, NULL); /* async KV-only catch-up: skips out_draft + host sync */
       b->copy_rows(b, g->mtp_h, 0, g->h_out, T - 1, 1);
     }
-    if (progress && (p0 + T) / progress > p0 / progress) {
-      const double seconds = (now_ms() - begin_ms) / 1000.0;
-      fprintf(stderr, "prefill: %u tokens processed, %.0f tokens/s in this range\n",
-              p0 + T, seconds > 0 ? (p0 + T - start) / seconds : 0.0);
+    if (params->cancelled && params->cancelled(params->ctx)) {
+      if (b->sync) b->sync();
+      b->ext_rows = NULL;
+      meter->last = p0 + T;
+      meter->cancelled = 1;
+      break;
+    }
+    if (meter->interval && (p0 + T - meter->last) >= meter->interval) {
+      /* Do not report the host dispatch rate as completed GPU work. */
+      if (b->sync) b->sync();
+      const double now = now_ms(), seconds = (now - meter->last_ms) / 1000.0;
+      const uint32_t count = p0 + T - meter->last;
+      const double rate = seconds > 0 ? count / seconds : 0.0;
+      meter->last_ms = now;
+      meter->last = p0 + T;
+      if (meter->log) fprintf(stderr, "prefill: %u tokens processed, last %u at %.0f tokens/s\n", meter->last, count, rate);
+      if (params->progress && params->progress(params->ctx, meter->last, meter->cached, rate)) {
+        meter->cancelled = 1;
+        b->ext_rows = NULL;
+        break;
+      }
     }
     b->ext_rows = NULL;
   }
@@ -5210,13 +5235,13 @@ static uint32_t prefill_range(backend *b, const graph *g, const uint32_t *toks, 
 /* ---- the prompt cache (gen_ctx: kv_toks and the checkpoints) ---- */
 
 /* IE_CACHE_CKPT: the most checkpoints (2 .. GEN_CK_MAX, default 16). Models with sliding window layers keep 2 in VRAM,
- * or up to 8 (IE_CACHE_CKPT) in host RAM for Inkling-2 when IE_SNAP_HOST != 0 (0 extra VRAM, compact SWA). */
+ * or up to 8 (IE_CACHE_CKPT) in host RAM for Inkling-2 and Muse when IE_SNAP_HOST != 0 (0 extra VRAM, compact SWA). */
 static uint32_t ck_limit(const gen_ctx *c) {
   const char *ce = getenv("IE_CACHE_CKPT");
   const int v = ce ? atoi(ce) : 16; /* read each time: the tests change it */
   for (uint32_t i = 0; i < c->m->n_kvl; i++)
     if (c->g->kv_len[i] < c->g->n_ctx) {
-      if (c->m->arch == ARCH_INKLING2 && !(getenv("IE_SNAP_HOST") && getenv("IE_SNAP_HOST")[0] == '0')) {
+      if ((c->m->arch == ARCH_INKLING2 || c->m->arch == ARCH_MUSE) && !(getenv("IE_SNAP_HOST") && getenv("IE_SNAP_HOST")[0] == '0')) {
         const int iv = ce ? atoi(ce) : 8;
         return iv < 2 ? 2u : iv > GEN_CK_MAX ? (uint32_t)GEN_CK_MAX : (uint32_t)iv;
       }
@@ -7983,7 +8008,7 @@ static void rope_restore(backend *b, const model *m, uint32_t pos0, uint32_t n) 
 /* Upload 3D IMRoPE rows for [0 .. n_rope) in bounded 4096-row chunks (works cleanly up to 1M ctx). */
 uint32_t gen_apply_mrope(backend *b, const model *m, const graph *g,
                          const gen_img *imgs, uint32_t n_imgs, uint32_t n_prompt, uint32_t n_rope) {
-  if (!b->set_rope || m->n_rot == 0u || m->arch == ARCH_INKLING2 || !n_imgs) return 0u;
+  if (!b->set_rope || m->n_rot == 0u || m->arch == ARCH_INKLING2 || m->arch == ARCH_MUSE || !n_imgs) return 0u;
   const uint32_t h2 = m->n_rot / 2u;
   if (n_rope > g->n_ctx) n_rope = g->n_ctx;
   if (n_prompt > n_rope) n_prompt = n_rope;
@@ -8048,7 +8073,7 @@ static void gen_setup_mrope(gen_ctx *c, const gen_params *p, uint32_t n_prompt) 
   backend *b = c->b;
   const model *m = c->m;
   const graph *g = c->g;
-  if (!b->set_rope || m->n_rot == 0u || m->arch == ARCH_INKLING2) return;
+  if (!b->set_rope || m->n_rot == 0u || m->arch == ARCH_INKLING2 || m->arch == ARCH_MUSE) return;
   if (!p->n_imgs) {
     if (c->rope_custom_n) {
       rope_restore(b, m, 0, c->rope_custom_n);
@@ -8286,15 +8311,21 @@ void gen_run(gen_ctx *c, const uint32_t *prompt, uint32_t n_prompt, const gen_pa
       if (mkind[k] == GEN_CK_SPLIT && p->sys_end && mk[k] < p->sys_end) dp_learn_add(c, p->sys_end - mk[k]);
   } else if (!ephem) c->n_ck = 0, c->kv_n = 0, free(c->kv_imgs), c->kv_imgs = NULL, c->kv_n_imgs = 0; /* a run without the cache changes all positions */
   defer_ck_ctx dck = {c, p->emit, p->ctx, 0u, hbuf, 0};
+  const char *pe = getenv("IE_PREFILL_PROGRESS");
+  const uint32_t interval = pe && atoi(pe) > 0 ? (uint32_t)atoi(pe) : 0u;
+  prefill_meter meter = {p, interval ? interval : (p->progress ? 4096u : 0u), S, S, t0, interval != 0, 0};
   if (b->run) { /* GPU: chunks */
     if (!ephem && b->kv_trim) b->kv_trim(b, n_prompt > S ? n_prompt : S);
     if (b->kv_io && n_prompt) b->kv_io(b, 0, n_prompt, 0, NULL); /* pre-map full prompt KV capacity once across all checkpoint segments */
     if (!S && mtp) b->copy_rows(b, g->mtp_h, 0, -1, 0, 1); /* h(-1) = 0 */
-    if (!cache_run) first = prefill_range(b, g, prompt, 0, n_prompt, p->chunk, mtp, 1, &hrow, p->imgs, p->n_imgs, c->m->dim); /* as ie-run */
-    else { /* up to each checkpoint, then all but the last token, its checkpoint, then the last token */
+    if (!cache_run) {
+      first = prefill_range(b, g, prompt, 0, n_prompt, &meter, mtp, 1, &hrow, c->m->dim);
+      if (meter.cancelled) goto prefill_stopped;
+    } else { /* up to each checkpoint, then all but the last token, its checkpoint, then the last token */
       uint32_t from = S;
       for (uint32_t i = 0; i < nm; i++) {
-        prefill_range(b, g, prompt, from, mk[i], p->chunk, mtp, 0, &hrow, p->imgs, p->n_imgs, c->m->dim);
+        prefill_range(b, g, prompt, from, mk[i], &meter, mtp, 0, &hrow, c->m->dim);
+        if (meter.cancelled) goto prefill_stopped;
         ck_save(c, mk[i], mkind[i], hbuf);
         from = mk[i];
       }
@@ -8303,14 +8334,17 @@ void gen_run(gen_ctx *c, const uint32_t *prompt, uint32_t n_prompt, const gen_pa
                                   from < n_prompt - 1u && ck_at(c, n_prompt - 1u) < 0;
       if (defer_prompt_ck) {
         /* R38 (H42): fold final token into prefill chunk (-8 ms T=1 pass) and defer GEN_CK_PROMPT post-token-1 */
-        first = prefill_range(b, g, prompt, from, n_prompt, p->chunk, mtp, 2, &hrow, p->imgs, p->n_imgs, c->m->dim);
+        first = prefill_range(b, g, prompt, from, n_prompt, &meter, mtp, 2, &hrow, c->m->dim);
+        if (meter.cancelled) goto prefill_stopped;
         dck.ck_pos = n_prompt - 1u;
         dck.ck_hbuf = hbuf;
         dck.pending = 1;
       } else {
-        if (n_prompt - 1 > from) prefill_range(b, g, prompt, from, n_prompt - 1, p->chunk, mtp, 0, &hrow, p->imgs, p->n_imgs, c->m->dim);
+        if (n_prompt - 1 > from) prefill_range(b, g, prompt, from, n_prompt - 1, &meter, mtp, 0, &hrow, c->m->dim);
+        if (meter.cancelled) goto prefill_stopped;
         if (ck_at(c, n_prompt - 1) < 0) ck_save(c, n_prompt - 1, GEN_CK_PROMPT, hbuf);
-        first = prefill_range(b, g, prompt, n_prompt - 1, n_prompt, p->chunk, mtp, 1, &hrow, p->imgs, p->n_imgs, c->m->dim);
+        first = prefill_range(b, g, prompt, n_prompt - 1, n_prompt, &meter, mtp, 1, &hrow, c->m->dim);
+        if (meter.cancelled) goto prefill_stopped;
       }
     }
     static int cache_dbg = -1;
@@ -8357,6 +8391,19 @@ void gen_run(gen_ctx *c, const uint32_t *prompt, uint32_t n_prompt, const gen_pa
     first = b->step(b, prompt[n_prompt - 1], n_prompt - 1, sp->temp > 0.0f ? c->logits : NULL, &ms);
     b->ext_rows = NULL;
     if (sp->temp > 0.0f) first = sample(sp, c->logits, V);
+  }
+  /* A sampled Muse chat can draw EOT immediately after the recipient
+   * header. Only on that first-token miss, sample again with the stop
+   * IDs masked. Leave later stops, greedy output and other models alone. */
+  if (c->m->arch == ARCH_MUSE && sp->temp > 0.0f && p->stops) {
+    for (uint32_t s = 0; s < p->n_stops; s++) {
+      if ((int64_t)first != p->stops[s]) continue;
+      if (b->run) b->read_rows(b, g->logits, hrow, 1, c->logits);
+      for (uint32_t i = 0; i < p->n_stops; i++)
+        if (p->stops[i] >= 0 && p->stops[i] < V) c->logits[p->stops[i]] = -INFINITY;
+      first = sample(sp, c->logits, V);
+      break;
+    }
   }
   st->prefill_ms = now_ms() - t0;
 
@@ -8521,4 +8568,13 @@ void gen_run(gen_ctx *c, const uint32_t *prompt, uint32_t n_prompt, const gen_pa
   dp_save_prefixes(c, p->prefix_client, mk, mkind, nm, learned);
   st->n_ck = c->n_ck;
   free(ov);
+  return;
+
+prefill_stopped:
+  /* kv_put recorded the complete prompt before execution. Never reuse
+   * unprocessed rows or a checkpoint beyond the last completed chunk. */
+  c->kv_n = c->n_ck = 0;
+  free(stash_buf);
+  st->n_prompt = meter.last;
+  st->prefill_ms = now_ms() - t0;
 }

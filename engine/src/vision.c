@@ -50,7 +50,7 @@
 #define VIS_MAX_BLK 64
 #define VIS_CACHE_N 8
 
-enum { VIS_ARCH_QWEN35 = 0, VIS_ARCH_INKLING2V = 1 };
+enum { VIS_ARCH_QWEN35 = 0, VIS_ARCH_INKLING2V = 1, VIS_ARCH_MUSE = 2 };
 
 typedef struct {
   const gguf_tensor *ln1_w, *ln1_b;
@@ -89,6 +89,13 @@ typedef struct {
   size_t total_bytes;
 } q4_layer_pack;
 
+typedef struct {
+  size_t off_q, off_k, off_v, off_out, off_up, off_dn;
+  size_t off_ln1_w, off_ln1_b, off_q_b, off_k_b, off_v_b, off_out_b;
+  size_t off_ln2_w, off_ln2_b, off_up_b, off_dn_b;
+  size_t total_bytes;
+} muse_layer_pack;
+
 struct vision_ctx {
   gguf_file g;
   int arch;            /* VIS_ARCH_QWEN35 or VIS_ARCH_INKLING2V */
@@ -118,6 +125,9 @@ struct vision_ctx {
   size_t max_wbytes;
   size_t ink_slot0_bytes, ink_slot1_bytes; /* asymmetric ping-pong slots (slot1 holds larger mm.1) */
   size_t q4_slot0_bytes, q4_slot1_bytes;   /* Qwen4/Qwen3.5 double-buffered ping-pong slot sizes */
+  size_t muse_slot_bytes;                  /* Muse-Glimmer double-buffered layer/projector slot size */
+  muse_layer_pack muse_pk[VIS_MAX_BLK];
+  uint32_t muse_patch_kpad;                /* align16(3*patch*patch) */
   char arch_name[32];
   /* GPU kernels (NULL when CPU-only) */
   void *mod;
@@ -135,6 +145,9 @@ struct vision_ctx {
   int has_q4_wmma;
   int has_q4_v3;
   int has_q4_i8;
+  /* Muse-Glimmer RDNA4 WMMA kernels */
+  void *k_muse_prep, *k_muse_rope, *k_muse_attn, *k_muse_shuffle;
+  int has_muse;
   int q4_wmma_weights_ok;
   /* Persistent resident GPU ViT weight slab (auto on >=32 GiB unified RAM; IE_VIS_RESIDENT=0|1, IE_VIS_Q8=1) */
   uint8_t *d_q4_res;
@@ -342,6 +355,51 @@ static q4_layer_pack q4_calc_pack(const vision_ctx *vc, const vis_blk *b) {
   p.off_dn_b  = off; off += D4;
   p.total_bytes = align256(off);
   return p;
+}
+
+static muse_layer_pack muse_calc_pack(const vision_ctx *vc, const vis_blk *b) {
+  muse_layer_pack p;
+  const size_t D4 = (size_t)vc->dim * 4u;
+  const size_t F4 = (size_t)vc->ffn * 4u;
+  p.off_q = 0;
+  p.off_k = align256(p.off_q + (size_t)b->q_w->nbytes);
+  p.off_v = align256(p.off_k + (size_t)b->k_w->nbytes);
+  p.off_out = align256(p.off_v + (size_t)b->v_w->nbytes);
+  p.off_up = align256(p.off_out + (size_t)b->out_w->nbytes);
+  p.off_dn = align256(p.off_up + (size_t)b->up_w->nbytes);
+  size_t off = align256(p.off_dn + (size_t)b->dn_w->nbytes);
+  p.off_ln1_w = off; off += D4;
+  p.off_ln1_b = off; off += D4;
+  p.off_q_b = off; off += D4;
+  p.off_k_b = off; off += D4;
+  p.off_v_b = off; off += D4;
+  p.off_out_b = off; off += D4;
+  p.off_ln2_w = off; off += D4;
+  p.off_ln2_b = off; off += D4;
+  p.off_up_b = off; off += F4;
+  p.off_dn_b = off; off += D4;
+  p.total_bytes = align256(off);
+  return p;
+}
+
+static void muse_fill_pack(const vision_ctx *vc, const vis_blk *b, const muse_layer_pack *p, uint8_t *dst) {
+  const size_t D = vc->dim, F = vc->ffn;
+  memcpy(dst + p->off_q, b->q_w->data, (size_t)b->q_w->nbytes);
+  memcpy(dst + p->off_k, b->k_w->data, (size_t)b->k_w->nbytes);
+  memcpy(dst + p->off_v, b->v_w->data, (size_t)b->v_w->nbytes);
+  memcpy(dst + p->off_out, b->out_w->data, (size_t)b->out_w->nbytes);
+  memcpy(dst + p->off_up, b->up_w->data, (size_t)b->up_w->nbytes);
+  memcpy(dst + p->off_dn, b->dn_w->data, (size_t)b->dn_w->nbytes);
+  tensor_to_f32(b->ln1_w, (float *)(dst + p->off_ln1_w), D);
+  tensor_to_f32(b->ln1_b, (float *)(dst + p->off_ln1_b), D);
+  tensor_to_f32(b->q_b, (float *)(dst + p->off_q_b), D);
+  tensor_to_f32(b->k_b, (float *)(dst + p->off_k_b), D);
+  tensor_to_f32(b->v_b, (float *)(dst + p->off_v_b), D);
+  tensor_to_f32(b->out_b, (float *)(dst + p->off_out_b), D);
+  tensor_to_f32(b->ln2_w, (float *)(dst + p->off_ln2_w), D);
+  tensor_to_f32(b->ln2_b, (float *)(dst + p->off_ln2_b), D);
+  tensor_to_f32(b->up_b, (float *)(dst + p->off_up_b), F);
+  tensor_to_f32(b->dn_b, (float *)(dst + p->off_dn_b), D);
 }
 
 static void q4_fill_pack(const vision_ctx *vc, const vis_blk *b, const q4_layer_pack *p, uint8_t *dst) {
@@ -664,23 +722,28 @@ vision_ctx *vision_open(const char *mmproj_path, const char *hsaco_hint, uint32_
   char *ptype = gguf_get_str(&vc->g, "clip.vision.projector_type");
   if (!ptype) ptype = gguf_get_str(&vc->g, "clip.projector_type");
   const int is_ink = (ptype && !strcmp(ptype, "inkling2v"));
-  snprintf(vc->arch_name, sizeof vc->arch_name, "%s", (ptype && ptype[0]) ? ptype : (is_ink ? "inkling2v" : "qwen3vl"));
+  const int is_muse = (ptype && !strncmp(ptype, "muse-glimmer", 12));
+  snprintf(vc->arch_name, sizeof vc->arch_name, "%s", (ptype && ptype[0]) ? ptype :
+           (is_ink ? "inkling2v" : (is_muse ? "muse-glimmer-1.5" : "qwen3vl")));
   free(ptype);
-  vc->arch = is_ink ? VIS_ARCH_INKLING2V : VIS_ARCH_QWEN35;
+  vc->arch = is_ink ? VIS_ARCH_INKLING2V : (is_muse ? VIS_ARCH_MUSE : VIS_ARCH_QWEN35);
 
-  vc->patch_size = kv_u32(&vc->g, "clip.vision.patch_size", is_ink ? 20 : 16);
+  vc->patch_size = kv_u32(&vc->g, "clip.vision.patch_size", is_muse ? 14 : (is_ink ? 20 : 16));
   vc->merge_size = kv_u32(&vc->g, "clip.vision.spatial_merge_size", 2);
-  vc->dim = kv_u32(&vc->g, "clip.vision.embedding_length", is_ink ? 1024 : 1152);
-  vc->ffn = kv_u32(&vc->g, "clip.vision.feed_forward_length", is_ink ? 4096 : 4304);
-  vc->n_blk = kv_u32(&vc->g, "clip.vision.block_count", is_ink ? 23 : 27);
+  vc->dim = kv_u32(&vc->g, "clip.vision.embedding_length", is_muse ? 1536 : (is_ink ? 1024 : 1152));
+  vc->ffn = kv_u32(&vc->g, "clip.vision.feed_forward_length", is_muse ? 8960 : (is_ink ? 4096 : 4304));
+  vc->n_blk = kv_u32(&vc->g, "clip.vision.block_count", is_muse ? 50 : (is_ink ? 23 : 27));
   vc->n_head = kv_u32(&vc->g, "clip.vision.attention.head_count", 16);
-  vc->proj_dim = kv_u32(&vc->g, "clip.vision.projection_dim", is_ink ? 2304 : 5120);
-  double eps = is_ink ? 1e-5 : 1e-6;
+  vc->proj_dim = kv_u32(&vc->g, "clip.vision.projection_dim", is_muse ? 6656 : (is_ink ? 2304 : 5120));
+  double eps = is_muse ? 1e-5 : (is_ink ? 1e-5 : 1e-6);
   gguf_get_float(&vc->g, "clip.vision.attention.layer_norm_epsilon", &eps);
   vc->eps = (float)eps;
   vc->hd = vc->dim / vc->n_head;
   if (vc->n_blk > VIS_MAX_BLK || vc->dim % vc->n_head != 0 || vc->hd > 96 || (vc->hd & 3u) != 0)
     ie_die("mmproj: unsupported ViT geometry (blk=%u dim=%u head=%u hd=%u)", vc->n_blk, vc->dim, vc->n_head, vc->hd);
+  if (is_muse && (vc->hd != 96u || vc->merge_size != 2u || vc->patch_size != 14u))
+    ie_die("mmproj: unsupported Muse-Glimmer vision geometry (patch=%u merge=%u dim=%u head=%u hd=%u)",
+           vc->patch_size, vc->merge_size, vc->dim, vc->n_head, vc->hd);
   if (expected_proj_dim && vc->proj_dim != expected_proj_dim)
     ie_die("mmproj: projection_dim %u != model dim %u", vc->proj_dim, expected_proj_dim);
 
@@ -729,10 +792,23 @@ vision_ctx *vision_open(const char *mmproj_path, const char *hsaco_hint, uint32_
       free(tmp);
     }
     if (pb) tensor_to_f32(pb, vc->b_patch, vc->dim);
-    vc->w_patch_f16 = malloc(pnumel * 2u);
-    if (!vc->w_patch_f16) ie_die("vision: out of memory");
-    for (size_t i = 0; i < pnumel; i++) vc->w_patch_f16[i] = f32_to_f16(vc->w_patch[i]);
-    vc->q4_wmma_weights_ok = 1;
+    if (is_muse) {
+      const uint32_t kpad = ((uint32_t)patch_in + 15u) & ~15u;
+      vc->muse_patch_kpad = kpad;
+      vc->w_patch_f16 = calloc((size_t)vc->dim * kpad, 2u);
+      if (!vc->w_patch_f16) ie_die("vision: out of memory");
+      for (uint32_t d = 0; d < vc->dim; d++) {
+        for (uint32_t k = 0; k < (uint32_t)patch_in; k++)
+          vc->w_patch_f16[(size_t)d * kpad + k] = f32_to_f16(vc->w_patch[(size_t)d * patch_in + k]);
+      }
+      vc->pre_ln_w = need_t(&vc->g, "v.pre_ln.weight");
+      vc->pre_ln_b = need_t(&vc->g, "v.pre_ln.bias");
+    } else {
+      vc->w_patch_f16 = malloc(pnumel * 2u);
+      if (!vc->w_patch_f16) ie_die("vision: out of memory");
+      for (size_t i = 0; i < pnumel; i++) vc->w_patch_f16[i] = f32_to_f16(vc->w_patch[i]);
+      vc->q4_wmma_weights_ok = 1;
+    }
   }
 
   const gguf_tensor *pe = need_t(&vc->g, "v.position_embd.weight");
@@ -773,6 +849,26 @@ vision_ctx *vision_open(const char *mmproj_path, const char *hsaco_hint, uint32_
       const ink_layer_pack pk = ink_calc_pack(vc, b);
       if (pk.total_bytes > vc->ink_slot0_bytes) vc->ink_slot0_bytes = pk.total_bytes;
       if (pk.total_bytes > vc->ink_slot1_bytes) vc->ink_slot1_bytes = pk.total_bytes;
+    } else if (is_muse) {
+      GETB(q_w, "attn_q.weight");
+      GETB(q_b, "attn_q.bias");
+      GETB(k_w, "attn_k.weight");
+      GETB(k_b, "attn_k.bias");
+      GETB(v_w, "attn_v.weight");
+      GETB(v_b, "attn_v.bias");
+      GETB(out_w, "attn_out.weight");
+      GETB(out_b, "attn_out.bias");
+      GETB(ln2_w, "ln2.weight");
+      GETB(ln2_b, "ln2.bias");
+      GETB(up_w, "ffn_up.weight");
+      GETB(up_b, "ffn_up.bias");
+      GETB(dn_w, "ffn_down.weight");
+      GETB(dn_b, "ffn_down.bias");
+      if (b->q_w->type != 1u || b->k_w->type != 1u || b->v_w->type != 1u ||
+          b->out_w->type != 1u || b->up_w->type != 1u || b->dn_w->type != 1u)
+        ie_die("mmproj: Muse-Glimmer vision weights must be F16 (blk.%u)", i);
+      vc->muse_pk[i] = muse_calc_pack(vc, b);
+      if (vc->muse_pk[i].total_bytes > vc->muse_slot_bytes) vc->muse_slot_bytes = vc->muse_pk[i].total_bytes;
     } else {
       GETB(qkv_w, "attn_qkv.weight");
       GETB(qkv_b, "attn_qkv.bias");
@@ -811,6 +907,35 @@ vision_ctx *vision_open(const char *mmproj_path, const char *hsaco_hint, uint32_
       if (mm1_b > vc->ink_slot0_bytes) vc->ink_slot0_bytes = mm1_b;
       if (mm2_b > vc->ink_slot1_bytes) vc->ink_slot1_bytes = mm2_b;
     }
+  } else if (is_muse) {
+    vc->post_ln_w = need_t(&vc->g, "v.post_ln.weight");
+    vc->post_ln_b = need_t(&vc->g, "v.post_ln.bias");
+    vc->mm0_w = need_t(&vc->g, "mm.0.weight");
+    vc->mm0_b = gguf_tensor_find(&vc->g, "mm.0.bias");
+    vc->mm1_w = need_t(&vc->g, "mm.1.weight");
+    vc->mm1_b = gguf_tensor_find(&vc->g, "mm.1.bias");
+    vc->mm2_w = need_t(&vc->g, "mm.2.weight");
+    vc->mm2_b = gguf_tensor_find(&vc->g, "mm.2.bias");
+    if (vc->mm0_w->type != 1u || vc->mm1_w->type != 1u || vc->mm2_w->type != 1u)
+      ie_die("mmproj: Muse-Glimmer projector weights must be F16");
+    const uint32_t ph = (uint32_t)vc->mm0_w->ne[1];
+    if ((uint32_t)vc->mm1_w->ne[0] != ph || (uint32_t)vc->mm1_w->ne[1] != ph ||
+        (uint32_t)vc->mm2_w->ne[0] != ph || (uint32_t)vc->mm2_w->ne[1] != vc->proj_dim)
+      ie_die("mmproj: unexpected Muse-Glimmer projector shapes mm.0[%llu,%llu] mm.1[%llu,%llu] mm.2[%llu,%llu]",
+             (unsigned long long)vc->mm0_w->ne[0], (unsigned long long)vc->mm0_w->ne[1],
+             (unsigned long long)vc->mm1_w->ne[0], (unsigned long long)vc->mm1_w->ne[1],
+             (unsigned long long)vc->mm2_w->ne[0], (unsigned long long)vc->mm2_w->ne[1]);
+    if (vc->dim % 16u || vc->ffn % 16u || (4u * vc->dim) % 16u || ph % 16u || vc->proj_dim % 16u)
+      ie_die("mmproj: Muse-Glimmer matrix dimensions must be multiples of 16");
+    const size_t mm0_pack = align256((size_t)vc->mm0_w->nbytes) +
+                            (vc->mm0_b ? align256((size_t)ph * 4u) : 0u);
+    const size_t mm1_pack = align256((size_t)vc->mm1_w->nbytes) +
+                            (vc->mm1_b ? align256((size_t)ph * 4u) : 0u);
+    const size_t mm2_pack = align256((size_t)vc->mm2_w->nbytes) +
+                            (vc->mm2_b ? align256((size_t)vc->proj_dim * 4u) : 0u);
+    if (mm0_pack > vc->muse_slot_bytes) vc->muse_slot_bytes = mm0_pack;
+    if (mm1_pack > vc->muse_slot_bytes) vc->muse_slot_bytes = mm1_pack;
+    if (mm2_pack > vc->muse_slot_bytes) vc->muse_slot_bytes = mm2_pack;
   } else {
     vc->post_ln_w = need_t(&vc->g, "v.post_ln.weight");
     vc->post_ln_b = need_t(&vc->g, "v.post_ln.bias");
@@ -872,9 +997,15 @@ vision_ctx *vision_open(const char *mmproj_path, const char *hsaco_hint, uint32_
       vc->k_q4_quant_f16_i8 = gpu_vis_get_fn(vc->mod, "ie_vis_q4_quant_f16_i8_g11");
       vc->k_q4_gemm_i8_128 = gpu_vis_get_fn(vc->mod, "ie_vis_q4_gemm_i8_128x128_g11");
       vc->k_q4_gemm_i8_64 = gpu_vis_get_fn(vc->mod, "ie_vis_q4_gemm_i8_64x128_g11");
+      vc->k_muse_prep = gpu_vis_get_fn(vc->mod, "ie_vis_muse_prep_f16");
+      vc->k_muse_rope = gpu_vis_get_fn(vc->mod, "ie_vis_muse_rope_f16");
+      vc->k_muse_attn = gpu_vis_get_fn(vc->mod, "ie_vis_muse_attn_f16");
+      vc->k_muse_shuffle = gpu_vis_get_fn(vc->mod, "ie_vis_muse_shuffle_f16");
       vc->has_wmma = (vc->k_wmma_f16 && vc->k_wmma_q8 && vc->k_attn_hd64 &&
                       vc->k_ln_f16 && vc->k_patch_prep && vc->k_merge2x2);
-      vc->has_q4_wmma = (!is_ink && vc->q4_wmma_weights_ok && vc->hd == 72u && vc->merge_size == 2u &&
+      vc->has_muse = (vc->k_wmma_f16 && vc->k_ln_f16 && vc->k_muse_prep &&
+                      vc->k_muse_rope && vc->k_muse_attn && vc->k_muse_shuffle);
+      vc->has_q4_wmma = (!is_ink && !is_muse && vc->q4_wmma_weights_ok && vc->hd == 72u && vc->merge_size == 2u &&
                          (vc->dim & 15u) == 0u && (vc->ffn & 15u) == 0u && (vc->proj_dim & 15u) == 0u &&
                          ((3u * vc->patch_size * vc->patch_size) & 15u) == 0u &&
                          vc->k_q4_gemm_f16 && vc->k_q4_gemm_bf16 && vc->k_q4_gemm_q8 &&
@@ -886,6 +1017,11 @@ vision_ctx *vision_open(const char *mmproj_path, const char *hsaco_hint, uint32_
                        vc->k_q4_gemm_i8_128 && vc->k_q4_gemm_i8_64);
       if (is_ink) {
         if (!vc->has_wmma) {
+          gpu_vis_unload_mod(vc->mod);
+          vc->mod = NULL;
+        }
+      } else if (is_muse) {
+        if (!vc->has_muse) {
           gpu_vis_unload_mod(vc->mod);
           vc->mod = NULL;
         }
@@ -905,7 +1041,7 @@ vision_ctx *vision_open(const char *mmproj_path, const char *hsaco_hint, uint32_
     } else {
       fprintf(stderr, "vision: loaded %s (%s, %u blk, dim %u -> %u, %s)\n", mmproj_path,
               vc->arch_name, vc->n_blk, vc->dim, vc->proj_dim,
-              vc->mod ? ((is_ink || vc->has_q4_wmma) ? "GPU WMMA zero-persistent-VRAM" : "GPU zero-persistent-VRAM")
+              vc->mod ? ((is_ink || is_muse || vc->has_q4_wmma) ? "GPU WMMA zero-persistent-VRAM" : "GPU zero-persistent-VRAM")
                       : "CPU fallback");
     }
   } else {
@@ -1768,6 +1904,340 @@ static void prep_inputs_inkling2_gpu(const vision_ctx *vc, const float *rgb_chw,
   }
 }
 
+/* ---- Muse-Glimmer-1.5 host preprocessing (HF-smart_resize/Lanczos/window/RoPE/pos) ---- */
+static void muse_smart_resize(uint32_t w, uint32_t h, uint32_t max_tokens, uint32_t *ow, uint32_t *oh) {
+  const double ps = 28.0;
+  if (max_tokens < 1u) max_tokens = 1u;
+  double ih_p = (double)h / ps, iw_p = (double)w / ps;
+  const double ratio = ih_p > 0.0 ? iw_p / ih_p : 1.0;
+  if (ih_p * iw_p > (double)max_tokens) {
+    ih_p = sqrt((double)max_tokens / ratio);
+    iw_p = ih_p * ratio;
+  }
+  const int hc[2] = {(int)floor(ih_p), (int)ceil(ih_p)};
+  const int wc[2] = {(int)floor(iw_p), (int)ceil(iw_p)};
+  int best_h = -1, best_w = -1;
+  double best_err = 1e300;
+  const double target_ratio = (double)h / (double)(w ? w : 1u);
+  for (int a = 0; a < 2; a++) {
+    for (int b = 0; b < 2; b++) {
+      const int ch = hc[a], cw = wc[b];
+      if (ch < 1 || cw < 1) continue;
+      const int ntok = ch * cw;
+      if (ntok > (int)max_tokens) continue;
+      const double err = fabs((double)ch / (double)cw - target_ratio);
+      /* llama.cpp muse_glimmer_grid_size: on equal aspect error prefer the
+       * candidate with more tokens (e.g. 640x640 -> 644x644, not 616x616). */
+      if (best_h < 0 || err < best_err || (err == best_err && ntok > best_h * best_w)) {
+        best_err = err; best_h = ch; best_w = cw;
+      }
+    }
+  }
+  if (best_h < 1 || best_w < 1) {
+    best_h = (int)llround(ih_p); best_w = (int)llround(iw_p);
+    if (best_h < 1) best_h = 1;
+    if (best_w < 1) best_w = 1;
+  }
+  *oh = (uint32_t)best_h * 28u;
+  *ow = (uint32_t)best_w * 28u;
+}
+
+static double muse_lanczos(double x) {
+  const double ax = fabs(x);
+  if (ax < 1e-12) return 1.0;
+  if (ax >= 3.0) return 0.0;
+  const double px = 3.14159265358979323846 * x;
+  const double y = px / 3.0;
+  return (sin(px) / px) * (sin(y) / y);
+}
+
+/* Separable Lanczos3 resize + normalize to CHW f32 (RGB8 in). */
+static float *resize_and_norm_lanczos(const uint8_t *rgb, uint32_t iw, uint32_t ih, uint32_t ow, uint32_t oh,
+                                      const float mean[3], const float std[3]) {
+  const size_t plane = (size_t)ow * oh;
+  float *out = malloc(3u * plane * 4u);
+  if (!out) ie_die("vision: out of memory");
+  if (iw == ow && ih == oh) {
+    for (size_t i = 0; i < (size_t)iw * ih; i++) {
+      out[0 * plane + i] = ((float)rgb[i * 3u + 0] / 255.0f - mean[0]) / std[0];
+      out[1 * plane + i] = ((float)rgb[i * 3u + 1] / 255.0f - mean[1]) / std[1];
+      out[2 * plane + i] = ((float)rgb[i * 3u + 2] / 255.0f - mean[2]) / std[2];
+    }
+    return out;
+  }
+  float *tmp = malloc((size_t)ih * ow * 3u * 4u);
+  if (!tmp) ie_die("vision: out of memory");
+
+  if (iw == ow) {
+    for (uint32_t y = 0; y < ih; y++) {
+      const uint8_t *s = rgb + (size_t)y * iw * 3u;
+      float *d = tmp + (size_t)y * ow * 3u;
+      for (uint32_t i = 0; i < (size_t)iw * 3u; i++) d[i] = (float)s[i];
+    }
+  } else {
+    const double fscale = (double)iw > (double)ow ? (double)iw / (double)ow : 1.0;
+    const int max_taps = (int)ceil(6.0 * fscale) + 4;
+    int *x_start = malloc((size_t)ow * 4u);
+    int *x_count = malloc((size_t)ow * 4u);
+    float *x_w = malloc((size_t)ow * (size_t)max_taps * 4u);
+    if (!x_start || !x_count || !x_w) ie_die("vision: out of memory");
+    for (uint32_t x = 0; x < ow; x++) {
+      const double src = ((double)x + 0.5) * ((double)iw / (double)ow) - 0.5;
+      const double support = 3.0 * fscale;
+      int lo = (int)ceil(src - support), hi = (int)floor(src + support);
+      if (lo < 0) lo = 0;
+      if (hi >= (int)iw) hi = (int)iw - 1;
+      if (lo > hi) { lo = (int)llround(src); if (lo < 0) lo = 0; if (lo >= (int)iw) lo = (int)iw - 1; hi = lo; }
+      double sum = 0.0;
+      for (int j = lo; j <= hi; j++) {
+        const double wv = muse_lanczos(((double)j - src) / fscale);
+        x_w[(size_t)x * max_taps + (j - lo)] = (float)wv;
+        sum += wv;
+      }
+      if (fabs(sum) < 1e-12) {
+        const int n = hi - lo + 1;
+        for (int k = 0; k < n; k++) x_w[(size_t)x * max_taps + k] = 0.0f;
+        x_w[(size_t)x * max_taps + n / 2] = 1.0f;
+        sum = 1.0;
+      }
+      const float inv = (float)(1.0 / sum);
+      for (int j = lo; j <= hi; j++) x_w[(size_t)x * max_taps + (j - lo)] *= inv;
+      x_start[x] = lo;
+      x_count[x] = hi - lo + 1;
+    }
+    for (uint32_t y = 0; y < ih; y++) {
+      const uint8_t *row = rgb + (size_t)y * iw * 3u;
+      float *dst = tmp + (size_t)y * ow * 3u;
+      for (uint32_t x = 0; x < ow; x++) {
+        const int lo = x_start[x], cnt = x_count[x];
+        const float *wv = x_w + (size_t)x * max_taps;
+        float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f;
+        for (int k = 0; k < cnt; k++) {
+          const uint8_t *p = row + (size_t)(lo + k) * 3u;
+          const float wk = wv[k];
+          c0 += wk * (float)p[0];
+          c1 += wk * (float)p[1];
+          c2 += wk * (float)p[2];
+        }
+        dst[x * 3u + 0] = c0;
+        dst[x * 3u + 1] = c1;
+        dst[x * 3u + 2] = c2;
+      }
+    }
+    free(x_w);
+    free(x_count);
+    free(x_start);
+  }
+
+  const double fscale_y = (double)ih > (double)oh ? (double)ih / (double)oh : 1.0;
+  const int max_ty = (int)ceil(6.0 * fscale_y) + 4;
+  float *yw = malloc((size_t)max_ty * 4u);
+  if (!yw) ie_die("vision: out of memory");
+  for (uint32_t y = 0; y < oh; y++) {
+    const double src = ((double)y + 0.5) * ((double)ih / (double)oh) - 0.5;
+    const double support = 3.0 * fscale_y;
+    int lo = (int)ceil(src - support), hi = (int)floor(src + support);
+    if (lo < 0) lo = 0;
+    if (hi >= (int)ih) hi = (int)ih - 1;
+    if (lo > hi) { lo = (int)llround(src); if (lo < 0) lo = 0; if (lo >= (int)ih) lo = (int)ih - 1; hi = lo; }
+    double sum = 0.0;
+    const int cnt = hi - lo + 1;
+    for (int k = 0; k < cnt; k++) {
+      const double wv = muse_lanczos(((double)(lo + k) - src) / fscale_y);
+      yw[k] = (float)wv;
+      sum += wv;
+    }
+    if (fabs(sum) < 1e-12) {
+      for (int k = 0; k < cnt; k++) yw[k] = 0.0f;
+      yw[cnt / 2] = 1.0f;
+      sum = 1.0;
+    }
+    const float inv = (float)(1.0 / sum);
+    for (int k = 0; k < cnt; k++) yw[k] *= inv;
+    for (uint32_t x = 0; x < ow; x++) {
+      float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f;
+      for (int k = 0; k < cnt; k++) {
+        const float *s = tmp + ((size_t)(lo + k) * ow + x) * 3u;
+        const float wk = yw[k];
+        c0 += wk * s[0];
+        c1 += wk * s[1];
+        c2 += wk * s[2];
+      }
+      if (c0 < 0.0f) c0 = 0.0f; else if (c0 > 255.0f) c0 = 255.0f;
+      if (c1 < 0.0f) c1 = 0.0f; else if (c1 > 255.0f) c1 = 255.0f;
+      if (c2 < 0.0f) c2 = 0.0f; else if (c2 > 255.0f) c2 = 255.0f;
+      const size_t idx = (size_t)y * ow + x;
+      out[0 * plane + idx] = (c0 / 255.0f - mean[0]) / std[0];
+      out[1 * plane + idx] = (c1 / 255.0f - mean[1]) / std[1];
+      out[2 * plane + idx] = (c2 / 255.0f - mean[2]) / std[2];
+    }
+  }
+  free(yw);
+  free(tmp);
+  return out;
+}
+
+typedef struct {
+  uint32_t gh, gw, N, ny, nx, n_tok;
+  uint32_t *sp_perm, *inv_perm;
+  uint32_t *seg_start, *seg_len, n_seg;
+  uint32_t *blocks_full, *blocks_win;
+  uint32_t n_blocks_full, n_blocks_win;
+  float *rcos, *rsin;
+  float *pos;
+  uint16_t *patches_f16;
+  float *patches_f32;
+} muse_host_prep;
+
+static void muse_prepare_host(const vision_ctx *vc, const float *rgb_chw, uint32_t w, uint32_t h,
+                              int want_f16, muse_host_prep *mp) {
+  memset(mp, 0, sizeof *mp);
+  const uint32_t P = vc->patch_size, D = vc->dim, M = vc->merge_size;
+  const uint32_t gh = h / P, gw = w / P;
+  const uint32_t N = gh * gw;
+  const uint32_t ny = gh / M, nx = gw / M;
+  const uint32_t patch_in = 3u * P * P;
+  const uint32_t kpad = vc->muse_patch_kpad ? vc->muse_patch_kpad : ((patch_in + 15u) & ~15u);
+  const size_t plane = (size_t)w * h;
+  mp->gh = gh; mp->gw = gw; mp->N = N; mp->ny = ny; mp->nx = nx; mp->n_tok = nx * ny;
+
+  mp->sp_perm = malloc((size_t)N * 4u);
+  mp->inv_perm = malloc((size_t)N * 4u);
+  if (!mp->sp_perm || !mp->inv_perm) ie_die("vision: out of memory");
+  const uint32_t win = vc->pos_grid ? vc->pos_grid : 32u;
+  const uint32_t nwh = (gh + win - 1u) / win, nww = (gw + win - 1u) / win;
+  mp->seg_start = malloc((size_t)nwh * nww * 4u);
+  mp->seg_len = malloc((size_t)nwh * nww * 4u);
+  if (!mp->seg_start || !mp->seg_len) ie_die("vision: out of memory");
+  uint32_t spn = 0, nseg = 0;
+  for (uint32_t wy = 0; wy < nwh; wy++) {
+    for (uint32_t wx = 0; wx < nww; wx++) {
+      const uint32_t start = spn;
+      for (uint32_t hh = 0; hh < win; hh++) {
+        const uint32_t gy = wy * win + hh;
+        if (gy >= gh) break;
+        for (uint32_t ww = 0; ww < win; ww++) {
+          const uint32_t gx = wx * win + ww;
+          if (gx >= gw) continue;
+          mp->sp_perm[spn++] = gy * gw + gx;
+        }
+      }
+      if (spn > start) {
+        mp->seg_start[nseg] = start;
+        mp->seg_len[nseg] = spn - start;
+        nseg++;
+      }
+    }
+  }
+  mp->n_seg = nseg;
+  for (uint32_t j = 0; j < N; j++) mp->inv_perm[mp->sp_perm[j]] = j;
+
+  mp->n_blocks_full = (N + 127u) / 128u;
+  mp->blocks_full = malloc((size_t)mp->n_blocks_full * 3u * 4u);
+  if (!mp->blocks_full) ie_die("vision: out of memory");
+  for (uint32_t b = 0, base = 0; base < N; base += 128u, b++) {
+    mp->blocks_full[b * 3u + 0] = base;
+    mp->blocks_full[b * 3u + 1] = 0u;
+    mp->blocks_full[b * 3u + 2] = N;
+  }
+  uint32_t nwb = 0;
+  for (uint32_t s = 0; s < nseg; s++) nwb += (mp->seg_len[s] + 127u) / 128u;
+  mp->n_blocks_win = nwb;
+  mp->blocks_win = malloc((size_t)nwb * 3u * 4u);
+  if (!mp->blocks_win) ie_die("vision: out of memory");
+  for (uint32_t s = 0, b = 0; s < nseg; s++) {
+    const uint32_t start = mp->seg_start[s], len = mp->seg_len[s];
+    for (uint32_t off = 0; off < len; off += 128u, b++) {
+      mp->blocks_win[b * 3u + 0] = start + off;
+      mp->blocks_win[b * 3u + 1] = start;
+      mp->blocks_win[b * 3u + 2] = len;
+    }
+  }
+
+  const uint32_t half = vc->hd / 2u, qtr = half / 2u;
+  mp->rcos = malloc((size_t)N * half * 4u);
+  mp->rsin = malloc((size_t)N * half * 4u);
+  if (!mp->rcos || !mp->rsin) ie_die("vision: out of memory");
+  double inv_freq[32];
+  for (uint32_t j = 0; j < qtr; j++) inv_freq[j] = pow(10000.0, -2.0 * (double)j / (double)half);
+  for (uint32_t j = 0; j < N; j++) {
+    const uint32_t orig = mp->sp_perm[j];
+    const uint32_t py = orig / gw, px = orig - py * gw;
+    const double pw = (double)(px + 1u), ph = (double)(py + 1u);
+    float *cs = mp->rcos + (size_t)j * half;
+    float *sn = mp->rsin + (size_t)j * half;
+    for (uint32_t k = 0; k < qtr; k++) {
+      const double aw = pw * inv_freq[k];
+      const double ah = ph * inv_freq[k];
+      cs[k] = (float)cos(aw);
+      sn[k] = (float)sin(aw);
+      cs[qtr + k] = (float)cos(ah);
+      sn[qtr + k] = (float)sin(ah);
+    }
+  }
+
+  const uint32_t S = vc->pos_grid;
+  mp->pos = malloc((size_t)N * D * 4u);
+  if (!mp->pos) ie_die("vision: out of memory");
+  for (uint32_t j = 0; j < N; j++) {
+    const uint32_t within = mp->sp_perm[j];
+    const uint32_t slow_idx = within / gh;
+    const uint32_t fast_idx = within - slow_idx * gh;
+    const double sy = ((double)slow_idx + 0.5) * ((double)S / (double)gw) - 0.5;
+    const double sx = ((double)fast_idx + 0.5) * ((double)S / (double)gh) - 0.5;
+    const int y0 = (int)floor(sy), x0 = (int)floor(sx);
+    const float fy = (float)(sy - (double)y0), fx = (float)(sx - (double)x0);
+    const int tys[2] = {y0, y0 + 1};
+    const int txs[2] = {x0, x0 + 1};
+    const float wys[2] = {1.0f - fy, fy};
+    const float wxs[2] = {1.0f - fx, fx};
+    float *pd = mp->pos + (size_t)j * D;
+    memset(pd, 0, (size_t)D * 4u);
+    for (int ky = 0; ky < 2; ky++) {
+      if (tys[ky] < 0 || tys[ky] >= (int)S || wys[ky] == 0.0f) continue;
+      for (int kx = 0; kx < 2; kx++) {
+        if (txs[kx] < 0 || txs[kx] >= (int)S || wxs[kx] == 0.0f) continue;
+        const float ww = wys[ky] * wxs[kx];
+        const float *pe = vc->pos_embd + ((size_t)tys[ky] * S + (uint32_t)txs[kx]) * D;
+        for (uint32_t d = 0; d < D; d++) pd[d] += ww * pe[d];
+      }
+    }
+  }
+
+  if (want_f16) {
+    mp->patches_f16 = calloc((size_t)N * kpad, 2u);
+    if (!mp->patches_f16) ie_die("vision: out of memory");
+  } else {
+    mp->patches_f32 = malloc((size_t)N * patch_in * 4u);
+    if (!mp->patches_f32) ie_die("vision: out of memory");
+  }
+  for (uint32_t j = 0; j < N; j++) {
+    const uint32_t orig = mp->sp_perm[j];
+    const uint32_t py = orig / gw, px = orig - py * gw;
+    uint32_t pi = 0;
+    for (uint32_t c = 0; c < 3u; c++) {
+      const float *cp = rgb_chw + c * plane;
+      for (uint32_t dy = 0; dy < P; dy++) {
+        const float *rp = cp + (size_t)(py * P + dy) * w + px * P;
+        for (uint32_t dx = 0; dx < P; dx++) {
+          if (want_f16) mp->patches_f16[(size_t)j * kpad + pi] = f32_to_f16(rp[dx]);
+          else mp->patches_f32[(size_t)j * patch_in + pi] = rp[dx];
+          pi++;
+        }
+      }
+    }
+  }
+}
+
+static void muse_free_host(muse_host_prep *mp) {
+  free(mp->sp_perm); free(mp->inv_perm);
+  free(mp->seg_start); free(mp->seg_len);
+  free(mp->blocks_full); free(mp->blocks_win);
+  free(mp->rcos); free(mp->rsin); free(mp->pos);
+  free(mp->patches_f16); free(mp->patches_f32);
+  memset(mp, 0, sizeof *mp);
+}
+
 /* ---- Inkling-2-Mini RDNA4 WMMA GPU ViT forward pass (1 temporary arena, 0.0 MiB persistent VRAM) ---- */
 static void ink_wmma_gemm(const vision_ctx *vc, uint32_t wtype,
                           void *d_A, void *d_W, void *d_bias, void *d_ls, void *d_res, void *d_C,
@@ -2017,6 +2487,274 @@ static void vit_run_inkling2_gpu(vision_ctx *vc, const uint16_t *patches_f16, co
   gpu_vis_sync();
   gpu_vis_d2h(out_host, d_out, (size_t)n_tok * vc->proj_dim * 4u);
   gpu_vis_free(d_arena);
+}
+
+/* ---- Muse-Glimmer-1.5 RDNA4 WMMA GPU ViT forward pass (single arena, async H2D) ---- */
+static size_t muse_fill_mm(const vision_ctx *vc, const gguf_tensor *w, const gguf_tensor *b,
+                           uint32_t out_dim, uint8_t *dst) {
+  (void)vc;
+  memcpy(dst, w->data, (size_t)w->nbytes);
+  size_t off = align256((size_t)w->nbytes);
+  if (b) {
+    tensor_to_f32(b, (float *)(dst + off), out_dim);
+    off += (size_t)out_dim * 4u;
+  }
+  return align256(off);
+}
+
+static void vit_run_muse_gpu(vision_ctx *vc, const muse_host_prep *mp, float *out_host) {
+  const uint32_t D = vc->dim, F = vc->ffn, nh = vc->n_head, hd = vc->hd;
+  const uint32_t gh = mp->gh, gw = mp->gw, N = mp->N, n_tok = mp->n_tok;
+  const uint32_t mdim = 4u * D;
+  const uint32_t ph = (uint32_t)vc->mm0_w->ne[1];
+  const uint32_t kpad = vc->muse_patch_kpad;
+  const uint32_t half = hd / 2u;
+  const size_t slot_bytes = align256(vc->muse_slot_bytes);
+
+  if (!vc->vis_cs) {
+    vc->pin_slot_cap[0] = slot_bytes;
+    vc->pin_slot_cap[1] = slot_bytes;
+    vc->vis_cs = gpu_vis_stream_create();
+    for (int s = 0; s < 2; s++) {
+      vc->ev_h2d[s] = gpu_vis_event_create();
+      vc->ev_done[s] = gpu_vis_event_create();
+      vc->pin_slot[s] = gpu_vis_host_alloc(vc->pin_slot_cap[s]);
+    }
+  }
+
+  const size_t sz_x = align256((size_t)N * D * 4u);
+  const size_t sz_h = align256((size_t)N * D * 2u);
+  size_t qbytes = (size_t)N * D * 2u;
+  if ((size_t)N * kpad * 2u > qbytes) qbytes = (size_t)N * kpad * 2u;
+  const size_t sz_q = align256(qbytes);
+  const size_t sz_k = align256((size_t)N * D * 2u);
+  const size_t sz_v = align256((size_t)N * D * 2u);
+  const size_t sz_att = align256((size_t)N * D * 2u);
+  size_t ffbytes = (size_t)N * F * 2u;
+  if ((size_t)N * D * 4u > ffbytes) ffbytes = (size_t)N * D * 4u;
+  const size_t sz_ff = align256(ffbytes);
+  const size_t sz_out = align256((size_t)n_tok * vc->proj_dim * 4u);
+  const size_t sz_rcos = align256((size_t)N * half * 4u);
+  const size_t sz_rsin = align256((size_t)N * half * 4u);
+  const size_t sz_bf = align256((size_t)mp->n_blocks_full * 3u * 4u);
+  const size_t sz_bw = align256((size_t)mp->n_blocks_win * 3u * 4u);
+  const size_t sz_inv = align256((size_t)N * 4u);
+  const size_t sz_d = align256((size_t)D * 4u);
+  const size_t sz_pw = align256((size_t)D * kpad * 2u);
+  const size_t sz_slot = slot_bytes;
+
+  size_t off = 0;
+  const size_t o_x = off; off += sz_x;
+  const size_t o_h = off; off += sz_h;
+  const size_t o_q = off; off += sz_q;
+  const size_t o_k = off; off += sz_k;
+  const size_t o_v = off; off += sz_v;
+  const size_t o_att = off; off += sz_att;
+  const size_t o_ff = off; off += sz_ff;
+  const size_t o_out = off; off += sz_out;
+  const size_t o_rcos = off; off += sz_rcos;
+  const size_t o_rsin = off; off += sz_rsin;
+  const size_t o_bf = off; off += sz_bf;
+  const size_t o_bw = off; off += sz_bw;
+  const size_t o_inv = off; off += sz_inv;
+  const size_t o_prew = off; off += sz_d;
+  const size_t o_preb = off; off += sz_d;
+  const size_t o_postw = off; off += sz_d;
+  const size_t o_postb = off; off += sz_d;
+  const size_t o_pw = off; off += sz_pw;
+  const size_t o_w0 = off; off += sz_slot;
+  const size_t o_w1 = off; off += sz_slot;
+
+  uint8_t *arena = gpu_vis_alloc(off);
+  if (!arena) ie_die("vision: out of GPU memory for Muse encoder (%zu bytes)", off);
+  uint8_t *d_x = arena + o_x;
+  uint8_t *d_h = arena + o_h;      /* also merged adapter input after layers */
+  uint8_t *d_q = arena + o_q;      /* also patches_f16 before layers, adapter mid */
+  uint8_t *d_k = arena + o_k;
+  uint8_t *d_v = arena + o_v;
+  uint8_t *d_att = arena + o_att;  /* also adapter mid 2 */
+  uint8_t *d_ff = arena + o_ff;    /* also pos f32 before layers */
+  uint8_t *d_out = arena + o_out;
+  uint8_t *d_rcos = arena + o_rcos;
+  uint8_t *d_rsin = arena + o_rsin;
+  uint8_t *d_bf = arena + o_bf;
+  uint8_t *d_bw = arena + o_bw;
+  uint8_t *d_inv = arena + o_inv;
+  uint8_t *d_prew = arena + o_prew;
+  uint8_t *d_preb = arena + o_preb;
+  uint8_t *d_postw = arena + o_postw;
+  uint8_t *d_postb = arena + o_postb;
+  uint8_t *d_pw = arena + o_pw;
+  uint8_t *d_wslot[2] = {arena + o_w0, arena + o_w1};
+
+  /* Prefetch blk.0 while static tensors upload and patch embedding runs. */
+  muse_layer_pack pk_cur = vc->muse_pk[0];
+  muse_fill_pack(vc, &vc->blk[0], &pk_cur, vc->pin_slot[0]);
+  gpu_vis_h2d_async(d_wslot[0], vc->pin_slot[0], pk_cur.total_bytes, vc->vis_cs);
+  gpu_vis_event_record(vc->ev_h2d[0], vc->vis_cs);
+
+  /* Static uploads on the compute stream. */
+  gpu_vis_h2d(d_q, mp->patches_f16, (size_t)N * kpad * 2u);
+  gpu_vis_h2d(d_ff, mp->pos, (size_t)N * D * 4u);
+  gpu_vis_h2d(d_pw, vc->w_patch_f16, (size_t)D * kpad * 2u);
+  gpu_vis_h2d(d_rcos, mp->rcos, (size_t)N * half * 4u);
+  gpu_vis_h2d(d_rsin, mp->rsin, (size_t)N * half * 4u);
+  gpu_vis_h2d(d_bf, mp->blocks_full, (size_t)mp->n_blocks_full * 3u * 4u);
+  gpu_vis_h2d(d_bw, mp->blocks_win, (size_t)mp->n_blocks_win * 3u * 4u);
+  gpu_vis_h2d(d_inv, mp->inv_perm, (size_t)N * 4u);
+  {
+    float *tmp = malloc((size_t)D * 4u * 2u);
+    if (!tmp) ie_die("vision: out of memory");
+    tensor_to_f32(vc->pre_ln_w, tmp, D);
+    gpu_vis_h2d(d_prew, tmp, (size_t)D * 4u);
+    tensor_to_f32(vc->pre_ln_b, tmp, D);
+    gpu_vis_h2d(d_preb, tmp, (size_t)D * 4u);
+    tensor_to_f32(vc->post_ln_w, tmp, D);
+    gpu_vis_h2d(d_postw, tmp, (size_t)D * 4u);
+    tensor_to_f32(vc->post_ln_b, tmp, D);
+    gpu_vis_h2d(d_postb, tmp, (size_t)D * 4u);
+    free(tmp);
+  }
+
+  /* Patch embedding GEMM (f16 x f16 -> f32 in d_x), then fused +pos/pre_ln. */
+  ink_wmma_gemm(vc, 1u, d_q, d_pw, NULL, NULL, NULL, d_x, N, D, kpad, 0u, 0u);
+  {
+    void *po = d_x, *pe = d_ff, *lw = d_prew, *lb = d_preb, *xo = d_x;
+    uint32_t nn = N, dd = D;
+    float eps = vc->eps;
+    void *args[] = {&po, &pe, &lw, &lb, &xo, &nn, &dd, &eps};
+    gpu_vis_launch(vc->k_muse_prep, N, 1, 1, 256, 1, 1, args);
+  }
+
+  const float qscale = (1.0f / sqrtf((float)hd)) * 1.4426950408889634f;
+  for (uint32_t i = 0; i < vc->n_blk; i++) {
+    const int s = (int)(i & 1u);
+    const int ns = s ^ 1;
+    uint8_t *ws = d_wslot[s];
+    const muse_layer_pack pk = pk_cur;
+
+    gpu_vis_stream_wait(NULL, vc->ev_h2d[s]);
+
+    /* LN1 f32 -> f16 */
+    {
+      void *xp = d_x, *lw = ws + pk.off_ln1_w, *lb = ws + pk.off_ln1_b;
+      void *y16 = d_h, *y32 = NULL;
+      uint32_t nn = N, dd = D, in16 = 0u;
+      float eps = vc->eps;
+      void *args[] = {&xp, &lw, &lb, &y16, &y32, &nn, &dd, &eps, &in16};
+      gpu_vis_launch(vc->k_ln_f16, N, 1, 1, 256, 1, 1, args);
+    }
+    /* Q, K, V GEMMs (separate weights, biases) -> f16 */
+    ink_wmma_gemm(vc, 1u, d_h, ws + pk.off_q, ws + pk.off_q_b, NULL, NULL, d_q, N, D, D, 0u, 1u);
+    ink_wmma_gemm(vc, 1u, d_h, ws + pk.off_k, ws + pk.off_k_b, NULL, NULL, d_k, N, D, D, 0u, 1u);
+    ink_wmma_gemm(vc, 1u, d_h, ws + pk.off_v, ws + pk.off_v_b, NULL, NULL, d_v, N, D, D, 0u, 1u);
+    /* 2D axial RoPE on separate q/k */
+    {
+      void *qp = d_q, *kp = d_k, *rc = d_rcos, *rs = d_rsin;
+      uint32_t nn = N, nhl = nh, hdl = hd;
+      void *args[] = {&qp, &kp, &rc, &rs, &nn, &nhl, &hdl};
+      gpu_vis_launch(vc->k_muse_rope, N, 1, 1, 256, 1, 1, args);
+    }
+    /* Full or 32x32-patch window attention */
+    {
+      const int is_full = (((i + 1u) & 3u) == 0u) || (i + 1u == vc->n_blk);
+      void *qp = d_q, *kp = d_k, *vp = d_v, *op = d_att;
+      void *bp = is_full ? (void *)d_bf : (void *)d_bw;
+      uint32_t nhl = nh;
+      float qs = qscale;
+      void *args[] = {&qp, &kp, &vp, &op, &bp, &nhl, &qs};
+      const unsigned nb = is_full ? mp->n_blocks_full : mp->n_blocks_win;
+      gpu_vis_launch(vc->k_muse_attn, nb, nh, 1, 256, 1, 1, args);
+    }
+    /* Out linear + residual into d_x (f32) */
+    ink_wmma_gemm(vc, 1u, d_att, ws + pk.off_out, ws + pk.off_out_b, NULL, d_x, d_x, N, D, D, 0u, 0u);
+    /* LN2 f32 -> f16 */
+    {
+      void *xp = d_x, *lw = ws + pk.off_ln2_w, *lb = ws + pk.off_ln2_b;
+      void *y16 = d_h, *y32 = NULL;
+      uint32_t nn = N, dd = D, in16 = 0u;
+      float eps = vc->eps;
+      void *args[] = {&xp, &lw, &lb, &y16, &y32, &nn, &dd, &eps, &in16};
+      gpu_vis_launch(vc->k_ln_f16, N, 1, 1, 256, 1, 1, args);
+    }
+    /* FFN up + exact erf GELU -> f16 */
+    ink_wmma_gemm(vc, 1u, d_h, ws + pk.off_up, ws + pk.off_up_b, NULL, NULL, d_ff, N, F, D, 2u, 1u);
+    /* FFN down + residual into d_x (f32) */
+    ink_wmma_gemm(vc, 1u, d_ff, ws + pk.off_dn, ws + pk.off_dn_b, NULL, d_x, d_x, N, D, F, 0u, 0u);
+
+    gpu_vis_event_record(vc->ev_done[s], NULL);
+
+    if (i + 1u < vc->n_blk) {
+      gpu_vis_event_sync(vc->ev_done[ns]);
+      const muse_layer_pack pk_next = vc->muse_pk[i + 1u];
+      muse_fill_pack(vc, &vc->blk[i + 1u], &pk_next, vc->pin_slot[ns]);
+      gpu_vis_h2d_async(d_wslot[ns], vc->pin_slot[ns], pk_next.total_bytes, vc->vis_cs);
+      gpu_vis_event_record(vc->ev_h2d[ns], vc->vis_cs);
+      pk_cur = pk_next;
+      if (i + 2u == vc->n_blk) {
+        /* Prefetch mm.0 into the slot just freed by layer n_blk-2 */
+        gpu_vis_event_sync(vc->ev_h2d[s]);
+        const size_t mm0_bytes = muse_fill_mm(vc, vc->mm0_w, vc->mm0_b, ph, vc->pin_slot[s]);
+        gpu_vis_stream_wait(vc->vis_cs, vc->ev_done[s]);
+        gpu_vis_h2d_async(d_wslot[s], vc->pin_slot[s], mm0_bytes, vc->vis_cs);
+        gpu_vis_event_record(vc->ev_h2d[s], vc->vis_cs);
+      }
+    } else {
+      /* Last layer slot: prefetch mm.1 into slot s */
+      gpu_vis_event_sync(vc->ev_h2d[s]);
+      const size_t mm1_bytes = muse_fill_mm(vc, vc->mm1_w, vc->mm1_b, ph, vc->pin_slot[s]);
+      gpu_vis_stream_wait(vc->vis_cs, vc->ev_done[s]);
+      gpu_vis_h2d_async(d_wslot[s], vc->pin_slot[s], mm1_bytes, vc->vis_cs);
+      gpu_vis_event_record(vc->ev_h2d[s], vc->vis_cs);
+    }
+  }
+
+  /* post_ln in-place f32, then un-permute + pixel shuffle 2x2 -> d_h f16 [n_tok, 4D] */
+  {
+    void *xp = d_x, *lw = d_postw, *lb = d_postb, *y16 = NULL, *y32 = d_x;
+    uint32_t nn = N, dd = D, in16 = 0u;
+    float eps = vc->eps;
+    void *args[] = {&xp, &lw, &lb, &y16, &y32, &nn, &dd, &eps, &in16};
+    gpu_vis_launch(vc->k_ln_f16, N, 1, 1, 256, 1, 1, args);
+  }
+  {
+    void *xp = d_x, *ip = d_inv, *op = d_h;
+    uint32_t ghl = gh, gwl = gw, dd = D;
+    void *args[] = {&xp, &ip, &op, &ghl, &gwl, &dd};
+    gpu_vis_launch(vc->k_muse_shuffle, n_tok, 1, 1, 256, 1, 1, args);
+  }
+
+  const size_t mm0_b_off = align256((size_t)vc->mm0_w->nbytes);
+  const size_t mm1_b_off = align256((size_t)vc->mm1_w->nbytes);
+  const size_t mm2_b_off = align256((size_t)vc->mm2_w->nbytes);
+
+  /* mm.0 (slot0, exact erf GELU, f16 out into d_q) */
+  gpu_vis_stream_wait(NULL, vc->ev_h2d[0]);
+  ink_wmma_gemm(vc, 1u, d_h, d_wslot[0], vc->mm0_b ? (void *)(d_wslot[0] + mm0_b_off) : NULL,
+                NULL, NULL, d_q, n_tok, ph, mdim, 2u, 1u);
+  gpu_vis_event_record(vc->ev_done[0], NULL);
+
+  /* Prefetch mm.2 into slot0 while mm.1 runs */
+  gpu_vis_event_sync(vc->ev_h2d[0]);
+  const size_t mm2_bytes = muse_fill_mm(vc, vc->mm2_w, vc->mm2_b, vc->proj_dim, vc->pin_slot[0]);
+  gpu_vis_stream_wait(vc->vis_cs, vc->ev_done[0]);
+  gpu_vis_h2d_async(d_wslot[0], vc->pin_slot[0], mm2_bytes, vc->vis_cs);
+  gpu_vis_event_record(vc->ev_h2d[0], vc->vis_cs);
+
+  /* mm.1 (slot1, exact erf GELU, f16 out into d_att) */
+  gpu_vis_stream_wait(NULL, vc->ev_h2d[1]);
+  ink_wmma_gemm(vc, 1u, d_q, d_wslot[1], vc->mm1_b ? (void *)(d_wslot[1] + mm1_b_off) : NULL,
+                NULL, NULL, d_att, n_tok, ph, ph, 2u, 1u);
+
+  /* mm.2 (slot0, no activation, f32 out) */
+  gpu_vis_stream_wait(NULL, vc->ev_h2d[0]);
+  ink_wmma_gemm(vc, 1u, d_att, d_wslot[0], vc->mm2_b ? (void *)(d_wslot[0] + mm2_b_off) : NULL,
+                NULL, NULL, d_out, n_tok, vc->proj_dim, ph, 0u, 0u);
+
+  gpu_vis_stream_sync(vc->vis_cs);
+  gpu_vis_sync();
+  gpu_vis_d2h(out_host, d_out, (size_t)n_tok * vc->proj_dim * 4u);
+  gpu_vis_free(arena);
 }
 
 /* ---- Qwen4 / Qwen3.5 Native gfx1151 WMMA GPU ViT forward pass (single arena + async H2D) ---- */
@@ -3086,6 +3824,162 @@ static void vit_run_inkling2_cpu(const vision_ctx *vc, const float *patches, con
   free(merged); free(ff); free(att); free(v); free(k); free(q); free(h); free(x);
 }
 
+/* Exact CPU reference for Muse-Glimmer-1.5 vision encoder (window-permuted
+ * patches/positions/RoPE, 50 layers, exact erf GELU, 3-layer projector). */
+static void vit_run_muse_cpu(const vision_ctx *vc, const muse_host_prep *mp, float *out) {
+  const uint32_t D = vc->dim, F = vc->ffn, nh = vc->n_head, hd = vc->hd;
+  const uint32_t half = hd / 2u, qtr = half / 2u;
+  const uint32_t N = mp->N, ny = mp->ny, nx = mp->nx, n_tok = mp->n_tok;
+  const uint32_t patch_in = 3u * vc->patch_size * vc->patch_size;
+  const uint32_t mdim = 4u * D;
+  const uint32_t ph = (uint32_t)vc->mm0_w->ne[1];
+
+  float *x = malloc((size_t)N * D * 4u);
+  float *h = malloc((size_t)N * D * 4u);
+  float *q = malloc((size_t)N * D * 4u);
+  float *k = malloc((size_t)N * D * 4u);
+  float *v = malloc((size_t)N * D * 4u);
+  float *att = malloc((size_t)N * D * 4u);
+  float *scores = malloc((size_t)N * 4u);
+  size_t ffn_n = (size_t)N * F;
+  if ((size_t)n_tok * mdim > ffn_n) ffn_n = (size_t)n_tok * mdim;
+  if ((size_t)n_tok * ph > ffn_n) ffn_n = (size_t)n_tok * ph;
+  float *ff = malloc(ffn_n * 4u);
+  float *merged = malloc((size_t)n_tok * mdim * 4u);
+  float *mid = malloc((size_t)n_tok * ph * 4u);
+  if (!x || !h || !q || !k || !v || !att || !scores || !ff || !merged || !mid)
+    ie_die("vision: out of memory");
+
+  /* Patch embedding (temporal-summed weights) + bilinear position embedding */
+  for (uint32_t j = 0; j < N; j++) {
+    const float *pt = mp->patches_f32 + (size_t)j * patch_in;
+    const float *pe = mp->pos + (size_t)j * D;
+    float *xd = x + (size_t)j * D;
+    for (uint32_t d = 0; d < D; d++) {
+      const float *wd = vc->w_patch + (size_t)d * patch_in;
+      float s = pe[d];
+      for (uint32_t c = 0; c < patch_in; c++) s += wd[c] * pt[c];
+      xd[d] = s;
+    }
+  }
+  cpu_ln_t(x, vc->pre_ln_w, vc->pre_ln_b, x, N, D, vc->eps);
+
+  const float scale = 1.0f / sqrtf((float)hd);
+  for (uint32_t i = 0; i < vc->n_blk; i++) {
+    const vis_blk *b = &vc->blk[i];
+    cpu_ln_t(x, b->ln1_w, b->ln1_b, h, N, D, vc->eps);
+    cpu_gemm_t_ex(b->q_w, b->q_b, NULL, h, NULL, q, N, D, D, 0);
+    cpu_gemm_t_ex(b->k_w, b->k_b, NULL, h, NULL, k, N, D, D, 0);
+    cpu_gemm_t_ex(b->v_w, b->v_b, NULL, h, NULL, v, N, D, D, 0);
+
+    /* Split-half 2D axial RoPE: [0..half) uses rcos/rsin */
+    for (uint32_t n = 0; n < N; n++) {
+      const float *cs = mp->rcos + (size_t)n * half;
+      const float *sn = mp->rsin + (size_t)n * half;
+      float *qn = q + (size_t)n * D;
+      float *kn = k + (size_t)n * D;
+      for (uint32_t hh = 0; hh < nh; hh++) {
+        float *qh = qn + hh * hd;
+        float *kh = kn + hh * hd;
+        /* llama.cpp build_rope_2d (GGML_ROPE_TYPE_NORMAL, two 48-dim halves):
+         * interleaved pairs inside each half, width freq on [0,half),
+         * height freq on [half,hd). */
+        for (uint32_t j = 0; j < qtr; j++) {
+          const float cw = cs[j], sw = sn[j];
+          uint32_t o0 = 2u * j, o1 = o0 + 1u;
+          float q0 = qh[o0], q1 = qh[o1];
+          qh[o0] = q0 * cw - q1 * sw;
+          qh[o1] = q0 * sw + q1 * cw;
+          float k0 = kh[o0], k1 = kh[o1];
+          kh[o0] = k0 * cw - k1 * sw;
+          kh[o1] = k0 * sw + k1 * cw;
+          const float ch = cs[qtr + j], sh = sn[qtr + j];
+          o0 = half + 2u * j; o1 = o0 + 1u;
+          q0 = qh[o0]; q1 = qh[o1];
+          qh[o0] = q0 * ch - q1 * sh;
+          qh[o1] = q0 * sh + q1 * ch;
+          k0 = kh[o0]; k1 = kh[o1];
+          kh[o0] = k0 * ch - k1 * sh;
+          kh[o1] = k0 * sh + k1 * ch;
+        }
+      }
+    }
+
+    const int is_full = (((i + 1u) & 3u) == 0u) || (i + 1u == vc->n_blk);
+    const uint32_t nseg = is_full ? 1u : mp->n_seg;
+    for (uint32_t sg = 0; sg < nseg; sg++) {
+      const uint32_t start = is_full ? 0u : mp->seg_start[sg];
+      const uint32_t len = is_full ? N : mp->seg_len[sg];
+      for (uint32_t hh = 0; hh < nh; hh++) {
+        const uint32_t hoff = hh * hd;
+        for (uint32_t qi = 0; qi < len; qi++) {
+          const uint32_t qidx = start + qi;
+          const float *qrow = q + (size_t)qidx * D + hoff;
+          float mx = -__builtin_inff();
+          for (uint32_t ki = 0; ki < len; ki++) {
+            const float *krow = k + (size_t)(start + ki) * D + hoff;
+            float dot = 0.0f;
+            for (uint32_t d = 0; d < hd; d++) dot += qrow[d] * krow[d];
+            const float sc = dot * scale;
+            scores[ki] = sc;
+            if (sc > mx) mx = sc;
+          }
+          float sum = 0.0f;
+          for (uint32_t ki = 0; ki < len; ki++) {
+            const float e = expf(scores[ki] - mx);
+            scores[ki] = e;
+            sum += e;
+          }
+          const float inv = 1.0f / sum;
+          float *orow = att + (size_t)qidx * D + hoff;
+          memset(orow, 0, (size_t)hd * 4u);
+          for (uint32_t ki = 0; ki < len; ki++) {
+            const float w = scores[ki] * inv;
+            const float *vrow = v + (size_t)(start + ki) * D + hoff;
+            for (uint32_t d = 0; d < hd; d++) orow[d] += w * vrow[d];
+          }
+        }
+      }
+    }
+
+    cpu_gemm_t_ex(b->out_w, b->out_b, NULL, att, x, x, N, D, D, 0);
+    cpu_ln_t(x, b->ln2_w, b->ln2_b, h, N, D, vc->eps);
+    cpu_gemm_t_ex(b->up_w, b->up_b, NULL, h, NULL, ff, N, F, D, 2);
+    cpu_gemm_t_ex(b->dn_w, b->dn_b, NULL, ff, x, x, N, D, F, 0);
+  }
+
+  cpu_ln_t(x, vc->post_ln_w, vc->post_ln_b, x, N, D, vc->eps);
+  for (uint32_t my = 0; my < ny; my++) {
+    for (uint32_t mx = 0; mx < nx; mx++) {
+      const uint32_t tok = my * nx + mx;
+      float *dst = merged + (size_t)tok * mdim;
+      /* HF pixel_shuffle: gather [r00,r01,r10,r11], view(...,4,D), permute(0,2,1)
+       * then flatten -> channel-outer [d*4 + q], NOT spatial-outer [q*D + d]. */
+      const float *xq[4];
+      for (uint32_t qi = 0; qi < 4u; qi++) {
+        const uint32_t ry = qi >> 1u, rx = qi & 1u;
+        const uint32_t r = (2u * my + ry) * mp->gw + (2u * mx + rx);
+        const uint32_t slot = mp->inv_perm[r];
+        xq[qi] = x + (size_t)slot * D;
+      }
+      for (uint32_t d = 0; d < D; d++) {
+        dst[(size_t)d * 4u + 0u] = xq[0][d];
+        dst[(size_t)d * 4u + 1u] = xq[1][d];
+        dst[(size_t)d * 4u + 2u] = xq[2][d];
+        dst[(size_t)d * 4u + 3u] = xq[3][d];
+      }
+    }
+  }
+
+  cpu_gemm_t_ex(vc->mm0_w, vc->mm0_b, NULL, merged, NULL, mid, n_tok, ph, mdim, 2);
+  cpu_gemm_t_ex(vc->mm1_w, vc->mm1_b, NULL, mid, NULL, ff, n_tok, ph, ph, 2);
+  cpu_gemm_t_ex(vc->mm2_w, vc->mm2_b, NULL, ff, NULL, out, n_tok, vc->proj_dim, ph, 0);
+
+
+  free(mid); free(merged); free(ff); free(scores);
+  free(att); free(v); free(k); free(q); free(h); free(x);
+}
+
 int vision_encode_f32(vision_ctx *vc, const float *rgb_chw, uint32_t w, uint32_t h, vision_emb *out) {
   const uint32_t factor = vc->patch_size * vc->merge_size;
   if (!w || !h || (w % factor) != 0 || (h % factor) != 0) return 0;
@@ -3099,7 +3993,17 @@ int vision_encode_f32(vision_ctx *vc, const float *rgb_chw, uint32_t w, uint32_t
   float *embd = malloc((size_t)n_tok * vc->proj_dim * 4u);
   if (!embd) ie_die("vision: out of memory");
 
-  if (vc->arch == VIS_ARCH_INKLING2V) {
+  if (vc->arch == VIS_ARCH_MUSE) {
+    muse_host_prep mp;
+    if (vc->mod && vc->has_muse && !force_cpu) {
+      muse_prepare_host(vc, rgb_chw, w, h, 1, &mp);
+      vit_run_muse_gpu(vc, &mp, embd);
+    } else {
+      muse_prepare_host(vc, rgb_chw, w, h, 0, &mp);
+      vit_run_muse_cpu(vc, &mp, embd);
+    }
+    muse_free_host(&mp);
+  } else if (vc->arch == VIS_ARCH_INKLING2V) {
     if (vc->mod && vc->has_wmma && !force_cpu) {
       uint16_t *patches_f16 = malloc((size_t)N * patch_in * 2u);
       float *pos_emb = malloc((size_t)N * vc->dim * 4u);
@@ -3245,7 +4149,8 @@ int vision_prepare_url(vision_ctx *vc, const char *url, size_t len, float **out_
 
   const char *emin = getenv("IE_IMAGE_MIN_TOKENS"), *emax = getenv("IE_IMAGE_MAX_TOKENS");
   uint32_t min_tok = emin && atoi(emin) > 0 ? (uint32_t)atoi(emin) : 64u;
-  uint32_t max_tok = emax && atoi(emax) > 0 ? (uint32_t)atoi(emax) : 1024u;
+  uint32_t max_tok = emax && atoi(emax) > 0 ? (uint32_t)atoi(emax) :
+                     (vc->arch == VIS_ARCH_MUSE ? 4096u : 1024u);
   if (max_tok > 4096u) max_tok = 4096u;
   if (min_tok > max_tok) min_tok = max_tok;
 
@@ -3253,6 +4158,9 @@ int vision_prepare_url(vision_ctx *vc, const char *url, size_t len, float **out_
   float *chw = NULL;
   if (vc->arch == VIS_ARCH_INKLING2V) {
     chw = inkling2_resize_pad_norm(rgb, iw, ih, vc->patch_size * vc->merge_size, max_tok, vc->mean, vc->std, &rw, &rh);
+  } else if (vc->arch == VIS_ARCH_MUSE) {
+    muse_smart_resize(iw, ih, max_tok, &rw, &rh);
+    chw = resize_and_norm_lanczos(rgb, iw, ih, rw, rh, vc->mean, vc->std);
   } else {
     smart_resize(iw, ih, vc->patch_size * vc->merge_size, min_tok, max_tok, &rw, &rh);
     chw = resize_and_norm(rgb, iw, ih, rw, rh, vc->mean, vc->std);
@@ -3306,7 +4214,8 @@ int vision_encode_url(vision_ctx *vc, const char *url, size_t len, vision_emb *o
 
   const char *emin = getenv("IE_IMAGE_MIN_TOKENS"), *emax = getenv("IE_IMAGE_MAX_TOKENS");
   uint32_t min_tok = emin && atoi(emin) > 0 ? (uint32_t)atoi(emin) : 64u;
-  uint32_t max_tok = emax && atoi(emax) > 0 ? (uint32_t)atoi(emax) : 1024u;
+  uint32_t max_tok = emax && atoi(emax) > 0 ? (uint32_t)atoi(emax) :
+                     (vc->arch == VIS_ARCH_MUSE ? 4096u : 1024u);
   if (max_tok > 4096u) max_tok = 4096u;
   if (min_tok > max_tok) min_tok = max_tok;
 
@@ -3314,6 +4223,9 @@ int vision_encode_url(vision_ctx *vc, const char *url, size_t len, vision_emb *o
   float *chw = NULL;
   if (vc->arch == VIS_ARCH_INKLING2V) {
     chw = inkling2_resize_pad_norm(rgb, iw, ih, vc->patch_size * vc->merge_size, max_tok, vc->mean, vc->std, &ow, &oh);
+  } else if (vc->arch == VIS_ARCH_MUSE) {
+    muse_smart_resize(iw, ih, max_tok, &ow, &oh);
+    chw = resize_and_norm_lanczos(rgb, iw, ih, ow, oh, vc->mean, vc->std);
   } else {
     smart_resize(iw, ih, vc->patch_size * vc->merge_size, min_tok, max_tok, &ow, &oh);
     chw = resize_and_norm(rgb, iw, ih, ow, oh, vc->mean, vc->std);

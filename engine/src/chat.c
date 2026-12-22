@@ -1,6 +1,7 @@
 /* chat.c -- see chat.h. The structure follows the template's Jinja code
  * (ie-serve --show-template); the checks are in SERVE.md section 6. */
 #include <math.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -126,6 +127,8 @@ static void INK_IMG(chat_prompt *p, const char *url, size_t len) {
   p->imgs[idx] = (chat_img){url, len};
   seg_push(p, SEG_IMG, p->text.n, idx);
 }
+/* Muse: the placeholder is emitted by prompt_tokens only; record the text offset and image index. */
+static void MUSE_IMG(chat_prompt *p, const char *url, size_t len) { INK_IMG(p, url, len); }
 
 void chat_prompt_free(chat_prompt *p) {
   sb_free(&p->text);
@@ -293,6 +296,141 @@ static const char *role_of(const jval *m) {
   const jval *r = json_get(m, "role");
   if (!r || r->t != J_STR) return NULL;
   return !strcmp(r->str, "developer") ? "system" : r->str;
+}
+
+/* Muse Glimmer 1.5, text-only branch of tokenizer.chat_template. Escape
+ * user-supplied control sequences before tokenizing the rendered prompt. */
+static void muse_append_escaped(sbuf *out, const char *text, size_t n) {
+  size_t start = 0;
+  for (size_t i = 0; i < n; i++) {
+    const char *s = text + i;
+    if (*s == '<' && (s[1] == '|' || (i + 7 <= n && !strncmp(s, "<image>", 7)) ||
+                      (i + 7 <= n && !strncmp(s, "<video>", 7)))) {
+      sb_add(out, text + start, i + 1 - start);
+      sb_puts(out, " ");
+      start = i + 1;
+    }
+  }
+  if (start < n) sb_add(out, text + start, n - start);
+}
+
+/* Render Muse content (text + images) into chat_prompt p. Text is emitted as
+ * SEG_TEXT so the whole prompt is later tokenized with control tokens;
+ * image placeholders are SEG_IMG with the generic IMAGE_PAD_ID expansion in
+ * serve.c (Muse's <|patch|> token is assigned to IMAGE_PAD_ID). */
+static int muse_prompt_content(chat_prompt *p, const jval *value, msg_imgs *mi) {
+  sbuf text = {0};
+  if (!content_of_vis(value, &text, mi)) { sb_free(&text); return 0; }
+  if (!mi || !mi->n) {
+    const size_t off = p->text.n;
+    muse_append_escaped(&p->text, text.p, text.n);
+    seg_push(p, SEG_TEXT, off, p->text.n - off);
+    sb_free(&text);
+    return 1;
+  }
+  size_t pos = 0;
+  for (size_t k = 0; k < mi->n; k++) {
+    const size_t at = mi->v[k].off <= text.n ? mi->v[k].off : text.n;
+    if (at > pos) {
+      const size_t off = p->text.n;
+      muse_append_escaped(&p->text, text.p + pos, at - pos);
+      if (p->text.n > off) seg_push(p, SEG_TEXT, off, p->text.n - off);
+    }
+    MUSE_IMG(p, mi->v[k].url, mi->v[k].len);
+    pos = at;
+  }
+  if (pos < text.n) {
+    const size_t off = p->text.n;
+    muse_append_escaped(&p->text, text.p + pos, text.n - pos);
+    if (p->text.n > off) seg_push(p, SEG_TEXT, off, p->text.n - off);
+  }
+  sb_free(&text);
+  return 1;
+}
+
+static int muse_text(sbuf *out, const jval *value) {
+  sbuf text = {0};
+  if (!content_of(value, &text)) { sb_free(&text); return 0; }
+  muse_append_escaped(out, text.p, text.n);
+  sb_free(&text);
+  return 1;
+}
+
+int chat_render_muse(const jval *messages, const jval *tools, int think, const char *effort, int allow_images,
+                     chat_prompt *p, char *err, size_t errn) {
+  memset(p, 0, sizeof *p);
+  if (tools) { snprintf(err, errn, "Muse currently supports text chat without tools"); return 0; }
+  const jval *m = messages && messages->t == J_ARR ? messages->kid : NULL;
+  if (!m) { snprintf(err, errn, "messages must be a non-empty array"); return 0; }
+  msg_imgs mi[1];
+  memset(mi, 0, sizeof mi);
+  const int strength = !think || !effort || !strcmp(effort, "low") || !strcmp(effort, "minimal") ? 8
+                     : !strcmp(effort, "medium") ? 32 : !strcmp(effort, "high") ? 256 : 512;
+  char date[16] = {0};
+  time_t now = time(NULL);
+  struct tm tm;
+#ifdef _WIN32
+  localtime_s(&tm, &now);
+#else
+  localtime_r(&now, &tm);
+#endif
+  strftime(date, sizeof date, "%Y-%m-%d", &tm);
+  sbuf *b = &p->text;
+  sb_printf(b, "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs"
+            "\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: %s.", date);
+  if (role_of(m) && !strcmp(role_of(m), "system")) {
+    sb_puts(b, "\n\n");
+    memset(&mi[0], 0, sizeof mi[0]);
+    if (!muse_prompt_content(p, json_get(m, "content"), &mi[0])) goto invalid;
+    free(mi[0].v);
+    memset(&mi[0], 0, sizeof mi[0]);
+    m = m->next;
+  }
+  sb_printf(b, "\n\nReasoning strength: %d.\n\n", strength);
+  sb_puts(b, "Use the appropriate recipient for each message:\n"
+             "\n"
+             "- \"self\": private reasoning and tool planning.\n"
+             "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n"
+             "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n"
+             "\n"
+             "# Valid recipients: \"self\", \"commentary\", \"user\"."
+             "<|eot|>");
+  int user = 0;
+  for (; m; m = m->next) {
+    const char *role = role_of(m);
+    if (!role || json_get(m, "tool_calls")) goto invalid;
+    if (!strcmp(role, "assistant")) {
+      const jval *reason = json_get(m, "reasoning_content");
+      if (reason && reason->t == J_STR && reason->slen) {
+        sb_puts(b, "<|start|>assistant to=self<|message|>");
+        if (!muse_text(b, reason)) goto invalid;
+        sb_puts(b, "<|eom|>");
+      }
+      sb_puts(b, "<|start|>assistant to=user<|message|>");
+    } else if (!strcmp(role, "user") || !strcmp(role, "system")) {
+      if (!strcmp(role, "user")) user = 1;
+      sb_printf(b, "<|start|>%s<|message|>", role);
+    } else goto invalid;
+    if (!muse_prompt_content(p, json_get(m, "content"), &mi[0])) goto invalid;
+    free(mi[0].v);
+    memset(&mi[0], 0, sizeof mi[0]);
+    sb_puts(b, "<|eot|>");
+  }
+  if (!user) goto invalid;
+  if (p->n_imgs && !allow_images) {
+    snprintf(err, errn, "image input requires --mmproj");
+    chat_prompt_free(p);
+    return 0;
+  }
+  sb_puts(b, "<|start|>assistant");
+  /* Direct mode starts the final recipient explicitly, keeping reasoning
+   * outside the budget for clients that set enable_thinking=false. */
+  if (!think) sb_puts(b, " to=user<|message|>");
+  return 1;
+invalid:
+  snprintf(err, errn, "Muse expects text system, user and assistant messages with at least one user turn");
+  chat_prompt_free(p);
+  return 0;
 }
 
 /* An assistant tool call: <tool_call>\n<function=NAME>\n<parameter=K>\nV\n</parameter>\n...</function>\n</tool_call> */

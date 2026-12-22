@@ -1,17 +1,42 @@
-# Kernel masks and rollback controls
+# Kernel controls
 
-Companion to the [README](../README.md). Every promoted kernel can be switched off with an environment variable, so a regression can be bisected without rebuilding.
+This checkout keeps two model families: **Qwen4 35B A3B** and **Muse Glimmer 1.5 30B**. The defaults below are the optimized paths used by `rafer-rdna4.cmd`, `Launch-Qwen4.bat` and `Launch-Glimmer-1.5.bat`.
 
-- **Inkling-2 Defaults:** `IE_INK_DEFAULT_MASK = 0xfe7dfc0369c3ffff`, `IE_INK_DEFAULT_MASK2 = 0x20001c7f103d36b`, `IE_INK_DEFAULT_MASK3 = 0x3` (192-bit mask, plus promoted `R53 - R89` env-gated kernels/hooks with explicit `=0` opt-outs)
-  - Disable all custom Inkling kernels: `IE_INKLING_KERNELS=0`
-  - Individual opt-out toggles: `IE_INK_H17_EXACT=0`, `IE_INK_H20_Q4=0`, `IE_VIS_ROPE_TBL=0`, `IE_VIS_ROPE_K=0`, `IE_INK_R17_DS_QKV=0`, `IE_INKLING_IQ4_REPACK=0`, `IE_INK_R17_IQ4_PF64=0`, `IE_INK_ROUTER_R13=0`, `IE_INK_R17_FLUTE_PF64=0`, `IE_INKLING_Q8_REPACK=0`, `IE_H38_ED_OVERLAP=0`, `IE_SAM_PERSIST=0`, `IE_DS_SHORTLIST=0`, `IE_DS_SHORTLIST_TIER2=0`, `IE_DS_ADAP_D=0`, `IE_SAM_LOOKUP=0`, `IE_EPHEMERAL_CACHE=0`, `IE_EPHEM_FAST=0`, `IE_DISK_IORING=0`, `IE_KV_H2D_PIPE=0`, `IE_DISK_PREWARM=0`, `IE_TOK_FAST_BPE=0`, `IE_TOK_THREADS=1`, `IE_TOK_SEG_CACHE=0`, `IE_DRY_HASH=0`, `IE_DS_PROB=0`, `IE_DS_SPLIT=0`, `IE_SNAP_HOST=0`, `IE_DEFER_CKSAVE=0`, `IE_PACE_FIRST_FAST=0`, `IE_DS_W1_HOST=1`
-  - Long-context 128K-256K controls (auto-enabled by `serve-inkling2.ps1` at `-Ctx > 131072`): `IE_INK_GLOB_KV=q4rot` (global-only `Q4_0 + FWHT-128` KV), `IE_DS_GLOB_WIN=8192` (or `auto16k`), `IE_DS_ROPE_OTF=1` (on-the-fly FP64 Cody-Waite DSpark RoPE, auto-on at `n_ctx >= 131072`), `IE_MOE_CACHE_SLOTS=auto` (outer-layer host-backed VRAM SLRU expert cache)
-  - Opt-in experiments kept off by default: `IE_DISK_LZ4=1` + `IE_DCACHE_UNSHUF=1` (v4 byte-shuffled LZ4 disk cache + GPU unshuffle), `IE_RAM_CACHE_GB=N` (OS-guarded Host-RAM Radix L2 / RAM-only mode), `IE_INKLING_Q4K_REPACK=1`, `IE_INK_R17_FLUTE_VER=1`, `IE_INK_R17_SWA_PF=1`, `IE_INKLING_GRAPH=2` (piecewise HIP graphs), `IE_DS_TREE=1` (8-node tree verify), `IE_DS_FORESPARK=1`, `IE_DS_OVERLAP=1`, `IE_MK_INKLING=1`
-- **Saluki-27B Defaults:** `IE_SALUKI_KERNEL_MASK = 0x67e8de841ffffffff` (81 compiled kernels across R0-R11: `rq128`/`rq64` raw-quant WMMA, `attn_pl_r10`, `attn_long_mp_r11`, `gdn_wy_wmma_r11`, `qkn_rope_kv_r11`, `lora_b_r11`, `topk_r11`)
-  - Disable all custom Saluki kernels: `IE_SALUKI_KERNELS=0`
-  - KV modes: `-Kv q8` (default, 128K), `-Kv q4` (`IE_KV_Q4=1 IE_KV_ROT=1` rotated 4-bit), `-Kv f16`
-- **Re-render the Interactive Dashboard:**
-  ```bash
-  python scripts/render_40r_dashboard.py \
-    --in docs/40round-ledger.json --out docs/index.html
-  ```
+## Shared
+
+- `IE_KV_Q8=1` — Q8_0 keys and values; the launchers set this and point `--hsaco` at `engine/build/ie_kernels_q8.hsaco`.
+- `IE_SALUKI_KERNELS=/abs/path/engine/build/ie_saluki_kernels.hsaco` — raw IQ/K prefill and verify kernels; `0` disables them.
+- `IE_RAW_GEMM_I256=0|1` — selects the raw prefill GEMM layout. Unset means **on for Muse Glimmer 1.5** and **off for Qwen4**. Muse uses `ie_requant_sb` (exact per-256 activation requantization) with `ie_gemm_ri_*`; `IE_RQ_SWIGLU=1` is kept opt-in and can be very slow on some prompts (default `0`).
+- `IE_PROFILE=2` — prints per-kernel GPU timings after a run; `IE_TRACE=<csv>` writes a trace.
+
+## Qwen4 35B A3B
+
+- `IE_QWEN4_EMBED_BF16=1` — server fast profile reads BF16 embeddings from pinned host memory. Direct `ie-run.exe` defaults to the F32 embedding path (the two are within noise on 1024-token prefill; both keep greedy output parity).
+- `IE_DSA=1` — sparse long-context attention index, used by `serve-qwen4-35b.ps1` and the shared launcher.
+- gfx12 HC upmix (`ie_hc_upmix_t`) and RN (`ie_hc_upmix_rn_t`) kernels live in `engine/kernels/ie_hc_upmix_g12.inc`; the RN path matches the baseline greedy IDs bit-for-bit.
+- DFlash2: `--dflash models/dflash2/qwen4-dflash2-q8_0.gguf --draft 7`; `-DFlash off` disables drafting.
+
+## Muse Glimmer 1.5 30B
+
+- `RCO-8700M-IQ2_XXS_RM` profile, Q8 KV, 1024-token chunks and `dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf` (Q4_0 DFlash2).
+- Raw prefill runs the Saluki IQ2/IQ3 kernels via `ie_requant_sb` + `ie_gemm_ri_*` (`IE_RAW_GEMM_I256` defaults on for `ARCH_MUSE`). The greedy token stream is identical to the baseline run.
+- Muse vision kernels live in `engine/kernels/ie_muse.inc` and `engine/kernels/ie_vision_muse.inc` (window-permuted 2D RoPE, exact erf GELU, channel-outer pixel shuffle and 3-layer projector). `engine/tests/muse_vision_test.c` checks GPU vs CPU parity, and `engine/tests/muse_pattern_test.c` checks the image-pattern outputs.
+
+## Direct benchmark commands
+
+PowerShell, from `rdna4-amd-infer`:
+
+```powershell
+. .\scripts\env-rocm.ps1 6>$null
+$env:IE_KV_Q8 = '1'
+$env:IE_SALUKI_KERNELS = (Resolve-Path 'engine\build\ie_saluki_kernels.hsaco').Path
+.\engine\build\ie-run.exe models\Muse-Glimmer-1.5-30B-Uncensored-RCO-8700M-IQ2_XXS_RM.gguf `
+  --backend gpu --hsaco engine\build\ie_kernels_q8.hsaco --tokens-file logs\tok1024.ids `
+  --n 129 --draft 0 --chunk 1024
+
+.\engine\build\ie-run.exe models\Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf `
+  --backend gpu --hsaco engine\build\ie_kernels_q8.hsaco --tokens-file logs\tok1024.ids `
+  --n 129 --draft 0 --chunk 1024
+```
+
+Add `$env:IE_PROFILE = '2'` to print kernel timings, or `--mmproj <file> --image <png>` to exercise vision input.

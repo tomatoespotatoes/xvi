@@ -120,9 +120,9 @@ tokenizer *tok_open(const model *m, const gguf_file *g, char *err, size_t errn) 
   else if (pre && !strcmp(pre, "flint")) pt = PRE_FLINT;
   else if (pre && !strcmp(pre, "dbrx")) pt = PRE_DBRX; /* cl100k / OLMo-2 (Ripple-65B): Qwen2's split, numbers in runs of 1-3 */
   else if (pre && !strcmp(pre, "inkling2")) pt = PRE_INKLING2;
-  else if (pre && !strcmp(pre, "gpt-4o")) pt = PRE_GPT4O;
+  else if (pre && (!strcmp(pre, "gpt-4o") || !strcmp(pre, "llama4"))) pt = PRE_GPT4O;
   else {
-    snprintf(err, errn, "pre-tokenizer \"%s\" is not supported (qwen2, qwen35, flint, dbrx, inkling2)", pre ? pre : "(none)");
+    snprintf(err, errn, "pre-tokenizer \"%s\" is not supported (qwen2, qwen35, flint, dbrx, inkling2, gpt-4o, llama4)", pre ? pre : "(none)");
     free(pre);
     return NULL;
   }

@@ -319,6 +319,20 @@ KERNEL ie_embed_q8_t(G float *out, const G u32 *qw, const G f16 *qs, u32 nb, con
 KERNEL ie_embed_f32(G float *out, const G float *f, u32 cols, u32 tok, float sc) {
   for (u32 e = tid(); e < cols; e += NT) out[e] = f[(unsigned long)tok * cols + e] * sc;
 }
+/* Batched f32 token embedding for prompt chunks: one launch for all tokens,
+ * grid ((cols / 4 + 255) / 256, T), token ids in device memory. */
+KERNEL ie_embed_f32_t(G float *out, const G float *f, u32 cols, const G u32 *toks, float sc, u32 os) {
+  const u32 e = wgid() * NT + tid(), j = e * 4u;
+  if (j >= cols) return;
+  const u32 id = toks[tokid()];
+  if (j + 4u <= cols && (os & 15u) == 0u && (cols & 3u) == 0u) {
+    const f32x4 v = *(const G f32x4 *)(f + (unsigned long)id * cols + j);
+    *(G f32x4 *)(TOK(out, os) + j) = v * sc;
+    return;
+  }
+  for (u32 k = 0; k < 4u && j + k < cols; k++)
+    TOK(out, os)[j + k] = f[(unsigned long)id * cols + j + k] * sc;
+}
 
 /* ---------------------------------------------------------------- rmsnorm */
 
@@ -9672,11 +9686,24 @@ KERNEL ie_attn_ver_f16_dsa(const G float *q, const G kvt *kc, const G kvt *vc,
  * The scalar path passes a token ID directly. Chunks share one ID upload. */
 KERNEL ie_embed_bf16_qwen4(G float *out, const G u16 *weight, u32 cols, u32 tok,
                            float scale, const G u32 *toks, u32 os) {
-  const u32 j = wgid() * NT + tid();
+  const u32 e = wgid() * NT + tid(), j = e * 4u;
   if (j >= cols) return;
   const u32 id = toks ? toks[tokid()] : tok;
-  const u32 bits = (u32)weight[(unsigned long)id * cols + j] << 16u;
-  TOK(out, os)[j] = __builtin_bit_cast(float, bits) * scale;
+  const G u16 *row = weight + (unsigned long)id * cols;
+  if (j + 4u <= cols && (os & 15u) == 0u && (cols & 3u) == 0u) {
+    const G u32 *p = (const G u32 *)(row + j);
+    const u32 lo = p[0], hi = p[1];
+    const f32x4 v = {__builtin_bit_cast(float, (lo & 0xFFFFu) << 16u),
+                     __builtin_bit_cast(float, (lo & 0xFFFF0000u)),
+                     __builtin_bit_cast(float, (hi & 0xFFFFu) << 16u),
+                     __builtin_bit_cast(float, (hi & 0xFFFF0000u))};
+    *(G f32x4 *)(TOK(out, os) + j) = v * scale;
+    return;
+  }
+  for (u32 k = 0; k < 4u && j + k < cols; k++) {
+    const u32 bits = (u32)row[j + k] << 16u;
+    TOK(out, os)[j + k] = __builtin_bit_cast(float, bits) * scale;
+  }
 }
 
 /* Copy the prefix in full, aligned vectors. This can run on the compute
@@ -13423,6 +13450,7 @@ KERNEL ie_attn_fa_w8(const G float *q, const G kvt *kc, const G kvt *vc, G float
 }
 #endif
 
+
 /* ie_attn_fa for flint prompt chunks: keys in a window of win (0: all), key
  * p in row p % len of kc, vc (a ring), sinks[h] in the denominator (or NULL). */
 KERNEL ie_attn_fa_sw(const G float *q, const G kvt *kc, const G kvt *vc, G float *out, u32 pos0, u32 hd, u32 n_head,
@@ -14174,20 +14202,44 @@ KERNEL ie_gemv_iq4nlq8_tr(const G u32 *qw, const G f16 *qs, const G u8 *xq, G fl
  * megakernel (6 waves per SIMD, one 192-VGPR frame; measured with its
  * IE_MK_TRACE time per kernel) only iq2xxs at 4 (-17%) and iq1s at 5 (-12%)
  * gain: the other types got 9-45% slower unrolled there. */
+#ifndef IE_RQ_U_Q2K
+#define IE_RQ_U_Q2K 3u
+#endif
+#ifndef IE_RQ_U_IQ2XXS
+#define IE_RQ_U_IQ2XXS 4u
+#endif
+#ifndef IE_RQ_U_IQ2XS
+#define IE_RQ_U_IQ2XS 4u
+#endif
+#ifndef IE_RQ_U_IQ3XXS
+#define IE_RQ_U_IQ3XXS 3u
+#endif
+#ifndef IE_RQ_U_IQ1S
+#define IE_RQ_U_IQ1S 4u
+#endif
+#ifndef IE_RQ_U_IQ1M
+#define IE_RQ_U_IQ1M 4u
+#endif
+#ifndef IE_RQ_U_IQ3S
+#define IE_RQ_U_IQ3S 4u
+#endif
+#ifndef IE_RQ_U_IQ2S
+#define IE_RQ_U_IQ2S 3u
+#endif
 static inline u32 gemv_rawq_unroll(u32 type) {
   switch (type) {
 #ifdef IE_MEGA
     case IE_RQ_IQ2_XXS: return 4u;
     case IE_RQ_IQ1_S: return 5u;
 #else
-    case IE_RQ_Q2_K: return 3u;
-    case IE_RQ_IQ2_XXS: return 4u;
-    case IE_RQ_IQ2_XS: return 4u;
-    case IE_RQ_IQ3_XXS: return 3u;
-    case IE_RQ_IQ1_S: return 4u;
-    case IE_RQ_IQ1_M: return 4u;
-    case IE_RQ_IQ3_S: return 4u;
-    case IE_RQ_IQ2_S: return 3u;
+    case IE_RQ_Q2_K: return IE_RQ_U_Q2K;
+    case IE_RQ_IQ2_XXS: return IE_RQ_U_IQ2XXS;
+    case IE_RQ_IQ2_XS: return IE_RQ_U_IQ2XS;
+    case IE_RQ_IQ3_XXS: return IE_RQ_U_IQ3XXS;
+    case IE_RQ_IQ1_S: return IE_RQ_U_IQ1S;
+    case IE_RQ_IQ1_M: return IE_RQ_U_IQ1M;
+    case IE_RQ_IQ3_S: return IE_RQ_U_IQ3S;
+    case IE_RQ_IQ2_S: return IE_RQ_U_IQ2S;
 #endif
     default: return 1u;
   }
@@ -14276,6 +14328,9 @@ static inline void gemv_rawq_rows(u32 g, const G u8 *q, const G u8 *xq, G float 
       case 3u: RAWQ_LOOP(3) break;
       case 4u: RAWQ_LOOP(4) break;
       case 5u: RAWQ_LOOP(5) break;
+      case 6u: RAWQ_LOOP(6) break;
+      case 7u: RAWQ_LOOP(7) break;
+      case 8u: RAWQ_LOOP(8) break;
       default:
         for (u32 b = l; b < nb; b += 32u) acc += ie_rq_dot_row_lds(type, row, xq, nb, b, rq1_lds);
     }
@@ -16987,6 +17042,7 @@ KERNEL ie_gexp_vt_dn_sum_t(const G u32 *qw, const G u16 *qs, const G u8 *X, G u8
 
 
 #include "ie_gemm_x8.inc" /* gfx11: MAT_Q8 prompt-chunk GEMM by groups with native WMMA */
+#include "ie_hc_upmix_g12.inc" /* gfx12: Qwen4 HC w_up GEMM + mix for prompt chunks */
 /* ie_gemm_q8w64: ie_gemm_q8w with passes of 64 tokens, for chunks of up to 64 tokens: one pass reads the weights once
  * (33 tokens: 29% faster; at 4096 tokens 6.5% slower than 32-token passes) */
 #pragma push_macro("X8_TT")
@@ -18743,17 +18799,28 @@ KERNEL ie_moe_sum(const G float *y, G float *out, const G u32 *route, const G fl
  * cache rows of this position. One token. */
 KERNEL ie_qkn_rope_kv2(const G float *qkv, G float *qo, G kvt *kc, G kvt *vc, const G float *qw, const G float *kw,
                        const G float *cs, const G float *sn, u32 nq, u32 nkv, u32 hd, u32 nrot, float eps, u32 qstr,
-                       u32 ins, u32 qos, u32 pos0, u32 len, u32 h2r) {
+                       u32 ins, u32 qos, u32 pos0, u32 len, u32 h2r, u32 adjacent) {
   /* token tokid() of a chunk (grid y): position pos0 + tokid(); kc, vc: row 0
    * of the layer (its K/V in row p % len); cs, sn: the tables (h2r per position) */
   const u32 g = wgid(), t = tid(), pp = pos0 + tokid();
   qkv = TOKC(qkv, ins), qo = TOK(qo, qos);
+#ifdef IE_KV_QUANT
+  G u8 *kc8 = (G u8 *)kc + (unsigned long)(pp % len) * nkv * KVR(hd);
+  G u8 *vc8 = (G u8 *)vc + (unsigned long)(pp % len) * nkv * KVR(hd);
+#else
   kc += (unsigned long)(pp % len) * nkv * hd, vc += (unsigned long)(pp % len) * nkv * hd;
-  cs += (unsigned long)pp * h2r, sn += (unsigned long)pp * h2r;
+#endif
+  /* Adjacent-pair RoPE uses a chunk-local table, including on-the-fly RoPE. */
+  const unsigned long ri = (unsigned long)(adjacent ? tokid() : pp) * h2r;
+  cs += ri, sn += ri;
   const G float *kb = qkv + nq * qstr;
   if (g >= nq + nkv) { /* value head */
     const u32 h = g - nq - nkv;
+#ifdef IE_KV_QUANT
+    kvq_store(t < hd ? kb[nkv * hd + h * hd + t] : 0.0f, vc8 + h * KVR(hd), hd, t);
+#else
     if (t < hd) vc[h * hd + t] = kb[nkv * hd + h * hd + t];
+#endif
     return;
   }
   const int is_k = g >= nq;
@@ -18768,14 +18835,19 @@ KERNEL ie_qkn_rope_kv2(const G float *qkv, G float *qo, G kvt *kc, G kvt *vc, co
   float r = y;
   const u32 h2 = nrot >> 1;
   if (t < nrot) {
-    const u32 i = t < h2 ? t : t - h2;
-    const float a = qk_buf[i], b = qk_buf[i + h2];
-    r = t < h2 ? a * cs[i] - b * sn[i] : a * sn[i] + b * cs[i];
+    const u32 i = adjacent ? t >> 1 : (t < h2 ? t : t - h2);
+    const float a = qk_buf[adjacent ? 2u * i : i], b = qk_buf[adjacent ? 2u * i + 1u : i + h2];
+    r = (adjacent ? !(t & 1u) : t < h2) ? a * cs[i] - b * sn[i] : a * sn[i] + b * cs[i];
   }
+#ifdef IE_KV_QUANT
+  if (is_k) kvq_store(t < hd ? r : 0.0f, kc8 + h * KVR(hd), hd, t);
+  else if (t < hd) qo[h * hd + t] = r;
+#else
   if (t < hd) {
     if (is_k) kc[h * hd + t] = (kvt)r;
     else qo[h * hd + t] = r;
   }
+#endif
 }
 
 /* Decode attention over the np positions p0 .. p0 + np - 1 (a window), the
@@ -18799,17 +18871,17 @@ KERNEL ie_attn_sw(const G float *q, const G kvt *kc, const G kvt *vc, G float *p
   const u32 a0 = s * ch, a1 = a0 + ch < np ? a0 + ch : np;
   for (u32 a = a0 + w; a < a1; a += 8u) {
     const u32 slot = (p0 + a) % len;
-    const G kvt *k = kc + (unsigned long)slot * kvd + kh * hd;
-    const G kvt *v = vc + (unsigned long)slot * kvd + kh * hd;
+    kvrow_t k = KVROWP(kc, slot, kh);
+    kvrow_t v = KVROWP(vc, slot, kh);
     float d = 0.0f;
     for (u32 j = 0; j < 8u; j++)
-      if (l + 32u * j < hd) d += qv[j] * (float)k[l + 32u * j];
+      if (l + 32u * j < hd) d += qv[j] * KVAT(k, l + 32u * j);
     d = wave_sum_all(d);
     d *= scale;
     const float mn = __builtin_fmaxf(m, d), c = __builtin_expf(m - mn), e = __builtin_expf(d - mn);
     sum = sum * c + e;
     for (u32 j = 0; j < 8u; j++)
-      if (l + 32u * j < hd) acc[j] = acc[j] * c + e * (float)v[l + 32u * j];
+      if (l + 32u * j < hd) acc[j] = acc[j] * c + e * KVAT(v, l + 32u * j);
     m = mn;
   }
   if (l == 0u) at_m[w] = m, at_l[w] = sum;
@@ -20223,6 +20295,9 @@ KERNEL ie_gemv_iq4xsq8_tr16(const G u32 *qw, const G u16 *qs, const G u8 *xq, G 
 #if !defined(IE_KV_Q4) && !defined(IE_SALUKI_ATTN_MP)
 #include "ie_attn_pl.inc"
 #endif
+#if !defined(IE_MEGA) && !defined(IE_SALUKI_ATTN_MP)
+#include "ie_muse.inc"
+#endif
 #include "ie_gdn_wmma.inc"
 #include "ie_norm_fuse.inc"
 
@@ -20285,12 +20360,12 @@ KERNEL ie_sconv_ring_store(const G float *a, G float *ring, u32 n, u32 pos0, u32
 }
 
 /* Inkling2 final logit softcap + unpadded mask: j < unpadded ? cap * tanh(a[j] / cap) : -1e30f (grid y = T). */
-KERNEL ie_logit_cap(const G float *a, G float *b, u32 n, u32 unpadded, float cap, u32 as, u32 bs) {
+KERNEL ie_logit_cap(const G float *a, G float *b, u32 n, u32 unpadded, float cap, u32 as, u32 bs, float scale) {
   const u32 i = wgid() * NT + tid();
   if (i >= n) return;
   a = TOKC(a, as), b = TOK(b, bs);
   if (i < unpadded) {
-    const float x = a[i];
+    const float x = a[i] * scale;
     b[i] = cap > 0.0f ? cap * ie_tanhf_s(x / cap) : x;
   } else {
     b[i] = -1e30f;

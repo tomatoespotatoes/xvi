@@ -153,6 +153,9 @@ typedef struct {
   uint32_t n_imgs;
   gen_emit emit;
   void *ctx;
+  /* Optional GPU prefill updates after synchronization. Return nonzero to cancel. */
+  int (*progress)(void *ctx, uint32_t done, uint32_t cached, double tokens_s);
+  int (*cancelled)(void *ctx); /* Nonblocking check between prompt chunks. */
 } gen_params;
 
 typedef struct {

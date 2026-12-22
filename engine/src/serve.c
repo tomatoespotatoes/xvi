@@ -128,6 +128,9 @@ static int INKLING2;
 /* Qwen4 (ARCH_QWEN4): chat_render_qwen4 (the model's own encoder: exact parts, its four efforts); the prompt ends
  * with <think> (no newline), and </think> after it when the effort is off */
 static int QWEN4;
+static int MUSE;
+static int64_t MUSE_MSG, MUSE_EOM, MUSE_START;
+static int64_t MUSE_IMAGE_START = -1, MUSE_IMAGE_END = -1, MUSE_PATCH_ID = -1;
 static int EFFORT_SET;
 static int64_t THINK_ID = -1;
 static int64_t THINK_END_ID = -1; /* </think>: the loop penalty starts new spans after it */
@@ -162,6 +165,7 @@ typedef struct job {
   uint32_t n_tok;      /* output tokens, without the stop token */
   int finish;          /* 0: length, 1: stop, 2: client gone */
   int think;           /* the answer text starts with the opening of a reasoning block (rp bytes) */
+  int muse_part; /* 0 recipient header, 1 self, 2 user/commentary */
   int auto_think;      /* flint: think is set by the first token (<think>) */
   size_t rp;           /* the bytes of that opening: 8 ("<think>\n", Qwen: the prompt's), 7 ("<think>", flint) */
   int content_started; /* split reasoning: a content character after </think> was sent */
@@ -849,6 +853,15 @@ static void ink_flush(job *j, int final) {
 static int split_think(const job *j) { return j->think && !O.raw_think; }
 static size_t reason_end(const job *j, size_t e) { return j->think_end >= 0 && (size_t)j->think_end - 8 < e ? (size_t)j->think_end - 8 : e; }
 static void flush_text(job *j, int final) {
+  if (MUSE) {
+    if (!j->muse_part || j->sent >= j->all.n) return;
+    const char *s = j->all.p + j->sent;
+    size_t n = j->all.n - j->sent;
+    if (!final) n = utf8_whole(s, n);
+    ink_out_text(j, j->muse_part == 1, s, n);
+    j->sent += n;
+    return;
+  }
   if (INKLING2) {
     if (j->stream || final) ink_flush(j, final);
     return;
@@ -869,6 +882,25 @@ static void flush_text(job *j, int final) {
   }
   j->sent = e;
 }
+static int prefill_cancelled(void *ctx) {
+  job *j = ctx;
+  if (!j->dead && !peer_gone(j->fd)) return 0;
+  j->finish = 2;
+  return 1;
+}
+/* Opt-in progress events carry no output tokens. Standard streams stay unchanged. */
+static int on_prefill(void *ctx, uint32_t done, uint32_t cached, double rate) {
+  job *j = ctx;
+  if (!j->dead) {
+    sbuf b = {0};
+    sse_begin(&b, j);
+    sb_printf(&b, ",\"choices\":[],\"prefill\":{\"processed\":%u,\"total\":%u,\"cached\":%u,\"tokens_per_second\":%.1f}}\n\n",
+              done, j->prompt.n, cached, rate);
+    sse_send(j, &b);
+  }
+  if (j->dead) j->finish = 2;
+  return j->dead;
+}
 static int on_tokens(void *ctx, const uint32_t *t, uint32_t n) {
   job *j = ctx;
   const int pace = PACE && j->stream;
@@ -888,6 +920,24 @@ static int on_tokens(void *ctx, const uint32_t *t, uint32_t n) {
       j->finish = 1;
       PACE_DUE = 0;
       return 1;
+    }
+    if (MUSE && (t[i] == MUSE_MSG || t[i] == MUSE_EOM || t[i] == MUSE_START)) {
+      /* Headers are split over several BPE tokens. Only a message marker
+       * opens a body, so a truncated header is never returned as content. */
+      flush_text(j, 1);
+      if (t[i] == MUSE_MSG) {
+        const char *header = j->all.p + j->sent;
+        /* A complete, recognized recipient is required for public output. */
+        if (!strncmp(header, "assistant", 9)) header += 9;
+        j->muse_part = !strcmp(header, " to=user") || !strcmp(header, " to=commentary") ? 2 : 1;
+        if (j->muse_part == 1 && O.raw_think) ink_out_text(j, 0, "<think>\n", 8);
+      } else {
+        if (j->muse_part == 1 && O.raw_think) ink_out_text(j, 0, "\n</think>\n\n", 11);
+        j->muse_part = 0;
+      }
+      j->sent = j->all.n;
+      j->n_tok++;
+      continue;
     }
     if (j->auto_think && j->n_tok == 0 && THINK_ID >= 0 && t[i] == (uint32_t)THINK_ID) /* flint: a reasoning block */
       j->think = 1, j->think_end = -1, j->rp = 7;
@@ -962,11 +1012,18 @@ static void run_job(job *j) {
     uint32_t new_last_user = j->gp.last_user;
     for (uint32_t p = 0; p < j->prompt.n; p++) {
       if (ik < j->n_img_urls && p == j->img_slot[ik]) {
-        const uint32_t at = exp.n;
+        uint32_t at = exp.n;
         const uint32_t nt = vembs[ik].n_tok;
+        uint32_t delta = nt;
+        if (MUSE) {
+          tok_ids_push(&exp, (uint32_t)MUSE_IMAGE_START);
+          at = exp.n; /* first <|patch|> row; <|image_start|> keeps its token embedding */
+          delta = nt + 2u;
+        }
         for (uint32_t z = 0; z < nt; z++) tok_ids_push(&exp, (uint32_t)IMAGE_PAD_ID);
+        if (MUSE) tok_ids_push(&exp, (uint32_t)MUSE_IMAGE_END);
         gimgs[ik] = (gen_img){at, nt, vembs[ik].nx, vembs[ik].ny, vembs[ik].hash, vembs[ik].embd};
-        if (p < j->gp.last_user && nt > 1u) new_last_user += nt - 1u;
+        if (p < j->gp.last_user && delta > 1u) new_last_user += delta - 1u;
         ik++;
       } else {
         tok_ids_push(&exp, j->prompt.v[p]);
@@ -1082,7 +1139,7 @@ static void run_job(job *j) {
     sb_printf(&b, "{\"id\":\"%s\",\"object\":\"chat.completion\",\"created\":%ld,\"model\":", j->id, j->created);
     sb_json_str(&b, MODEL_ID, strlen(MODEL_ID));
     sb_puts(&b, ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
-    if (INKLING2) {
+    if (INKLING2 || MUSE) {
       sb_json_str(&b, j->ink_content.p ? j->ink_content.p : "", j->ink_content.n);
       if (!O.raw_think && j->ink_reason.n) {
         sb_puts(&b, ",\"reasoning_content\":");
@@ -1115,9 +1172,11 @@ static void run_job(job *j) {
   const double gs = st.gen_ms / 1e3;
   static const char *const ckn[] = {" with the last prompt", " with the last answer", " from where a prompt changed", " from a checkpoint",
                                     " from the disk cache", " from where a prompt is likely to change", " from an agent prefix"};
-  fprintf(stderr, "[%lu] prompt %u tokens (%u cached%s, %.0f ms; %u in common, %u checkpoints), output %u tokens in %.2f s (%.1f tokens/s)", j->rid, st.n_prompt,
-          st.cached, st.cache_hit >= 0 && st.cache_hit <= GEN_CK_PREFIX ? ckn[st.cache_hit] : "", st.prefill_ms, st.common, st.n_ck, n_gen, gs,
-          gs > 0 ? n_gen / gs : 0.0);
+  const double prefill = st.prefill_ms > 0 ? (st.n_prompt - st.cached) * 1000.0 / st.prefill_ms : 0.0;
+  fprintf(stderr, "[%lu] prompt %u tokens (%u cached%s, %.0f ms; %u in common, %u checkpoints), prefill %.0f tokens/s, "
+                  "output %u tokens in %.2f s (%.1f tokens/s)", j->rid, st.n_prompt,
+          st.cached, st.cache_hit >= 0 && st.cache_hit <= GEN_CK_PREFIX ? ckn[st.cache_hit] : "", st.prefill_ms,
+          st.common, st.n_ck, prefill, n_gen, gs, gs > 0 ? n_gen / gs : 0.0);
   if (st.steps) fprintf(stderr, ", mtp %.2f tokens per step", (double)st.n_out / st.steps);
   if (st.dry_hits) fprintf(stderr, ", loop penalty on %u candidates", st.dry_hits);
   if (st.reasoning_limited) fprintf(stderr, ", closed reasoning at %u tokens", j->gp.reasoning_budget);
@@ -1263,10 +1322,24 @@ static void *engine_main(void *arg) {
   FLINT = M.arch == ARCH_FLINT;
   INKLING2 = M.arch == ARCH_INKLING2;
   QWEN4 = M.arch == ARCH_QWEN4;
+  MUSE = M.arch == ARCH_MUSE;
   if (!O.chunk && getenv("IE_CHUNK")) O.chunk = (uint32_t)atoi(getenv("IE_CHUNK"));
   if (!O.chunk) O.chunk = QWEN4 ? 4096u : INKLING2 ? 1024u : 512u; /* MoE: each chunk reads every expert's weights */
   if (O.chunk < 1u || O.chunk > 4096u) ie_die("--chunk: 1 to 4096");
-  if (FLINT) { /* the end-of-generation tokens: <|end_of_text|>, <|user|>, <|observation|>, <|developer|> */
+  if (MUSE) {
+    STOP_IDS[0] = eos;
+    STOP_IDS[1] = tok_find(TK, "<|eot|>");
+    MUSE_MSG = tok_find(TK, "<|message|>");
+    MUSE_EOM = tok_find(TK, "<|eom|>");
+    MUSE_START = tok_find(TK, "<|start|>");
+    MUSE_IMAGE_START = tok_find(TK, "<|image_start|>");
+    MUSE_IMAGE_END = tok_find(TK, "<|image_end|>");
+    MUSE_PATCH_ID = tok_find(TK, "<|patch|>");
+    IMAGE_PAD_ID = MUSE_PATCH_ID;
+    if (STOP_IDS[1] < 0 || MUSE_MSG < 0 || MUSE_EOM < 0 || MUSE_START < 0 ||
+        tok_find(TK, "<|begin_of_text|>") < 0) ie_die("Muse: incomplete chat vocabulary");
+    fprintf(stderr, "ie-serve: chat encoder Muse Glimmer\n");
+  } else if (FLINT) { /* the end-of-generation tokens: <|end_of_text|>, <|user|>, <|observation|>, <|developer|> */
     THINK_ID = tok_find(TK, "<think>");
     const gguf_kv *eg = gguf_find(&G, "tokenizer.ggml.eog_token_ids");
     int ns = 0;
@@ -1301,7 +1374,7 @@ static void *engine_main(void *arg) {
   if (xs) STOP_IDS[7] = atoll(xs);
   if (!O.name) {
     char *gn = gguf_get_str(&G, "general.name");
-    snprintf(MODEL_ID, sizeof MODEL_ID, "%s", gn ? gn : "amd-infer");
+    snprintf(MODEL_ID, sizeof MODEL_ID, "%s", gn ? gn : "rafer-rdna4");
     free(gn);
   } else snprintf(MODEL_ID, sizeof MODEL_ID, "%s", O.name);
   /* no white space in the id (Open WebUI refuses a model id with spaces): "Qwen3.8 27B" -> "Qwen3.8-27B" */
@@ -1339,6 +1412,9 @@ static void *engine_main(void *arg) {
   if (O.mmproj) {
     if (INKLING2) {
       if (IMAGE_PAD_ID < 0) ie_die("--mmproj: Inkling-2 model vocabulary lacks <|unused_200054|>");
+    } else if (MUSE) {
+      if (MUSE_IMAGE_START < 0 || MUSE_IMAGE_END < 0 || MUSE_PATCH_ID < 0)
+        ie_die("--mmproj: Muse model vocabulary lacks <|image_start|>/<|patch|>/<|image_end|>");
     } else if (VISION_START_ID < 0 || VISION_END_ID < 0 || IMAGE_PAD_ID < 0) {
       ie_die("--mmproj: model vocabulary lacks <|vision_start|>/<|image_pad|>/<|vision_end|>");
     }
@@ -1743,6 +1819,23 @@ static void prompt_tokens(const chat_prompt *p, tok_ids *out, gen_params *gp, in
     }
     return;
   }
+  if (MUSE) {
+    size_t pos = 0;
+    for (size_t i = 0; i < p->n_seg; i++) {
+      const chat_seg *s = &p->seg[i];
+      if (s->off > pos) tok_encode_seg(TK, p->text.p + pos, s->off - pos, 1, out);
+      if (s->kind == SEG_IMG) {
+        if (img_slots) img_slots[s->n] = out->n;
+        tok_ids_push(out, (uint32_t)IMAGE_PAD_ID);
+        pos = s->off;
+      } else {
+        tok_encode_seg(TK, p->text.p + s->off, s->n, 0, out);
+        pos = s->off + s->n;
+      }
+    }
+    if (p->text.n > pos) tok_encode_seg(TK, p->text.p + pos, p->text.n - pos, 1, out);
+    return;
+  }
   if (FLINT) { /* the whole text with the control tokens (see chat_render_flint) */
     tok_encode_seg(TK, p->text.p, p->text.n, 1, out);
     return;
@@ -1841,6 +1934,11 @@ static void handle_chat(int fd, const request *r) {
   j->stream = st && st->t == J_TRUE;
   const jval *so = json_get(root, "stream_options"), *iu = json_get(so, "include_usage");
   j->usage = iu && iu->t == J_TRUE;
+  const jval *ip = json_get(so, "include_progress");
+  if (j->stream && (MUSE || QWEN4) && ip && ip->t == J_TRUE) {
+    j->gp.progress = on_prefill;
+    j->gp.cancelled = prefill_cancelled;
+  }
   int think = O.think;
   const jval *kw = json_get(root, "chat_template_kwargs"), *et = json_get(kw, "enable_thinking");
   if (et && (et->t == J_TRUE || et->t == J_FALSE)) think = et->t == J_TRUE;
@@ -1863,7 +1961,12 @@ static void handle_chat(int fd, const request *r) {
     else if (EFFORT_SET) ink_eff_str = O.effort, ink_think = !str_is_zero_effort(O.effort, strlen(O.effort));
     else ink_think = 1;
   }
-  j->think = FLINT || MIMO || INKLING2 ? 0 : think, j->auto_think = FLINT || (MIMO && think); /* MiMo: the model opens <think> */
+  if (MUSE) {
+    if (ef && ef->t == J_STR && (!et || et->t == J_NULL)) think = 1;
+    if (!strcmp(effort, "none") || !strcmp(effort, "off")) think = 0;
+    j->muse_part = think ? 0 : 2;
+  }
+  j->think = FLINT || MIMO || INKLING2 || MUSE ? 0 : think, j->auto_think = FLINT || (MIMO && think); /* MiMo: the model opens <think> */
   if (j->think && THINK_END_ID >= 0) {
     j->gp.reasoning_budget = O.reasoning_budget;
     if (num_field(root, "reasoning_budget", &v) && v >= 0 && v <= O.ctx) j->gp.reasoning_budget = (uint32_t)v;
@@ -1891,7 +1994,8 @@ static void handle_chat(int fd, const request *r) {
    * when thinking is on (e.g. coding agents like omp), keep the thinking temperature and DRY loop penalty */
   if (tools && !(INKLING2 ? ink_think : think) && !FLINT && !req_temp && O.tool_temp >= 0.0f) j->gp.temp = O.tool_temp;
   chat_prompt cp;
-  if (FLINT      ? !chat_render_flint(json_get(root, "messages"), tools, &cp, err, sizeof err)
+  if (MUSE       ? !chat_render_muse(json_get(root, "messages"), tools, think, effort, VIS != NULL, &cp, err, sizeof err)
+      : FLINT    ? !chat_render_flint(json_get(root, "messages"), tools, &cp, err, sizeof err)
       : MIMO     ? !chat_render_mimo(json_get(root, "messages"), tools, think, &cp, err, sizeof err)
       : INKLING2 ? !chat_render_inkling2(json_get(root, "messages"), tools, ef, ink_eff_str, VIS != NULL, &cp, err, sizeof err)
       : QWEN4    ? !chat_render_qwen4_vis(json_get(root, "messages"), tools, q4_effort, VIS != NULL, &cp, err, sizeof err)
@@ -1932,7 +2036,7 @@ static void handle_chat(int fd, const request *r) {
   const char *oc_prefix = getenv("IE_OPENCODE_PREFIX");
   const char *omp_prefix = getenv("IE_OMP_PREFIX");
   int agent = AGENT_NONE;
-  if (O.cache && !MIMO && !FLINT && !INKLING2) {
+  if (O.cache && !MIMO && !FLINT && !INKLING2 && !MUSE) {
     if (r->agent == AGENT_OPENCODE && tools && oc_prefix && !strcmp(oc_prefix, "1")) {
       agent = AGENT_OPENCODE, j->gp.prefix_client = "OpenCode";
     } else if (r->agent == AGENT_OMP && (!omp_prefix || !strcmp(omp_prefix, "1"))) {
@@ -1992,6 +2096,25 @@ bad:
   close(fd);
 }
 
+/* Only the exact root route can serve the file chosen by the launcher.
+ * No URL components are ever used to construct filesystem paths. */
+static void serve_chat_page(int fd, const char *path) {
+  FILE *f = fopen(path, "rb");
+  if (!f) {
+    http_error(fd, 404, "not_found", "The local chat page is missing");
+    return;
+  }
+  sbuf page = {0};
+  char buf[8192];
+  size_t n;
+  while (page.n < 1024u * 1024u && (n = fread(buf, 1, sizeof buf, f))) sb_add(&page, buf, n);
+  const int ok = page.n && feof(f) && !ferror(f);
+  fclose(f);
+  if (ok) http_reply(fd, 200, "text/html; charset=utf-8", page.p, page.n);
+  else http_error(fd, 500, "server_error", "Could not load the local chat page");
+  sb_free(&page);
+}
+
 static void *conn_main(void *arg) {
   const int fd = (int)(intptr_t)arg;
   request r;
@@ -2010,13 +2133,17 @@ static void *conn_main(void *arg) {
     http_reply(fd, 200, "application/json", b, strlen(b));
   } else if (O.api_key && (strncmp(r.auth, "Bearer ", 7) || !same_secret(r.auth + 7, O.api_key))) {
     http_error(fd, 401, "authentication_error", "missing or wrong API key (Authorization: Bearer KEY)");
+  } else if (!is_v1 && !strcmp(p, "/") && getenv("IE_WEBUI")) {
+    if (strcmp(r.method, "GET")) http_error(fd, 405, "invalid_request_error", "use GET");
+    else serve_chat_page(fd, getenv("IE_WEBUI"));
   } else if (!strcmp(p, "/models")) {
     if (strcmp(r.method, "GET")) http_error(fd, 405, "invalid_request_error", "use GET");
     else {
       sbuf b = {0};
       sb_puts(&b, "{\"object\":\"list\",\"data\":[{\"id\":");
       sb_json_str(&b, MODEL_ID, strlen(MODEL_ID));
-      sb_printf(&b, ",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"amd-infer\",\"context_length\":%u}]}", (long)T_START, O.ctx);
+      sb_printf(&b, ",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"rafer-rdna4\",\"context_length\":%u,"
+                    "\"chunk_size\":%u,\"draft_tokens\":%u}]}", (long)T_START, O.ctx, O.chunk, O.draft);
       http_reply(fd, 200, "application/json", b.p, b.n);
       sb_free(&b);
     }

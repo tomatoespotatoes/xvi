@@ -46,6 +46,9 @@ int chat_render_qwen4_vis(const jval *messages, const jval *tools, const char *e
  * xhigh, none -> off; NULL -> high; no thinking -> off. */
 const char *chat_qwen4_effort(int think, const char *e);
 
+int chat_render_muse(const jval *messages, const jval *tools, int think, const char *effort, int allow_images,
+                     chat_prompt *p, char *err, size_t errn);
+
 /* flint (Recursive): its chat template (tokenizer.chat_template of the
  * model; reasoning effort and enable_thinking do not exist there: the model
  * decides whether it reasons). One SEG_TEXT part: the whole text is

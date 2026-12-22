@@ -460,4 +460,5 @@ KERNEL ie_vis_attn(const G float *qkv, G float *out, u32 N, u32 n_head, u32 hd, 
 }
 
 #include "ie_vision_wmma_r14.inc"
+#include "ie_vision_muse.inc"
 #include "ie_vision_q4_g11.inc"

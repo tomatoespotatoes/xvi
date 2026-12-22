@@ -1,0 +1,235 @@
+/* Muse Glimmer 1.5 on gfx1201. A workgroup expands one 256-element
+ * superblock from the original GGUF token table. Keeping Q2_K saves
+ * 942 MiB compared to a Q8_0 lookup copy of the 202048 x 6656 table. */
+KERNEL ie_muse_embed_q2k(G float *out, const G u8 *table, u32 cols, u32 tok,
+                         const G u32 *tokens, u32 os) {
+  const u32 t = tokid(), row = tokens ? tokens[t] : tok, lane_id = tid();
+  const u32 i = wgid() * 256u + lane_id;
+  if (i >= cols) return;
+  const G u8 *b = table + ((unsigned long)row * (cols >> 8u) + wgid()) * 84u;
+  const u32 scale = b[lane_id >> 4u];
+  const float d = (float)((const G f16 *)b)[40] * (float)(scale & 15u);
+  const float m = (float)((const G f16 *)b)[41] * (float)(scale >> 4u);
+  const u32 packed = b[16u + (lane_id >> 7u) * 32u + (lane_id & 31u)];
+  const u32 q = (packed >> ((lane_id >> 4u) & 6u)) & 3u;
+  ((G float *)((G u8 *)out + (unsigned long)t * os))[i] = d * (float)q - m;
+}
+
+#if defined(__GFX12__) && defined(IE_KV_Q8)
+/* Each wave processes all 16 query heads of one token for a single KV
+ * head. A 16 by 16 WMMA tile holds K Q^T (keys x heads). V^T P then
+ * accumulates output channels x heads in the same column layout. This
+ * keeps the softmax reduction inside a pair of lanes, without a transpose
+ * of the probabilities or shuffles of the output rescale factor. */
+static LDS f16 muse_k[2][16][136] __attribute__((aligned(16)));
+/* Store V transposed by column within each eight-wide load. Each
+ * subarray holds 16 columns at a 24-half pitch plus eight pad halves.
+ * This spreads both the stores and WMMA vector loads across LDS banks. */
+static LDS f16 muse_v[2][8][392] __attribute__((aligned(16)));
+
+typedef struct { pl_u2 k, v; u16 ks, vs; } muse_slot;
+static inline muse_slot muse_load(const G u8 *kc, const G u8 *vc, u32 kb, u32 kh, u32 row,
+                                  u32 col, u32 kend, u32 mask) {
+  const u32 p = kb + row < kend ? kb + row : kend - 1u;
+  const u32 off = ((p & mask) * 2u + kh) * 136u;
+  return (muse_slot){ *(const G pl_u2 *)(kc + off + col), *(const G pl_u2 *)(vc + off + col),
+                     ((const G u16 *)(kc + off + 128u))[col >> 5u], ((const G u16 *)(vc + off + 128u))[col >> 5u] };
+}
+/* Grid: 2 * ceil(T/8). mask = ring length - 1, or UINT32_MAX for
+ * linear storage. All rows share a tile staged into alternating LDS banks. */
+#define MUSE_PART 132u
+static inline __attribute__((always_inline)) void muse_attn(const G float *q, const G u8 *kc, const G u8 *vc, G float *out,
+                       u32 pos, u32 qs, u32 os, u32 T, u32 win, u32 mask, u32 ns, int split) {
+  const u32 kh = wgid() & 1u, t0 = ((wgid() >> 1u) / ns) * 8u, t = t0 + (tid() >> 5u);
+  const u32 rl = lane() & 15u, hl = lane() >> 4u, h = kh * 16u + rl;
+  const u32 tq = t < T ? t : T - 1u, tp = pos + tq;
+  const u32 kbeg = win && pos + t0 + 1u > win ? pos + t0 + 1u - win : 0u;
+  const u32 kend = pos + (t0 + 8u < T ? t0 + 8u : T);
+  const u32 col = 8u * (tid() & 15u), row = tid() >> 4;
+  const G float *qr = (const G float *)((const G u8 *)q + (unsigned long)tq * qs) + h * 128u;
+  h8 qa[8];
+  v8f o[8];
+#pragma unroll
+  for (u32 j = 0; j < 8u; ++j) {
+    o[j] = (v8f)0.0f;
+    for (u32 v = 0; v < 8u; ++v) qa[j][v] = (f16)qr[j * 16u + 8u * hl + v];
+  }
+  float mx = -__builtin_inff(), sum = 0.0f;
+  const u32 span = (kend - kbeg + 15u) / 16u, sid = (wgid() >> 1u) % ns;
+  const u32 begin = kbeg + (span * sid / ns) * 16u;
+  const u32 end = kbeg + (span * (sid + 1u) / ns) * 16u;
+  /* Issue the next packed load before dequantizing this tile. */
+  muse_slot next_kv = muse_load(kc, vc, begin, kh, row, col, kend, mask);
+  u32 bank = 0;
+  for (u32 kb = begin; kb < end; kb += 16u, bank ^= 1u) {
+    const muse_slot now = next_kv;
+    next_kv = muse_load(kc, vc, kb + 16u, kh, row, col, kend, mask);
+    const h8 k = pl_deq8(now.k.x, now.k.y, now.ks);
+    const h8 v = pl_deq8(now.v.x, now.v.y, now.vs);
+    *(LDSP h8 *)&muse_k[bank][row][col] = k;
+#pragma unroll
+    for (u32 j = 0; j < 8u; ++j) muse_v[bank][j][(col >> 3u) * 24u + row] = v[j];
+    lbarrier();
+
+    if (split && (t >= T || kb > tp)) continue;
+    v8f s = (v8f)0.0f;
+#pragma unroll
+    for (u32 j = 0; j < 8u; ++j)
+      s = IE_WMMA_F16(*(const LDSP h8 *)&muse_k[bank][rl][16u * j + 8u * hl], qa[j], s);
+    s *= 0.12751743082459868f; /* log2(e) / sqrt(128) */
+    if (kb + 15u > tp || (win && kb + win <= tp)) {
+#pragma unroll
+      for (u32 j = 0; j < 8u; ++j) {
+        const u32 i = kb + hl * 8u + j;
+        if (i > tp || (win && i + win <= tp)) s[j] = -__builtin_inff();
+      }
+    }
+    float next = mx;
+#pragma unroll
+    for (u32 j = 0; j < 8u; ++j) next = __builtin_fmaxf(s[j], next);
+    next = __builtin_fmaxf(next, I2F(xrow_i(F2I(next))));
+    if (__builtin_amdgcn_ballot_w32(next != mx)) {
+      const float r = __builtin_exp2f(mx - next);
+      sum *= r;
+#pragma unroll
+      for (u32 j = 0; j < 8u; ++j) o[j] *= r;
+      mx = next;
+    }
+    h8 prob;
+    float part = 0.0f;
+#pragma unroll
+    for (u32 j = 0; j < 8u; ++j) {
+      const float a = __builtin_exp2f(s[j] - mx);
+      prob[j] = (f16)a;
+      part += a;
+    }
+    sum += part;
+#pragma unroll
+    for (u32 j = 0; j < 8u; ++j)
+      o[j] = IE_WMMA_F16(*(const LDSP h8 *)&muse_v[bank][rl & 7u][(2u * j + (rl >> 3u)) * 24u + 8u * hl], prob, o[j]);
+  }
+  if (t < T) {
+    sum += I2F(xrow_i(F2I(sum)));
+    const float inv = split ? 1.0f : 1.0f / sum;
+    G float *dst = split ? out + ((t * 32u + h) * ns + sid) * MUSE_PART
+                         : (G float *)((G u8 *)out + (unsigned long)t * os) + h * 128u;
+    if (split && !hl) dst[128] = mx, dst[129] = sum;
+#pragma unroll
+    for (u32 j = 0; j < 8u; ++j) {
+      const v8f y = o[j] * inv;
+      for (u32 i = 0; i < 8u; ++i) dst[16u * j + hl * 8u + i] = y[i];
+    }
+  }
+}
+
+/* A partial row is 128 weighted values followed by log2 maximum and
+ * probability sum. Two padding floats keep the vector loads aligned. */
+KERNEL ie_muse_attn_q8(const G float *q, const G u8 *kc, const G u8 *vc, G float *out,
+                       u32 pos, u32 qs, u32 os, u32 T, u32 win, u32 mask) {
+  muse_attn(q, kc, vc, out, pos, qs, os, T, win, mask, 1u, 0);
+}
+
+KERNEL ie_muse_attn_split(const G float *q, const G u8 *kc, const G u8 *vc, G float *part,
+                          u32 pos, u32 qs, u32 T, u32 win, u32 mask, u32 ns) {
+  muse_attn(q, kc, vc, part, pos, qs, 0u, T, win, mask, ns, 1);
+}
+
+static LDS f32x4 muse_partial[8][32];
+static LDS float muse_norm[128];
+static LDS float muse_den[8];
+
+/* One workgroup per token and head. One lane per four output channels,
+ * eight strided reductions over the splits. */
+KERNEL ie_muse_attn_merge(const G float *part, G float *out, u32 os, u32 ns) {
+  const u32 l = lane(), w = tid() >> 5, h = wgid() & 31u, t = wgid() >> 5;
+  const G float *p = part + wgid() * ns * MUSE_PART;
+  float m = -__builtin_inff(), a[4], b[4];
+  if (!w) {
+#pragma unroll
+    for (u32 i = 0; i < 4; ++i) {
+      const u32 s = 32u * i + l;
+      a[i] = s < ns ? p[s * MUSE_PART + 128u] : -__builtin_inff();
+      b[i] = s < ns ? p[s * MUSE_PART + 129u] : 0.0f;
+      m = __builtin_fmaxf(m, a[i]);
+    }
+#pragma unroll
+    for (u32 i = 16u; i; i >>= 1) m = __builtin_fmaxf(m, shfl_xor_f(m, i));
+    float den = 0.0f;
+#pragma unroll
+    for (u32 i = 0; i < 4; ++i) {
+      const float f = __builtin_exp2f(a[i] - m);
+      muse_norm[32u * i + l] = f;
+      den += b[i] * f;
+    }
+#pragma unroll
+    for (u32 i = 16u; i; i >>= 1) den += shfl_xor_f(den, i);
+    if (l == 0) muse_den[0] = 1.0f / den;
+  }
+  lbarrier();
+  f32x4 sum = (f32x4)0.0f;
+#pragma unroll 4
+  for (u32 i = w; i < ns; i += 8u)
+    sum += *(const G f32x4 *)(p + MUSE_PART * i + 4u * l) * muse_norm[i];
+  muse_partial[w][l] = sum;
+  lbarrier();
+  if (!w) {
+#pragma unroll
+    for (u32 i = 1; i < 8u; ++i) sum += muse_partial[i][l];
+    G f32x4 *dst = (G f32x4 *)((G u8 *)out + (unsigned long)t * os);
+    dst[h * 32u + l] = sum * muse_den[0];
+  }
+}
+#undef MUSE_PART
+#endif
+
+#if defined(__GFX12__) && defined(IE_KV_Q8)
+/* Q4_0 DFlash2 projections. Read the 32-element block once for a whole
+ * draft and share the eight activations across four output rows.
+ * Activation sums in Q8 let dot4 work directly on unsigned nibbles. */
+#define MUSE_ROWS 4u
+KERNEL ie_muse_q4_draft(const G u32x4 *qw, const G f16 *qs, const G u8 *xq, G u8 *y,
+                        u32 rows, u32 nb, u32 T, u32 xs, u32 ys) {
+  const u32 r0 = (wgid() * 8u + (tid() >> 5u)) * MUSE_ROWS, l = lane();
+  if (r0 >= rows) return;
+  float acc[MUSE_ROWS][8] = {0};
+  for (u32 b = l; b < nb; b += 32u) {
+    u32x4 lo[MUSE_ROWS], hi[MUSE_ROWS];
+    float sc[MUSE_ROWS];
+#pragma unroll
+    for (u32 r = 0; r < MUSE_ROWS; ++r) {
+      const u32 off = (r0 + r) * nb + b;
+      const u32x4 x = qw[off];
+      lo[r] = x & 0x0f0f0f0fu;
+      hi[r] = (x >> 4u) & 0x0f0f0f0fu;
+      sc[r] = (float)qs[off];
+    }
+#pragma unroll
+    for (u32 j = 0; j < 8u; ++j) {
+      if (j >= T) continue;
+      const G u8 *x = xq + (unsigned long)j * xs;
+      const u32x4 a = ((const G u32x4 *)x)[2u * b], c = ((const G u32x4 *)x)[2u * b + 1u];
+      const float d = ((const G float *)(x + 32u * nb))[b];
+      const u32 correction = 0u - (((const G u32 *)(x + 36u * nb))[b] << 3u);
+#pragma unroll
+      for (u32 r = 0; r < MUSE_ROWS; ++r) {
+        u32 dot = correction;
+#pragma unroll
+        for (u32 k = 0; k < 4u; ++k) dot = ie_dot4_us(dot, lo[r][k], a[k]);
+#pragma unroll
+        for (u32 k = 0; k < 4u; ++k) dot = ie_dot4_us(dot, hi[r][k], c[k]);
+        acc[r][j] += sc[r] * d * (float)(int)dot;
+      }
+    }
+  }
+#pragma unroll
+  for (u32 r = 0; r < MUSE_ROWS; ++r) {
+#pragma unroll
+    for (u32 j = 0; j < 8u; ++j) {
+      if (j >= T) continue;
+      const float sum = wave_tree_f(acc[r][j]);
+      if (!l) ((G float *)(y + (unsigned long)j * ys))[r0 + r] = sum;
+    }
+  }
+}
+#undef MUSE_ROWS
+#endif

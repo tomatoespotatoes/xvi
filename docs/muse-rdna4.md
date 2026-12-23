@@ -103,7 +103,7 @@ Measured on Windows 11, AMD RX 9070 XT 16 GiB, Ryzen 7 5700G, 32 GiB RAM, throug
 
 | Benchmark | Result |
 |---|---:|
-| Prefill, 16,384-token prompt at chunk 1024 | **1,962 t/s** (8.35 s) |
+| Prefill, 16,384-token prompt at chunk 1024 | **1,945-1,966 t/s** (8.35-8.42 s) |
 | Code decode, 256 tokens, temp 0, DFlash | **145.9-153.9 t/s** (latest warm **153.9**, `mtp 4.83-5.12`, default Meta INT4-Q4_K) | |
 | Prose decode, 256 tokens, temp 0, DFlash | **86.9 t/s** (range 84.5-86.9, `mtp 2.69-2.78`) |
 | Code decode, 256 tokens, no draft | **50.4 t/s** |

@@ -55,18 +55,16 @@ Measured on Windows 11, AMD RX 9070 XT 16 GiB, Ryzen 7 5700G, 32 GiB RAM, throug
 
 | Benchmark | Result |
 |---|---:|
-| Prefill, 16,384-token prompt (chunk 4096, DSA top-128) | **5,692 t/s** (2.88 s) |
-| Code decode, 256 tokens, temp 0, DFlash | **147.1-258.2 t/s** (latest warm **258.2**, `mtp 6.10`) |
-| Prose decode, 256 tokens, temp 0, DFlash | **78.1-139.4 t/s** (latest warm **139.4**, `mtp 2.23`) |
-| Code decode, 256 tokens, no draft | **151.6 t/s** warm (cold 110.2) |
-| Prose decode, 256 tokens, no draft | **152.2 t/s** warm (cold 98.3) |
-| Short prompt prefill (39-64 tokens) | 281-335 t/s (includes request overhead) |
-| Thinking/reasoning check (`17*23`) | 101 tokens, 138.4 t/s, `mtp 5.67` |
-| 256K Q8 recall | **264,670 tokens**, exact `LARCH-7815`; 4,576 t/s prefill, 78.0 t/s decode, 58.0 s wall |
+| Prefill, 16,384-token prompt (chunk 4096, DSA top-128) | **5,951-6,298 t/s**, median **6,018 t/s** (2.72 s) |
+| Code decode, 256 tokens, temp 0, DFlash | **245-258 t/s** (`mtp 5.82-6.06`) |
+| Prose decode, 256 tokens, temp 0, DFlash | **113-139 t/s** (`mtp 2.44`) |
+| Code decode, 256 tokens, no draft | **~152 t/s** |
+| Prose decode, 256 tokens, no draft | **~152 t/s** |
+| 256K Q8 recall | **264,670 tokens**, exact `LARCH-7815`; 4,913 t/s prefill, 71.8 t/s decode, 54 s wall |
 
-The code/prose prompts are the standard 256-token temperature-0 benchmark prompts from `scripts/bench_qwen4.py` (`code` = Python LRU cache, `prose` = ocean tides); the prefill row is a 16,384-token benchmark prompt run at the launcher defaults (chunk 4096, `IE_DSA_TOPK=128`). Warm runs are higher because the first request of a session includes GPU clock ramp-up; both ranges are reported. DFlash wins code strongly (258.2 vs 151.6 t/s); on prose its 2.23 mtp verification overhead is slightly slower than direct decode (139.4 vs 152.2 t/s), so `--no-draft` is the faster choice for prose-only workloads.
+The code/prose prompts are the standard 256-token temperature-0 benchmark prompts from `scripts/bench_qwen4.py` (`code` = Python LRU cache, `prose` = ocean tides); the prefill row is a 16,384-token benchmark prompt run at the launcher defaults (chunk 4096, `IE_DSA_TOPK=128`). Ranges are run-to-run noise across repeated runs on the same machine (±3% prefill from GPU clock/temperature). DFlash wins code strongly; on prose its verification overhead is slightly slower than direct decode for some prompts, so `--no-draft` is the faster choice for prose-only workloads.
 
-Direct kernel-path work retained in this build: batched embeddings, gfx12 HC upmix/RN fusion (`T >= 256`), Saluki raw GEMM kernels when enabled, raw IQ3_S handling for the 30 IQ3_S tensors, and exact Q4_K raw/Q8 paths for the MoE experts. The direct Qwen4 embedding and HC kernels keep token-for-token parity against the baseline greedy run.
+Latest kernel-path work: a 128x64 double-buffered WMMA tile for the grouped expert GEMMs (`ie_gemm_rq_exp_*`), BF16-pair F32 GEMM (`ie_gemm_f32_bf16_g12`), 128-row Q8R GEMM (`ie_gemm_q8r_t128`), batched embeddings, gfx12 HC upmix/RN fusion (`T >= 256`), and exact Q4_K raw/Q8 paths for the MoE experts. The direct Qwen4 embedding and HC kernels keep token-for-token parity against the baseline greedy run.
 
 ## Vision and tools
 

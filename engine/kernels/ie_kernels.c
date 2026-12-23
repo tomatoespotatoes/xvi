@@ -1,4 +1,4 @@
-﻿/* ie_kernels.c -- the GPU kernels for gfx1201 (RDNA4, wave32), in plain C.
+/* ie_kernels.c -- the GPU kernels for gfx1201 (RDNA4, wave32), in plain C.
  *
  * Build (see Makefile):
  *   clang -x c -std=c11 --target=amdgcn-amd-amdhsa -mcpu=gfx1201 -nogpulib -O3
@@ -14,6 +14,12 @@
 #include "../core/ie_core.h"
 #include "../core/ie_ext.h"
 #include "ie_wmma_compat.h" /* IE_WMMA_*: the WMMA builtins of gfx12, or their gfx11 equivalents */
+#ifndef GK_DEDICATED_KX
+#define GK_DEDICATED_KX 1
+#endif
+#ifndef GR_DEDICATED
+#define GR_DEDICATED 1
+#endif
 
 #define G __attribute__((address_space(1))) /* global memory */
 #define LDS __attribute__((address_space(3), loader_uninitialized))
@@ -2764,6 +2770,9 @@ KERNEL ie_gemm_q8(const G u32 *qw, const G f16 *qs, const G u8 *xq, G float *y, 
 #ifndef GR_WI
 #define GR_WI 2u /* row tiles (16 rows) per wave */
 #endif
+#ifndef GR_DEDICATED
+#define GR_DEDICATED 0
+#endif
 #ifndef GR_T
 #define GR_T 64u /* tokens per workgroup tile (all waves) */
 #endif
@@ -2899,6 +2908,116 @@ KERNEL ie_gemm_q8r(const G u32 *qw, const G f16 *qs, const G u8 *xq, G float *y,
 #undef GR_STORE_X
 }
 
+#if GR_DEDICATED
+/* Dense Q8R on gfx12: 128 rows x 128 tokens per workgroup (8 warps, one row
+ * tile and 32 rows per wave, GR_KB=4). Same arithmetic/order as ie_gemm_q8r;
+ * the standalone kernel keeps 180-198 VGPRs with zero spills and runs ~13%
+ * faster on captured Qwen dense shapes. */
+#define GQR_T 128u
+#define GQR_KB 4u
+#define GQR_R (8u * 16u)
+#define GQR_WJ (GQR_T / 16u)
+#define GQR_LS (GQR_KB * 32u + 16u)
+static LDS u8 gqr_x[2][GQR_T * GQR_LS] __attribute__((aligned(16)));
+static LDS float gqr_sw[2][GQR_KB * GQR_R] __attribute__((aligned(32))), gqr_sx[2][GQR_T * GQR_KB];
+KERNEL ie_gemm_q8r_t128(const G u32 *qw, const G f16 *qs, const G u8 *xq, G float *y, u32 rows, u32 nb,
+                        const G float *bias, const G float *res, u32 T, u32 xs, u32 ys, u32 rs) {
+  const u32 ntt = (T + GQR_T - 1u) / GQR_T, tt = wgid() % ntt, rt = wgid() / ntt, t0 = tid(), w = t0 >> 5, l = lane();
+  const u32 rbase = rt * GQR_R, tbase = tt * GQR_T, h = l >> 4, wr = 16u * w;
+  f8 acc[GQR_WJ];
+#pragma unroll
+  for (u32 j = 0; j < GQR_WJ; j++) acc[j] = (f8)(0.0f);
+  const u32 r = rbase + wr + (l & 15u);
+  const G u8 *wp = (const G u8 *)qw + (unsigned long)(r < rows ? r : rows - 1u) * nb * 32u + 16u * h;
+  const G u8 *xp[GQR_T * 8u / NT];
+#pragma unroll
+  for (u32 i = 0; i < GQR_T * 8u / NT; i++) {
+    const u32 p = t0 + NT * i, tk = p >> 3, gt = tbase + tk < T ? tbase + tk : T - 1u;
+    xp[i] = xq + (unsigned long)gt * xs + (p & 7u) * 16u;
+  }
+  const u32 sr = rbase + t0;
+  const G f16 *swp = qs + (unsigned long)(sr < rows ? sr : rows - 1u) * nb;
+  const G float *sxp[2];
+#pragma unroll
+  for (u32 i = 0; i < 2u; i++) {
+    const u32 q = t0 + NT * i, sxt = tbase + q / GQR_KB;
+    sxp[i] = (const G float *)(xq + (unsigned long)(sxt < T ? sxt : T - 1u) * xs + 32u * nb) + q % GQR_KB;
+  }
+  u32x4 wa[GQR_KB], wn[GQR_KB];
+  u32x4 rx[GQR_T * 8u / NT];
+  f16 rsw[GQR_KB];
+  float rsx[2];
+#define GQR_FETCH_W(dst_, kb0_)                                                                                   \
+  _Pragma("unroll") for (u32 k = 0; k < GQR_KB; k++) dst_[k] = *(const G u32x4 *)(wp + ((kb0_) + k) * 32u);
+#define GQR_FETCH_X(kb0_)                                                                                         \
+  do {                                                                                                            \
+    _Pragma("unroll") for (u32 i = 0; i < GQR_T * 8u / NT; i++) rx[i] = *(const G u32x4 *)(xp[i] + (kb0_) * 32u); \
+    if (t0 < GQR_R) _Pragma("unroll") for (u32 k = 0; k < GQR_KB; k++) rsw[k] = swp[(kb0_) + k];                   \
+    _Pragma("unroll") for (u32 i = 0; i < 2u; i++) rsx[i] = sxp[i][(kb0_)];                                       \
+  } while (0)
+#define GQR_STORE_X(bf_)                                                                                          \
+  do {                                                                                                            \
+    _Pragma("unroll") for (u32 i = 0; i < GQR_T * 8u / NT; i++) {                                                 \
+      const u32 p = t0 + NT * i;                                                                                  \
+      *(LDSP u32x4 *)(gqr_x[bf_] + (p >> 3) * GQR_LS + (p & 7u) * 16u) = rx[i];                                   \
+    }                                                                                                             \
+    if (t0 < GQR_R) _Pragma("unroll") for (u32 k = 0; k < GQR_KB; k++) gqr_sw[bf_][k * GQR_R + t0] = (float)rsw[k];\
+    _Pragma("unroll") for (u32 i = 0; i < 2u; i++) gqr_sx[bf_][t0 + NT * i] = rsx[i];                             \
+  } while (0)
+  GQR_FETCH_W(wa, 0u);
+  GQR_FETCH_X(0u);
+  GQR_STORE_X(0u);
+  barrier();
+  u32 bf = 0;
+#pragma unroll 1
+  for (u32 kb0 = 0; kb0 < nb; kb0 += GQR_KB) {
+    const int more = kb0 + GQR_KB < nb;
+    if (more) {
+      GQR_FETCH_W(wn, kb0 + GQR_KB);
+      GQR_FETCH_X(kb0 + GQR_KB);
+    }
+    const LDSP u8 *lx = gqr_x[bf];
+    const LDSP float *lsw = gqr_sw[bf], *lsx = gqr_sx[bf];
+    const u32 nk = nb - kb0 < GQR_KB ? nb - kb0 : GQR_KB;
+#pragma unroll
+    for (u32 k = 0; k < GQR_KB; k++) {
+      if (k >= nk) break;
+      const v8i zm = (v8i)(0x4B400000);
+      const v2i a0 = {(int)wa[k].x, (int)wa[k].y}, a1 = {(int)wa[k].z, (int)wa[k].w};
+      const f8 sw = *(const LDSP f8 *)(lsw + k * GQR_R + wr + 8u * h);
+      const LDSP u8 *lt = lx + ((l & 15u) * GQR_LS) + k * 32u + 16u * h;
+#pragma unroll
+      for (u32 j = 0; j < GQR_WJ; j++) {
+        const u32x4 b = *(const LDSP u32x4 *)(lt + 16u * j * GQR_LS);
+        const float dx = lsx[(16u * j + (l & 15u)) * GQR_KB + k];
+        const v2i b0 = {(int)b.x, (int)b.y}, b1 = {(int)b.z, (int)b.w};
+        v8i c = IE_WMMA_IU8(1, a0, 1, b0, zm, 0);
+        c = IE_WMMA_IU8(1, a1, 1, b1, c, 0);
+        acc[j] += (sw * dx) * (__builtin_bit_cast(f8, c) - 12582912.0f);
+        if ((j & 1u) == 1u) __builtin_amdgcn_sched_barrier(0);
+      }
+    }
+    if (more) GQR_STORE_X(bf ^ 1u);
+    lbarrier();
+    bf ^= 1u;
+#pragma unroll
+    for (u32 k = 0; k < GQR_KB; k++) wa[k] = wn[k];
+  }
+#pragma unroll
+  for (u32 j = 0; j < GQR_WJ; j++) {
+    const u32 t = tbase + 16u * j + (l & 15u);
+    if (t >= T) continue;
+    for (u32 v = 0; v < 8u; v++) {
+      const u32 r2 = rbase + wr + 8u * h + v;
+      if (r2 < rows) y[t * ys + r2] = epilogue(acc[j][v], r2, bias, res ? res + t * rs : res);
+    }
+  }
+#undef GQR_FETCH_W
+#undef GQR_FETCH_X
+#undef GQR_STORE_X
+}
+#endif
+
 /* ie_gemm_q4kr: ie_gemm_q8r for MAT_Q4K weights (nb % 8 == 0). Each lane
  * reads the whole 16-byte nibble block and takes the low (lane half 0:
  * weights 0..15) or high nibbles (weights 16..31), values 0..15: the WMMA
@@ -2909,6 +3028,9 @@ KERNEL ie_gemm_q8r(const G u32 *qw, const G f16 *qs, const G u8 *xq, G float *y,
 #endif
 #ifndef GK_T
 #define GK_T 64u
+#endif
+#ifndef GK_DEDICATED_KX
+#define GK_DEDICATED_KX 0
 #endif
 #define GK_KB 4u
 #define GK_R (8u * 16u * GK_WI)
@@ -3076,6 +3198,158 @@ KERNEL ie_gemm_q4kr(const G u32 *qw, const G u16 *qs, const G u8 *xq, G float *y
 #undef GK_FETCH_X
 #undef GK_STORE_X
 }
+
+/* Qwen dense IQ4_XS: 128x128 WMMA tile, specialized for gfx12 (no kind / bias
+ * branching in the inner loop; 4 blocks per K chunk, 8 warps). The
+ * generic ie_gemm_kx above stays byte-for-byte unchanged for other kinds/types. */
+#if GK_DEDICATED_KX
+#define GKX_T 128u
+#define GKX_KB 4u
+#define GKX_WJ (GKX_T / 16u)
+#define GKX_LS (GKX_KB * 32u + 16u)
+static LDS u8 gkx_x[2][GKX_T * GKX_LS] __attribute__((aligned(16)));
+static LDS float gkx_sw[2][GKX_KB * GK_R] __attribute__((aligned(32))), gkx_sx[2][GKX_T * GKX_KB];
+KERNEL ie_gemm_kx_iq4xs(const G u32 *qw0, const G u16 *qs0, const G u8 *X, G u8 *Y, u32 rows, u32 nb,
+                        const G u32 *list, const G u32 *offs, u32 np, u32 qwn, u32 qsn, u32 xs, u32 ys,
+                        u32 xdiv, u32 kind, const G u8 *res, u32 rs) {
+  (void)kind;
+  const u32 e = list ? tokid() : 0u;
+  const u32 p0 = list ? offs[e] : tokid() * GKX_T;
+  const u32 p1 = list ? offs[e + 1u] : (p0 + GKX_T < np ? p0 + GKX_T : np);
+  const u32 T = p1 > p0 ? p1 - p0 : 0u;
+  const u32 rt = wgid(), t0 = tid(), w = t0 >> 5, l = lane();
+  const u32 rbase = rt * GK_R, h = l >> 4, wr = 16u * GK_WI * w;
+  if (T == 0u || rbase >= rows) return;
+  const G u32 *qw = qw0 + (unsigned long)e * qwn;
+  const G u16 *qs = qs0 + (unsigned long)e * qsn;
+  for (u32 tbase = 0; tbase < T; tbase += GKX_T) {
+#define KX_PID(tk_) (list ? list[p0 + (tk_)] : p0 + (tk_))
+    f8 acc[GK_WI][GKX_WJ];
+#pragma unroll
+    for (u32 i = 0; i < GK_WI; i++)
+#pragma unroll
+      for (u32 j = 0; j < GKX_WJ; j++) acc[i][j] = (f8)(0.0f);
+    const G u8 *wp[GK_WI];
+#pragma unroll
+    for (u32 i = 0; i < GK_WI; i++) {
+      const u32 r = rbase + wr + 16u * i + (l & 15u);
+      wp[i] = (const G u8 *)qw + (unsigned long)(r < rows ? r : rows - 1u) * nb * 16u;
+    }
+    const G u8 *xp[GKX_T * 8u / NT];
+#pragma unroll
+    for (u32 i = 0; i < GKX_T * 8u / NT; i++) {
+      const u32 p = t0 + NT * i, tk = p >> 3, gt = tbase + tk < T ? tbase + tk : T - 1u;
+      xp[i] = X + (unsigned long)(KX_PID(gt) / xdiv) * xs + (p & 7u) * 16u;
+    }
+    const u32 sr = rbase + t0;
+    const u32 srr = sr < rows ? sr : rows - 1u;
+    const G u16 *swp = qs + (unsigned long)srr * nb;
+    const G f16 *ddp = (const G f16 *)qs + (unsigned long)rows * nb + (unsigned long)srr * (nb >> 3) * 2u;
+    const G float *sxp[2];
+#pragma unroll
+    for (u32 i = 0; i < 2; i++) {
+      const u32 q = t0 + NT * i;
+      const u32 tok = tbase + q / GKX_KB;
+      const G u8 *sxr = X + (unsigned long)(KX_PID(tok < T ? tok : T - 1u) / xdiv) * xs;
+      sxp[i] = (const G float *)(sxr + 32u * nb) + q % GKX_KB;
+    }
+    u32x4 wa[GKX_KB][GK_WI], wn[GKX_KB][GK_WI];
+    u32x4 rx[GKX_T * 8u / NT];
+    u16 rsw[GKX_KB];
+    f16 rdd[2];
+    float rsx[2];
+#define GKX_FETCH_W(dst_, kb0_)                                                                                 \
+    _Pragma("unroll") for (u32 k = 0; k < GKX_KB; k++)                                                          \
+      _Pragma("unroll") for (u32 i = 0; i < GK_WI; i++)                                                        \
+        dst_[k][i] = *(const G u32x4 *)(wp[i] + ((kb0_) + k) * 16u);
+#define GKX_FETCH_X(kb0_)                                                                                       \
+    do {                                                                                                        \
+      _Pragma("unroll") for (u32 i = 0; i < GKX_T * 8u / NT; i++)                                              \
+        rx[i] = *(const G u32x4 *)(xp[i] + (kb0_) * 32u);                                                       \
+      _Pragma("unroll") for (u32 k = 0; k < GKX_KB; k++) rsw[k] = swp[(kb0_) + k];                              \
+      rdd[0] = ddp[((kb0_) >> 3) * 2u], rdd[1] = ddp[((kb0_) >> 3) * 2u + 1u];                                  \
+      _Pragma("unroll") for (u32 i = 0; i < 2; i++) rsx[i] = sxp[i][(kb0_)];                                    \
+    } while (0)
+#define GKX_STORE_X(bf_)                                                                                        \
+    do {                                                                                                        \
+      _Pragma("unroll") for (u32 i = 0; i < GKX_T * 8u / NT; i++) {                                             \
+        const u32 p = t0 + NT * i;                                                                              \
+        *(LDSP u32x4 *)(gkx_x[bf_] + (p >> 3) * GKX_LS + (p & 7u) * 16u) = rx[i];                                \
+      }                                                                                                         \
+      if (t0 < GK_R) {                                                                                          \
+        _Pragma("unroll") for (u32 k = 0; k < GKX_KB; k++)                                                      \
+          gkx_sw[bf_][k * GK_R + t0] = (float)rdd[0] * (float)((int)(rsw[k] & 63u) - 32);                       \
+      }                                                                                                         \
+      _Pragma("unroll") for (u32 i = 0; i < 2; i++) gkx_sx[bf_][t0 + NT * i] = rsx[i];                          \
+    } while (0)
+    GKX_FETCH_W(wa, 0u);
+    GKX_FETCH_X(0u);
+    GKX_STORE_X(0u);
+    barrier();
+    u32 bf = 0;
+#pragma unroll 1
+    for (u32 kb0 = 0; kb0 < nb; kb0 += GKX_KB) {
+      const int more = kb0 + GKX_KB < nb;
+      if (more) {
+        GKX_FETCH_W(wn, kb0 + GKX_KB);
+        GKX_FETCH_X(kb0 + GKX_KB);
+      }
+      const LDSP u8 *lx = gkx_x[bf];
+      const LDSP float *lsw = gkx_sw[bf], *lsx = gkx_sx[bf];
+      const u32 nk = nb - kb0 < GKX_KB ? nb - kb0 : GKX_KB;
+#pragma unroll
+      for (u32 k = 0; k < GKX_KB; k++) {
+        if (k >= nk) break;
+        const v8i zm = (v8i)(0x4B400000);
+#pragma unroll
+        for (u32 i = 0; i < GK_WI; i++) {
+          u32x4 nb4 = h ? (wa[k][i] >> 4) & 0x0F0F0F0Fu : wa[k][i] & 0x0F0F0F0Fu;
+          nb4.x = ie_iq4_map(nb4.x), nb4.y = ie_iq4_map(nb4.y), nb4.z = ie_iq4_map(nb4.z), nb4.w = ie_iq4_map(nb4.w);
+          const v2i a0 = {(int)nb4.x, (int)nb4.y}, a1 = {(int)nb4.z, (int)nb4.w};
+          const f8 sw = *(const LDSP f8 *)(lsw + k * GK_R + wr + 16u * i + 8u * h);
+#pragma unroll
+          for (u32 j = 0; j < GKX_WJ; j++) {
+            const u32 tj = 16u * j + (l & 15u);
+            const u32x4 bj = *(const LDSP u32x4 *)(lx + tj * GKX_LS + k * 32u + 16u * h);
+            const v2i b0 = {(int)bj.x, (int)bj.y}, b1 = {(int)bj.z, (int)bj.w};
+            v8i c = IE_WMMA_IU8(1, a0, 1, b0, zm, 0);
+            c = IE_WMMA_IU8(1, a1, 1, b1, c, 0);
+            const float dxj = lsx[tj * GKX_KB + k];
+            acc[i][j] += (sw * dxj) * (__builtin_bit_cast(f8, c) - 12582912.0f);
+          }
+        }
+        __builtin_amdgcn_sched_barrier(0);
+      }
+      if (more) GKX_STORE_X(bf ^ 1u);
+      lbarrier();
+      bf ^= 1u;
+#pragma unroll
+      for (u32 k = 0; k < GKX_KB; k++)
+#pragma unroll
+        for (u32 i = 0; i < GK_WI; i++) wa[k][i] = wn[k][i];
+    }
+#pragma unroll
+    for (u32 i = 0; i < GK_WI; i++)
+#pragma unroll
+      for (u32 j = 0; j < GKX_WJ; j++) {
+        const u32 t = tbase + 16u * j + (l & 15u);
+        if (t >= T) continue;
+        const u32 pid = KX_PID(t);
+        G float *yr = (G float *)(Y + (unsigned long)pid * ys);
+        const G float *rr = res ? (const G float *)(res + (unsigned long)pid * rs) : 0;
+        for (u32 v = 0; v < 8u; v++) {
+          const u32 r = rbase + wr + 16u * i + 8u * h + v;
+          if (r < rows) yr[r] = epilogue(acc[i][j][v], r, 0, rr);
+        }
+      }
+    barrier();
+  }
+#undef KX_PID
+#undef GKX_FETCH_W
+#undef GKX_FETCH_X
+#undef GKX_STORE_X
+}
+#endif
 
 static LDS float kx_sa[2][GK_T * GK_KB] __attribute__((aligned(32))); /* ie_gemm_kx: da asum per (token, block) */
 /* ie_gemm_q4kr for MAT_Q4K (kind 3), MAT_Q5K (5: the high bit added to the
@@ -4068,6 +4342,115 @@ KERNEL ie_gemm_f32_t64(const G float *w, const G float *x, G float *y, u32 rows,
   }
 }
 
+#if defined(__GFX12__)
+/* BF16 WMMA f32 GEMM for gfx12: 64 rows x 64 tokens per workgroup.
+ * W and X become RNE BF16 in double-buffered LDS; 8 waves split 4 row blocks x
+ * 2 token halves, 1 WMMA per 16x16x16 tile. Same 11-arg signature and grid
+ * as ie_gemm_f32_t64; close to (BF16 rounding), not bitwise equal to, the f32 sums. */
+typedef float g12_f8 __attribute__((ext_vector_type(8)));
+typedef __bf16 g12_bf8 __attribute__((ext_vector_type(8)));
+static inline __attribute__((always_inline)) u32 g12_bfhi(float x) {
+  const u32 u = __builtin_bit_cast(u32, x);
+  return (u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u;
+}
+static inline __attribute__((always_inline)) void g12_store_bf4(LDSP __bf16 *p, f32x4 x) {
+  const u32 h0 = g12_bfhi(x.x), h1 = g12_bfhi(x.y), h2 = g12_bfhi(x.z), h3 = g12_bfhi(x.w);
+  const unsigned long long v = (unsigned long long)((h0 >> 16u) | h1) |
+                               ((unsigned long long)((h2 >> 16u) | h3) << 32u);
+  *(LDSP unsigned long long *)p = v;
+}
+
+static LDS __bf16 g12_w[2][64u][40u] __attribute__((aligned(16)));
+static LDS __bf16 g12_x[2][64u][40u] __attribute__((aligned(16)));
+
+KERNEL ie_gemm_f32_bf16_g12(const G float *w, const G float *x, G float *y, u32 rows, u32 cols, const G float *bias,
+                       const G float *res, u32 xs, u32 ys, u32 rs, u32 T) {
+  const u32 rb = wgid() * 64u, t0 = tokid() * 64u;
+  if (rb >= rows || t0 >= T) return;
+  const u32 t = tid(), wv = t >> 5u, l = lane(), h = l >> 4u;
+  const u32 lr = t >> 3u, lc = (t & 7u) << 2u;
+  const G float *wrow[2];
+#pragma unroll
+  for (u32 p = 0; p < 2u; p++) {
+    const u32 gr = rb + p * 32u + lr;
+    wrow[p] = w + (unsigned long)(gr < rows ? gr : rows - 1u) * cols;
+  }
+  const G float *xrow[2];
+#pragma unroll
+  for (u32 p = 0; p < 2u; p++) {
+    const u32 gt = t0 + p * 32u + lr;
+    xrow[p] = (const G float *)((const G u8 *)x + (unsigned long)(gt < T ? gt : T - 1u) * xs);
+  }
+  {
+    f32x4 rw[2], rx[2];
+#pragma unroll
+    for (u32 p = 0; p < 2u; p++) {
+      rw[p] = lc < cols ? *(const G f32x4 *)(wrow[p] + lc) : (f32x4)(0.0f);
+      rx[p] = lc < cols ? *(const G f32x4 *)(xrow[p] + lc) : (f32x4)(0.0f);
+    }
+#pragma unroll
+    for (u32 p = 0; p < 2u; p++) {
+      g12_store_bf4(&g12_w[0][p * 32u + lr][lc], rw[p]);
+      g12_store_bf4(&g12_x[0][p * 32u + lr][lc], rx[p]);
+    }
+  }
+  lbarrier();
+  g12_f8 acc0 = (g12_f8)(0.0f), acc1 = (g12_f8)(0.0f);
+  const u32 rblk = wv & 3u, thalf = wv >> 2u;
+  const u32 lr_off = 16u * rblk + (l & 15u);
+  u32 bf = 0u;
+  for (u32 k0 = 0u; k0 < cols; k0 += 32u) {
+    const int more = k0 + 32u < cols;
+    f32x4 rwn[2], rxn[2];
+    if (more) {
+      const u32 nc = k0 + 32u + lc;
+#pragma unroll
+      for (u32 p = 0; p < 2u; p++) {
+        rwn[p] = nc < cols ? *(const G f32x4 *)(wrow[p] + nc) : (f32x4)(0.0f);
+        rxn[p] = nc < cols ? *(const G f32x4 *)(xrow[p] + nc) : (f32x4)(0.0f);
+      }
+    }
+    const u32 kidx = 8u * h;
+#pragma unroll
+    for (u32 kh = 0u; kh < 32u; kh += 16u) {
+      const g12_bf8 b = *(const LDSP g12_bf8 *)&g12_w[bf][lr_off][kh + kidx];
+      const g12_bf8 a0 = *(const LDSP g12_bf8 *)&g12_x[bf][16u * (2u * thalf) + (l & 15u)][kh + kidx];
+      const g12_bf8 a1 = *(const LDSP g12_bf8 *)&g12_x[bf][16u * (2u * thalf + 1u) + (l & 15u)][kh + kidx];
+      acc0 = IE_WMMA_BF16(a0, b, acc0);
+      acc1 = IE_WMMA_BF16(a1, b, acc1);
+    }
+    if (more) {
+      const u32 nb = bf ^ 1u;
+#pragma unroll
+      for (u32 p = 0; p < 2u; p++) {
+        g12_store_bf4(&g12_w[nb][p * 32u + lr][lc], rwn[p]);
+        g12_store_bf4(&g12_x[nb][p * 32u + lr][lc], rxn[p]);
+      }
+      lbarrier();
+    }
+    bf ^= 1u;
+  }
+  const u32 n = rb + 16u * rblk + (l & 15u);
+  if (n < rows) {
+    const float bv = bias ? bias[n] : 0.0f;
+#pragma unroll
+    for (u32 j = 0; j < 2u; j++) {
+#pragma unroll
+      for (u32 v = 0u; v < 8u; v++) {
+        const u32 tk = t0 + 32u * thalf + 16u * j + 8u * h + v;
+        if (tk < T) {
+          G float *yp = (G float *)((G u8 *)y + (unsigned long)tk * ys);
+          float val = acc0[v] + bv;
+          if (j == 1u) val = acc1[v] + bv;
+          if (res) val = ((const G float *)((const G u8 *)res + (unsigned long)tk * rs))[n] + val;
+          yp[n] = val;
+        }
+      }
+    }
+  }
+}
+
+#endif
 
 #if defined(__GFX11__)
 /* BF16 WMMA F32 GEMM (rows=256 x toks=32 x K=16 per WG, gfx11 native WMMA).
@@ -20535,20 +20918,19 @@ KERNEL ie_gexp_raw_t(const G u8 *qw, const G u8 *X, G float *Y, u32 rows, u32 nb
   }
 }
 
-/* Grouped WMMA matrix-core prefill GEMM for MAT_RAWQ experts (rows % 32 == 0, nb >= 8 && nb % 8 == 0).
- * Uses 128 rows x 32 pairs per WG tile, exact per-32 Q8_0 activation scales. */
+#define RQE_T 64u
+#define RQE_WJ 4u
 typedef struct {
-  u8 x[2][32u * RQ_LS] __attribute__((aligned(16)));
-  float sx[2][RQ_KB * 32u] __attribute__((aligned(32)));
+  u8 x[2][RQE_T * RQ_LS] __attribute__((aligned(16)));
+  float sx[2][RQ_KB * RQE_T] __attribute__((aligned(32)));
   u32 lut[2048] __attribute__((aligned(16)));
-  float lsa[2][2u * RQ_KB * 32u] __attribute__((aligned(16)));
-  u32 pid[32];
-} rq_exp_lds_t;
+  u32 pid[RQE_T];
+} rq_exp64_lds_t;
 
-static inline __attribute__((always_inline)) void rq_exp_gemm(
+static inline __attribute__((always_inline)) void rq_exp64_gemm(
     const G u8 *qw, const G u8 *X, G float *Y, u32 rows, u32 nb, const G u32 *list, const G u32 *offs,
     u32 np, u32 q_bytes, u32 xs, u32 ys, u32 xdiv, const G float *res, u32 rs, const u32 type) {
-  static LDS rq_exp_lds_t lds;
+  static LDS rq_exp64_lds_t lds;
   if (rows == 0u || (rows & 31u) != 0u || nb < 8u || (nb & 7u) != 0u || !qw || !X) return;
   const u32 bs = ie_rq_bs(type);
   const u32 e = tokid(), p0 = list ? offs[e] : 0u, p1 = list ? offs[e + 1u] : np;
@@ -20563,34 +20945,38 @@ static inline __attribute__((always_inline)) void rq_exp_gemm(
 
   u32 xso_ = xs, yso_ = ys, rso_ = rs;
   __asm__ volatile("" : "+v"(xso_), "+v"(yso_), "+v"(rso_));
-  const u32 tk_ld = t0 >> 3u, pc_ld = t0 & 7u, ts_ld = t0 & 31u;
+  const u32 tk_ld = t0 >> 3u, pc_ld = t0 & 7u;
 
-  for (u32 pb = p0; pb < p1; pb += 32u) {
+  for (u32 pb = p0; pb < p1; pb += RQE_T) {
     if (pb > p0) barrier();
-    const u32 nj = p1 - pb < 32u ? p1 - pb : 32u;
-    if (t0 < 32u) {
+    const u32 nj = p1 - pb < RQE_T ? p1 - pb : RQE_T;
+    if (t0 < RQE_T) {
       const u32 pj = pb + (t0 < nj ? t0 : 0u);
       lds.pid[t0] = list ? list[pj] : pj;
     }
     barrier();
-    const G u8 *xp = X + (unsigned long)(lds.pid[tk_ld] / xdiv) * xso_ + pc_ld * 16u;
-    const G float *sxp = (const G float *)(X + (unsigned long)(lds.pid[ts_ld] / xdiv) * xso_ + 32ul * nb);
+    const G u8 *xp0 = X + (unsigned long)(lds.pid[tk_ld] / xdiv) * xso_ + pc_ld * 16u;
+    const G u8 *xp1 = X + (unsigned long)(lds.pid[tk_ld + 32u] / xdiv) * xso_ + pc_ld * 16u;
+    const G float *sxp = (const G float *)(X + (unsigned long)(lds.pid[t0 & 63u] / xdiv) * xso_ + 32ul * nb);
 
-    u32x4 rx = *(const G u32x4 *)xp;
-    f32x4 rsx = t0 < 32u ? rq_load_f32x4(sxp) : (f32x4)(0.0f);
-    *(LDSP u32x4 *)(lds.x[0] + tk_ld * RQ_LS + pc_ld * 16u) = rx;
-    if (t0 < 32u) {
-      lds.sx[0][0u * 32u + t0] = rsx.x;
-      lds.sx[0][1u * 32u + t0] = rsx.y;
-      lds.sx[0][2u * 32u + t0] = rsx.z;
-      lds.sx[0][3u * 32u + t0] = rsx.w;
+    u32x4 rx0 = *(const G u32x4 *)xp0;
+    u32x4 rx1 = *(const G u32x4 *)xp1;
+    f32x4 rsx = t0 < RQE_T ? rq_load_f32x4(sxp) : (f32x4)(0.0f);
+    *(LDSP u32x4 *)(lds.x[0] + tk_ld * RQ_LS + pc_ld * 16u) = rx0;
+    *(LDSP u32x4 *)(lds.x[0] + (tk_ld + 32u) * RQ_LS + pc_ld * 16u) = rx1;
+    if (t0 < RQE_T) {
+      lds.sx[0][0u * RQE_T + t0] = rsx.x;
+      lds.sx[0][1u * RQE_T + t0] = rsx.y;
+      lds.sx[0][2u * RQE_T + t0] = rsx.z;
+      lds.sx[0][3u * RQE_T + t0] = rsx.w;
     }
 
     rq_hblk_t cur = rq_hload(type, rowp, 0u, h);
     barrier();
 
-    f8 acc[2];
-    acc[0] = (f8)(0.0f), acc[1] = (f8)(0.0f);
+    f8 acc[RQE_WJ];
+#pragma unroll
+    for (u32 j = 0; j < RQE_WJ; j++) acc[j] = (f8)(0.0f);
 #pragma unroll 1
     for (u32 c = 0; c < nc; c++) {
       const u32 bf = c & 1u, hb = c & 1u;
@@ -20599,37 +20985,56 @@ static inline __attribute__((always_inline)) void rq_exp_gemm(
       const rq_hblk_t nxt = rq_hload(type, rowp + (unsigned long)(cn >> 1u) * bs, cn & 1u, h);
       if (more) {
         const u32 kb = 4u * (c + 1u);
-        rx = *(const G u32x4 *)(xp + kb * 32u);
-        if (t0 < 32u) rsx = rq_load_f32x4(sxp + kb);
+        rx0 = *(const G u32x4 *)(xp0 + kb * 32u);
+        rx1 = *(const G u32x4 *)(xp1 + kb * 32u);
+        if (t0 < RQE_T) rsx = rq_load_f32x4(sxp + kb);
       }
       __builtin_amdgcn_sched_barrier(0);
 
       const LDSP u8 *lx = lds.x[bf];
       const LDSP float *lsx = lds.sx[bf];
-      const LDSP float *lsa = lds.lsa[bf];
+      const v8i z = {0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll
       for (u32 k = 0; k < RQ_KB; k++) {
-        v2i a0[2], a1[2];
-        f8 dx[2];
-#pragma unroll
-        for (u32 j = 0; j < 2u; j++) {
-          const LDSP u8 *pa = lx + (16u * j + (l & 15u)) * RQ_LS + k * 32u + 8u * h;
-          a0[j] = *(const LDSP v2i *)pa;
-          a1[j] = *(const LDSP v2i *)(pa + 16u);
-          dx[j] = *(const LDSP f8 *)(lsx + k * 32u + 16u * j + 8u * h);
-        }
         const rq_sub_t dc = rq_hdec(type, &cur, (const LDSP ie_rq_u64 *)0, lds.lut, hb, k, h);
-        rq_swg_step(type, &dc, a0, a1, dx, lsa + (2u * k) * 32u, h, acc);
+        const LDSP u8 *pa = lx + (l & 15u) * RQ_LS + k * 32u + 8u * h;
+        const LDSP float *px = lsx + k * RQE_T + 8u * h;
+        if (rq_split16(type)) {
+#pragma unroll
+          for (u32 j = 0; j < RQE_WJ; j++) {
+            const v2i a0 = *(const LDSP v2i *)(pa + 16u * j * RQ_LS);
+            const v2i a1 = *(const LDSP v2i *)(pa + 16u * j * RQ_LS + 16u);
+            const f8 dx = *(const LDSP f8 *)(px + 16u * j);
+            const v8i c0 = IE_WMMA_IU8(1, a0, 1, dc.w0, z, 0);
+            const v8i c1 = IE_WMMA_IU8(1, a1, 1, dc.w1, z, 0);
+            f8 t = __builtin_convertvector(c0, f8) * dc.s0;
+            t += __builtin_convertvector(c1, f8) * dc.s1;
+            acc[j] += t * dx;
+            __asm__ volatile("" : "+v"(acc[j]));
+          }
+        } else {
+#pragma unroll
+          for (u32 j = 0; j < RQE_WJ; j++) {
+            const v2i a0 = *(const LDSP v2i *)(pa + 16u * j * RQ_LS);
+            const v2i a1 = *(const LDSP v2i *)(pa + 16u * j * RQ_LS + 16u);
+            const f8 dx = *(const LDSP f8 *)(px + 16u * j);
+            v8i c0 = IE_WMMA_IU8(1, a0, 1, dc.w0, z, 0);
+            c0 = IE_WMMA_IU8(1, a1, 1, dc.w1, c0, 0);
+            acc[j] += (__builtin_convertvector(c0, f8) * dc.s0) * dx;
+            __asm__ volatile("" : "+v"(acc[j]));
+          }
+        }
       }
 
       if (more) {
         const u32 nbf = bf ^ 1u;
-        *(LDSP u32x4 *)(lds.x[nbf] + tk_ld * RQ_LS + pc_ld * 16u) = rx;
-        if (t0 < 32u) {
-          lds.sx[nbf][0u * 32u + t0] = rsx.x;
-          lds.sx[nbf][1u * 32u + t0] = rsx.y;
-          lds.sx[nbf][2u * 32u + t0] = rsx.z;
-          lds.sx[nbf][3u * 32u + t0] = rsx.w;
+        *(LDSP u32x4 *)(lds.x[nbf] + tk_ld * RQ_LS + pc_ld * 16u) = rx0;
+        *(LDSP u32x4 *)(lds.x[nbf] + (tk_ld + 32u) * RQ_LS + pc_ld * 16u) = rx1;
+        if (t0 < RQE_T) {
+          lds.sx[nbf][0u * RQE_T + t0] = rsx.x;
+          lds.sx[nbf][1u * RQE_T + t0] = rsx.y;
+          lds.sx[nbf][2u * RQE_T + t0] = rsx.z;
+          lds.sx[nbf][3u * RQE_T + t0] = rsx.w;
         }
         lbarrier();
       }
@@ -20638,7 +21043,7 @@ static inline __attribute__((always_inline)) void rq_exp_gemm(
 
     if (row < rows) {
 #pragma unroll
-      for (u32 j = 0; j < 2u; j++) {
+      for (u32 j = 0; j < RQE_WJ; j++) {
 #pragma unroll
         for (u32 v = 0; v < 8u; v++) {
           const u32 slot = 16u * j + 8u * h + v;
@@ -20655,15 +21060,11 @@ static inline __attribute__((always_inline)) void rq_exp_gemm(
   }
 }
 
-/* Keep the type constant through the dequantization loop. A prompt uses the
- * sorted expert lists. For small batches, directly address only the T*K live
- * slots. The down projection has one activation row per slot (xdiv=1), while
- * gate/up share the input row within a token (xdiv=K). */
 #define RQ_EXP_GEMM(suffix, type)                                                                                 \
 KERNEL ie_gemm_rq_exp_##suffix(const G u8 *qw, const G u8 *X, G float *Y, u32 rows, u32 nb, const G u32 *list,   \
                                const G u32 *offs, u32 np, u32 q_bytes, u32 xs, u32 ys, u32 xdiv,                  \
                                const G float *res, u32 rs) {                                                       \
-  rq_exp_gemm(qw, X, Y, rows, nb, list, offs, np, q_bytes, xs, ys, xdiv, res, rs, type);                          \
+  rq_exp64_gemm(qw, X, Y, rows, nb, list, offs, np, q_bytes, xs, ys, xdiv, res, rs, type);                          \
 }
 
 RQ_EXP_GEMM(iq3xxs, IE_RQ_IQ3_XXS)
@@ -28505,3 +28906,4 @@ KERNEL ie_hc_upmix_rn_bf16_v5_nt(const G u32 *qw, const G f16 *qs, const G u8 *x
 
 #include "rsi_includes.inc"
 #endif /* !IE_MEGA */
+

@@ -525,6 +525,7 @@ enum { K_EMBED_Q4, K_EMBED_F32, K_RMSNORM, K_QUANT, K_GEMV_Q4, K_GEMV_Q8, K_GEMV
 #include "../kernels/rsi_registry.inc"
 #undef IE_RSI_KERNEL
        K_GEMV_RAW_Q3K, K_GEMV_RAW_IQ4XS, K_GEMV_RAW_Q3K_TR4, K_GEMV_RAW_Q3K_TR8, K_GEMV_RAW_Q3K_TR16,
+       K_GEMM_F32_BF16_G12, K_GEMM_KX_IQ4XS, K_GEMM_Q8R_T128,
        K_N };
 static const char *kname[] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "ie_quant_q8", "ie_gemv_q4q8", "ie_gemv_q8q8",
                                  "ie_gemv_f32", "ie_bias",      "ie_add",     "ie_swiglu",   "ie_rope",
@@ -745,7 +746,8 @@ static const char *kname[] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "ie_q
 #define IE_RSI_KERNEL(e, s, inc) , s
 #include "../kernels/rsi_registry.inc"
 #undef IE_RSI_KERNEL
-               , "ie_gemv_raw_q3k", "ie_gemv_raw_iq4xs", "ie_gemv_raw_q3k_tr4", "ie_gemv_raw_q3k_tr8", "ie_gemv_raw_q3k_tr16"
+               , "ie_gemv_raw_q3k", "ie_gemv_raw_iq4xs", "ie_gemv_raw_q3k_tr4", "ie_gemv_raw_q3k_tr8", "ie_gemv_raw_q3k_tr16", "ie_gemm_f32_bf16_g12",
+               "ie_gemm_kx_iq4xs", "ie_gemm_q8r_t128"
 };
 _Static_assert(sizeof(kname) / sizeof(kname[0]) == (size_t)K_N, "enum K_* / kname[] length mismatch");
 static const uint8_t ink_bit[K_INK_END - K_INK_REL_ATTN_PF] = {
@@ -3809,6 +3811,10 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       continue;
     }
     if (i >= K_HC_SILU_V2 && i <= K_TOPK_MAX_V2) {
+      if (H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) != 0) b->k[i] = NULL;
+      continue;
+    }
+    if (i == K_GEMM_F32_BF16_G12 || i == K_GEMM_KX_IQ4XS || i == K_GEMM_Q8R_T128) {
       if (H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) != 0) b->k[i] = NULL;
       continue;
     }
@@ -7637,7 +7643,9 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
             void *nul = NULL;
             u32 zero = 0u, one = 1u, kind = (u32)o->w->kind;
             void *ga[] = {&w0, &w1, &A, &B, &rows, &nb, &nul, &nul, &T, &zero, &zero, &xs, &ys, &one, &kind, &R, &rs};
-            launch_t(b, K_GEMM_KX, (rows + 127u) / 128u, (T + 63u) / 64u, ga);
+            const char *kxe = getenv("IE_KX128");
+            const int kx128 = b->k[K_GEMM_KX_IQ4XS] && kind == (u32)MAT_IQ4XS && !bias && kxe && kxe[0] == '1';
+            launch_t(b, kx128 ? K_GEMM_KX_IQ4XS : K_GEMM_KX, (rows + 127u) / 128u, kx128 ? (T + 127u) / 128u : (T + 63u) / 64u, ga);
           } else {
             for (u32 t0 = 0; t0 < T; t0 += 8u) {
               u32 TT = T - t0 < 8u ? T - t0 : 8u;
@@ -7833,7 +7841,15 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
           { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; gsel = -1; } }
           if (gsel < 0) gsel = !getenv("IE_GEMM") ? 0 : getenv("IE_GEMM")[0] == 'h' ? 1 : 2;
           const int gk = gsel == 1 ? K_GEMM_H : gsel == 0 && nb % 4u == 0u ? K_GEMM_Q8R : K_GEMM_Q8;
-          const u32 grows = gk == K_GEMM_Q8R ? 256u : 128u;
+          static int q8r128_mode = -1;
+          { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; q8r128_mode = -1; } }
+          if (q8r128_mode < 0) {
+            const char *q8e = getenv("IE_Q8R128");
+            q8r128_mode = (q8e && *q8e) ? (atoi(q8e) != 0)
+                                        : (b->m->arch == ARCH_QWEN4 && b->k[K_GEMM_Q8R_T128] ? 1 : 0);
+          }
+          const u32 grows = gk == K_GEMM_Q8R ? (q8r128_mode ? 128u : 256u) : 128u;
+          const u32 q8r_tile = (gk == K_GEMM_Q8R && q8r128_mode) ? 128u : 64u;
           static int q8_swiz_mask = -1;
           { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; q8_swiz_mask = -1; } }
           if (q8_swiz_mask < 0) {
@@ -8093,7 +8109,8 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
                                    : (b->k[K_INK_GEMM_Q8_MED_R9] ? K_INK_GEMM_Q8_MED_R9 : K_INK_GEMM_Q8_MED_R7);
                 launch(b, km, total_tiles, args);
               } else {
-                launch(b, gk, ((rows + grows - 1u) / grows) * ((T + 63u) / 64u), args);
+                launch(b, gk == K_GEMM_Q8R && q8r128_mode ? K_GEMM_Q8R_T128 : gk,
+                   ((rows + grows - 1u) / grows) * ((T + q8r_tile - 1u) / q8r_tile), args);
               }
             } else if (gk == K_GEMM_Q8R &&
                 ((b->k[K_INK_GEMM_Q8_MED_SWIZ_R10] && (q8_swiz_mask & 1)) ||
@@ -8111,7 +8128,8 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
               const u32 gq = ((rows + 15u) / 16u) * ((T + 15u) / 16u);
               launch(b, K_SALUKI_GEMM_Q8R_R11, gq >= 253u && gq <= 256u ? 257u : gq, args);
             } else {
-              launch(b, gk, ((rows + grows - 1u) / grows) * ((T + 63u) / 64u), args);
+              launch(b, gk == K_GEMM_Q8R && q8r128_mode ? K_GEMM_Q8R_T128 : gk,
+                   ((rows + grows - 1u) / grows) * ((T + q8r_tile - 1u) / q8r_tile), args);
             }
             if (getenv("IE_GEMM_CHECK") && !bias && !R) { /* debug: compare with ie_gemv_q8q8_t, 16 tokens at a time (not with bias/residual) */
               static float *dev = NULL;
@@ -8123,7 +8141,8 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
               (void)one;
               float *y1 = malloc(need), *y2 = malloc(need);
               void *ga[] = {&w0, &w1, &A, &dev, &rows, &nb, &nul, &nul, &T, &xs, &ys, &rs};
-              launch(b, gk, ((rows + grows - 1u) / grows) * ((T + 63u) / 64u), ga);
+              launch(b, gk == K_GEMM_Q8R && q8r128_mode ? K_GEMM_Q8R_T128 : gk,
+                     ((rows + grows - 1u) / grows) * ((T + q8r_tile - 1u) / q8r_tile), ga);
               for (u32 t0 = 0; t0 < T; t0 += 16) {
                 u32 tn = T - t0 < 16 ? T - t0 : 16;
                 char *Ab = (char *)A + (size_t)t0 * xs;
@@ -8524,7 +8543,12 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
               if (f32_t64 < 0) f32_t64 = !(getenv("IE_F32_T64") && getenv("IE_F32_T64")[0] == '0');
               u32 TT = T;
               void *sa[] = {&w0, &A, &B, &rows, &cols, &bias, &R, &xs, &ys, &rs, &TT};
-              if (f32_t64)
+              static int g12bf = -1;
+              { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; g12bf = -1; } }
+              if (g12bf < 0) g12bf = b->k[K_GEMM_F32_BF16_G12] && !(getenv("IE_F32_G12BF16") && getenv("IE_F32_G12BF16")[0] == '0');
+              if (g12bf)
+                launch_t(b, K_GEMM_F32_BF16_G12, (rows + 63u) / 64u, (T + 63u) / 64u, sa);
+              else if (f32_t64)
                 launch_t(b, K_GEMM_F32_T64, (rows + 63u) / 64u, (T + 63u) / 64u, sa);
               else
                 launch(b, K_GEMM_F32_S, ((rows + 8u * IE_GS_R - 1u) / (8u * IE_GS_R)) * ((T + 7u) / 8u), sa);
@@ -8604,8 +8628,11 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
           /* A short tail can still have a wide K dimension (e.g. Muse's
            * 208-block output projection). GEXP_T has room for 128 blocks.
            * Prefer WMMA for these rows and retain a scalar debug fallback. */
-          if (gx_wmma(b, T, nb, kind) && !getenv("IE_GEMM_KX_NOD"))
-            launch_t(b, K_GEMM_KX, (rows + 127u) / 128u, (T + 63u) / 64u, args);
+          if (gx_wmma(b, T, nb, kind) && !getenv("IE_GEMM_KX_NOD")) {
+            const char *kxe = getenv("IE_KX128");
+            const int kx128 = b->k[K_GEMM_KX_IQ4XS] && kind == (u32)MAT_IQ4XS && !bias && kxe && kxe[0] == '1';
+            launch_t(b, kx128 ? K_GEMM_KX_IQ4XS : K_GEMM_KX, (rows + 127u) / 128u, kx128 ? (T + 127u) / 128u : (T + 63u) / 64u, args);
+          }
           else if (nb > 128u) {
             for (u32 u = 0; u < T; u++) {
               void *At = (uint8_t *)A + (size_t)u * xs, *Bt = (uint8_t *)B + (size_t)u * ys;
@@ -17557,8 +17584,13 @@ static void ds_gemv(gpu_backend *b, int kind, void *w0, void *w1, void *X, void 
     const u32 gk = (b->k[K_INK_GEMM_Q8_MED_R9] && rows >= 512u) ? K_INK_GEMM_Q8_MED_R9
                    : (b->k[K_INK_GEMM_Q8_MED_R7] && rows >= 512u) ? K_INK_GEMM_Q8_MED_R7
                    : (b->k[K_INK_GEMM_Q8_MED_R2] ? K_INK_GEMM_Q8_MED_R2 : K_GEMM_Q8R);
-    const u32 gr = (gk == K_INK_GEMM_Q8_MED_R9 || gk == K_INK_GEMM_Q8_MED_R7 || gk == K_INK_GEMM_Q8_MED_R2) ? 128u : 256u;
-    launch(b, gk, ((rows + gr - 1u) / gr) * ((T + 63u) / 64u), a);
+    const char *q8e = getenv("IE_Q8R128");
+    const int q8t128 = gk == K_GEMM_Q8R && b->k[K_GEMM_Q8R_T128] &&
+                       (q8e && *q8e ? atoi(q8e) != 0 : b->m->arch == ARCH_QWEN4);
+    const u32 gr = (gk == K_INK_GEMM_Q8_MED_R9 || gk == K_INK_GEMM_Q8_MED_R7 || gk == K_INK_GEMM_Q8_MED_R2) ? 128u
+                   : (gk == K_GEMM_Q8R ? (q8t128 ? 128u : 256u) : 128u);
+    launch(b, q8t128 ? K_GEMM_Q8R_T128 : gk,
+           ((rows + gr - 1u) / gr) * ((T + (q8t128 ? 127u : 63u)) / (q8t128 ? 128u : 64u)), a);
   } else {
     const u32 gr = (rows + 31u) / 32u;
     launch(b, K_GEMV_Q8_TR, gr >= 253u && gr <= 256u ? 257u : gr, a);
@@ -21521,3 +21553,4 @@ void gpu_vis_mem_info(size_t *free_b, size_t *total_b) {
 int gpu_vis_dxgi_info(uint64_t *usage_out, uint64_t *budget_out) {
   return dxgi_local_mem(budget_out, usage_out);
 }
+

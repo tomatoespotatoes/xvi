@@ -18,6 +18,7 @@ $files = @(
     'Launch-Glimmer-1.5-showcmd.bat',
     'Launch-Glimmer-1.5-nocmd.bat',
     'README.md',
+    'dist\RELEASE_NOTES.md',
     'engine\build\ie-serve.exe',
     'engine\build\ie-run.exe',
     'engine\build\ie_kernels_q8.hsaco',
@@ -27,6 +28,7 @@ $files = @(
     'docs\qwen4-rdna4.md',
     'docs\muse-rdna4.md',
     'docs\kernel-controls.md',
+    'docs\webui.png',
     'engine\SERVE.md',
     'scripts\bench_qwen4.py',
     'scripts\check_rafer.py'
@@ -51,7 +53,7 @@ New-Item -ItemType Directory -Force -Path (Join-Path $stage 'docs') | Out-Null
 
 foreach ($f in $files) {
     $src = Join-Path $root $f
-    $dst = Join-Path $stage $f
+    $dst = if ($f -eq 'dist\RELEASE_NOTES.md') { Join-Path $stage 'RELEASE_NOTES.md' } else { Join-Path $stage $f }
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dst) | Out-Null
     Copy-Item -LiteralPath $src -Destination $dst -Force
 }

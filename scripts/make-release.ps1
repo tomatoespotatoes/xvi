@@ -12,7 +12,11 @@ $files = @(
     'rafer-rdna4.exe',
     'rafer-rdna4.cmd',
     'Launch-Qwen4.bat',
+    'Launch-Qwen4-showcmd.bat',
+    'Launch-Qwen4-nocmd.bat',
     'Launch-Glimmer-1.5.bat',
+    'Launch-Glimmer-1.5-showcmd.bat',
+    'Launch-Glimmer-1.5-nocmd.bat',
     'README.md',
     'engine\build\ie-serve.exe',
     'engine\build\ie-run.exe',
@@ -77,7 +81,9 @@ Only Radeon RX 9070 / RX 9070 XT (16 GiB, gfx1201) are supported. Both models la
 Q8 KV, the full 270,336-token context (256K + verification room), vision, tool calling and
 DFlash enabled by default when the drafter is present. Qwen4 launcher defaults cap thinking at
 16,384 tokens and enable a 1.05 dry-loop penalty (--reasoning-budget 16384 --dry-multiplier 1.05).
-Use --no-draft to disable drafting, --nowebui to skip opening the browser, or --help for all options.
+The launch .bat files hide the console by default; use the -showcmd variants (or --show-console) to keep a
+live console window with the loading/prefill progress bars, and the -nocmd variants (or --no-console) to force
+the hidden console. Use --no-draft to disable drafting, --nowebui to skip opening the browser, or --help for all options.
 '@ | Set-Content -LiteralPath (Join-Path $stage 'models\README.txt') -Encoding ASCII
 
 Compress-Archive -LiteralPath $stage -DestinationPath $zip -CompressionLevel Optimal

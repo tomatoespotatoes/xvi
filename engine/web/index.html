@@ -496,8 +496,10 @@ async function submit() {
       if (chunk.error) throw new Error(chunk.error.message);
       if (chunk.prefill) {
         const p = chunk.prefill;
-        status.textContent = 'Reading ' + fmt(p.processed) + ' / ' + fmt(p.total) +
-          ' · ' + g2(p.tokens_per_second) + ' t/s';
+        const pct = Math.max(0, Math.min(100, p.percent ?? (p.total ? 100 * p.processed / p.total : 0)));
+        const slots = 20, fill = Math.round(pct * slots / 100);
+        status.textContent = 'Prefill ' + pct.toFixed(1) + '% |' + '#'.repeat(fill) + '.'.repeat(slots - fill) +
+          '| ' + fmt(p.processed) + '/' + fmt(p.total) + ' · ' + g2(p.tokens_per_second) + ' t/s';
         showUsage(p.processed);
       }
       usage = chunk.usage || usage;

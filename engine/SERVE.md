@@ -67,7 +67,7 @@ Note: if `--host` is not 127.0.0.1, every device on the network that can reach t
 | `--lora FILE` | none | A Qwen3.5/3.8 GGUF LoRA for the target's FFN and full-attention projections |
 | `--mmproj FILE` | none | Multimodal ViT vision projector GGUF (`qwen3vl` for Qwen4 and `muse` / `llama` vision tower for Muse Glimmer 1.5). The launchers auto-detect `models\mmproj-Qwen4-35B-A3B-F16.gguf` and `models\mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` |
 | `--draft-pmin P`, `--mtp FILE` | 0.6, none | Same as `ie-run` |
-| `--chunk N` | 512 (`IE_CHUNK` overrides) | Tokens per prefill chunk (1 to 1024). `gpu_chunk_clamp()` guards VRAM: a chunk above 512 shrinks while the free VRAM is below `IE_CHUNK_VRAM_MIN_MB` (default 2048) plus the extra the chunk needs. `IE_CHUNK_LONG_512=1` forces 512 at long contexts |
+| `--chunk N` | 4096 for Qwen4 / 512 otherwise (`IE_CHUNK` overrides) | Tokens per prefill chunk (1 to 4096). `gpu_chunk_clamp()` guards VRAM: an oversized chunk shrinks while the free VRAM is below `IE_CHUNK_VRAM_MIN_MB` (default 2048) plus the extra the chunk needs. `IE_CHUNK_LONG_512=1` forces 512 at long contexts |
 | `--temp T`, `--top-k K`, `--top-p P` | by thinking mode | Used when the request does not give these parameters. Without them: a thinking request uses the model file's `general.sampling.*`, or 0.6, 20, 0.95 if the file has none; a request without thinking uses 0.7, 20, 0.8. `--think-temp T` then sets the thinking temperature alone (the Qwen4 launcher passes 0.6). The values in use are in the log line `ie-serve: default sampling` and in each `queued` line |
 | `--dry-multiplier M`, `--dry-base B`, `--dry-allowed-length N` | 0 (off; Qwen launcher passes 1.05), 1.75, 24 | The loop penalty, sampling only (`temp > 0`): a candidate that would continue a span of at least N tokens already in this answer loses `M * B^(match - N)` from its logit. Only the output counts, not the prompt; `</think>` starts new spans. A request may set `dry_multiplier`, `dry_base`, `dry_allowed_length` |
 | `--tool-temp T` | -1 (off) | A non-thinking request that carries `tools` and sets no `temperature` uses T (a thinking request, such as an `omp` session, keeps the thinking temperature and the loop penalty). Sampling only, so 0 (greedy) has no loop penalty. A request's own temperature wins |
@@ -293,7 +293,7 @@ Set `contextWindow` to the server's `--ctx`. For a server on another machine, pu
 3. You run `sudo systemctl daemon-reload && sudo systemctl enable --now ie-serve`.
 4. You read the log with `journalctl -u ie-serve -f`.
 
-Each request has one line in the log: the number of prompt tokens, the prefill speed, the output speed and the MTP tokens per step.
+Each request has clean log lines: a `queued` line with prompt/output limits and sampling settings, a live single-line prefill % bar while processing, then final `prefill` and `decode` summary lines with token counts, speed and MTP tokens per step. The server console is hidden by default when started through `rafer-rdna4.exe`; `--show-console` (or the `-showcmd` bat variants) displays it, and the launcher also shows a live loading % bar from the server's load progress log.
 
 ## 6. Check results on the GPU (2026-10-08)
 

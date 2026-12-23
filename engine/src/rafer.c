@@ -31,7 +31,7 @@
 #define RAFER_VERSION "1.0.0"
 #define DEFAULT_PORT 8090
 #define DEFAULT_CTX 270336
-#define QWEN_CHUNK 512
+#define QWEN_CHUNK 4096
 #define MUSE_CHUNK 1024
 #define MAX_PATHW 4096
 
@@ -42,6 +42,7 @@ typedef struct {
   int chunk;                 /* 0 = model default */
   int draft;                 /* -1 auto/on, 0 off, 1 forced on */
   int noweb;
+  int show_console;          /* --show-console: keep the server console visible (default hidden) */
   int restart;
   int action;                /* 0 start, 1 status, 2 stop, 3 help, 4 version, 5 fetch */
   int dry_run;
@@ -195,10 +196,11 @@ static void print_usage(void) {
   puts("");
   puts("  --qwen, --muse       Select the model. If neither is given, asks interactively.");
   puts("  --nowebui            Do not open the browser automatically (server UI still available).");
+  puts("  --show-console       Keep the server console window visible (default: hidden; logs in logs/).");
   puts("  --no-draft           Disable DFlash speculative decoding (on by default with a drafter).");
   puts("  --port N             Local server port (default 8090).");
   puts("  --ctx N              Context length (default 270336: full 256K + verification room).");
-  puts("  --chunk N            Prefill chunk (default 512 for Qwen4, 1024 for Muse).");
+  puts("  --chunk N            Prefill chunk (default 4096 for Qwen4, 1024 for Muse).");
   puts("  --restart            Restart the managed server even if it is already running.");
   puts("  --status             Print the active server on this port.");
   puts("  --stop               Stop the managed server on this port.");
@@ -418,6 +420,45 @@ static int running_state(int port, server_state *st) {
   if (!read_state(port, st)) return 0;
   if (!process_is_our_server(st->pid)) { clear_state(port); st->valid = 0; return 0; }
   return 1;
+}
+
+/* Read the newest "load NN.N% |bar| phase" line from the server log while it loads. The server prints these
+ * to stderr before it starts listening, so the launcher uses the log file for the live loading bar. */
+static int read_load_progress(const wchar_t *path, char *phase, size_t cap, double *pct) {
+  HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                         FILE_ATTRIBUTE_NORMAL, NULL);
+  if (h == INVALID_HANDLE_VALUE) return 0;
+  LARGE_INTEGER sz;
+  memset(&sz, 0, sizeof sz);
+  if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0) { CloseHandle(h); return 0; }
+  const long long keep = 4096;
+  LARGE_INTEGER off;
+  off.QuadPart = sz.QuadPart > keep ? sz.QuadPart - keep : 0;
+  SetFilePointerEx(h, off, NULL, FILE_BEGIN);
+  char buf[4097];
+  DWORD got = 0;
+  ReadFile(h, buf, (DWORD)(sz.QuadPart - off.QuadPart), &got, NULL);
+  CloseHandle(h);
+  buf[got] = 0;
+  const char *last = NULL;
+  for (const char *p = buf; (p = strstr(p, "load ")) != NULL; p += 5) last = p;
+  if (!last) return 0;
+  const char *q = last + 5;
+  char *end = NULL;
+  double v = strtod(q, &end);
+  if (end == q || *end != '%') return 0;
+  const char *b1 = strchr(q, '|');
+  if (!b1) return 0;
+  const char *b2 = strchr(b1 + 1, '|');
+  if (!b2) return 0;
+  q = b2 + 1;
+  while (*q == ' ') q++;
+  size_t n = 0;
+  while (*q && *q != '\r' && *q != '\n' && n + 1 < cap) phase[n++] = *q++;
+  while (n > 0 && phase[n - 1] == ' ') n--;
+  phase[n] = 0;
+  *pct = v;
+  return n > 0;
 }
 
 static void print_log_tail(int port, int lines) {
@@ -854,6 +895,7 @@ static void apply_model_env(int model, int use_draft, int have_mmproj) {
   if (model == 0) {
     env_default(L"IE_SLAB_MB", L"32");
     env_default(L"IE_DSA", L"1");
+    env_default(L"IE_DSA_TOPK", L"128");
     env_default(L"IE_DSA_SCORE_WG", L"128");
     env_default(L"IE_DSA_WG", L"192");
     env_default(L"IE_QWEN4_EMBED_BF16", L"1");
@@ -919,6 +961,8 @@ static int parse_args(int argc, wchar_t **argv) {
     if (!wcscmp(a, L"--qwen") || !wcscmp(a, L"-qwen") || !wcscmp(a, L"qwen")) g_opt.model = 0;
     else if (!wcscmp(a, L"--muse") || !wcscmp(a, L"-muse") || !wcscmp(a, L"muse")) g_opt.model = 1;
     else if (!wcscmp(a, L"--nowebui") || !wcscmp(a, L"--no-webui") || !wcscmp(a, L"--headless")) g_opt.noweb = 1;
+    else if (!wcscmp(a, L"--show-console") || !wcscmp(a, L"--showcmd") || !wcscmp(a, L"--console") || !wcscmp(a, L"--show")) g_opt.show_console = 1;
+    else if (!wcscmp(a, L"--no-console") || !wcscmp(a, L"--nocmd") || !wcscmp(a, L"--hide-console")) g_opt.show_console = 0;
     else if (!wcscmp(a, L"--no-draft") || !wcscmp(a, L"--nodraft") || !wcscmp(a, L"--no-dflash")) g_opt.draft = 0;
     else if (!wcscmp(a, L"--draft")) {
       if (i + 1 < argc) {
@@ -1144,7 +1188,7 @@ int main(void) {
   memset(&si, 0, sizeof si);
   si.StartupInfo.cb = sizeof si;
   si.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-  si.StartupInfo.wShowWindow = SW_HIDE;
+  si.StartupInfo.wShowWindow = g_opt.show_console ? SW_SHOWNORMAL : SW_HIDE;
   si.StartupInfo.hStdInput = hin;
   si.StartupInfo.hStdOutput = hout;
   si.StartupInfo.hStdError = herr;
@@ -1158,8 +1202,9 @@ int main(void) {
   if (attr_ok) si.lpAttributeList = attrs;
   PROCESS_INFORMATION pi;
   memset(&pi, 0, sizeof pi);
-  BOOL ok = CreateProcessW(app, cmd.p, NULL, NULL, TRUE,
-                           CREATE_NO_WINDOW | (attr_ok ? EXTENDED_STARTUPINFO_PRESENT : 0),
+  DWORD proc_flags = (g_opt.show_console ? CREATE_NEW_CONSOLE : CREATE_NO_WINDOW) |
+                     (attr_ok ? EXTENDED_STARTUPINFO_PRESENT : 0);
+  BOOL ok = CreateProcessW(app, cmd.p, NULL, NULL, TRUE, proc_flags,
                            NULL, g_root, &si.StartupInfo, &pi);
   if (attrs) {
     if (attr_ok) DeleteProcThreadAttributeList(attrs);
@@ -1188,16 +1233,41 @@ int main(void) {
   char body[8192];
   DWORD t0 = GetTickCount64();
   int ready = 0;
+  double last_pct = -1.0;
+  char last_phase[48] = "";
   for (;;) {
-    int code = 0;
-    if (http_get(g_opt.port, "/v1/models", body, sizeof body, &code) && code == 200) {
-      /* ensure this is our server's expected id */
-      if (strstr(body, g_opt.model == 0 ? "qwen4-35b-a3b" : "muse-glimmer-1.5-30b")) { ready = 1; break; }
-    }
     if (WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0) break;
     if (GetTickCount64() - t0 > 300000) break;
-    Sleep(300);
+    {
+      char phase[48] = "";
+      double pct = 0.0;
+      int log_ready = 0;
+      if (read_load_progress(stderr_path, phase, sizeof phase, &pct)) {
+        log_ready = pct >= 100.0 && !strcmp(phase, "ready");
+        if (pct != last_pct || strcmp(phase, last_phase)) {
+          last_pct = pct;
+          snprintf(last_phase, sizeof last_phase, "%s", phase);
+          if (!log_ready) {
+            int fill = (int)(pct * 20.0 / 100.0 + 0.5);
+            if (fill < 0) fill = 0;
+            if (fill > 20) fill = 20;
+            char bar[24];
+            for (int k = 0; k < 20; k++) bar[k] = k < fill ? '#' : '.';
+            bar[20] = 0;
+            printf("\rLoading %-22s |%5.1f%%| [%s] ...", phase, pct, bar);
+            fflush(stdout);
+          }
+        }
+      }
+      if (log_ready) {
+        int code = 0;
+        if (http_get(g_opt.port, "/v1/models", body, sizeof body, &code) && code == 200 &&
+            strstr(body, g_opt.model == 0 ? "qwen4-35b-a3b" : "muse-glimmer-1.5-30b")) { ready = 1; break; }
+      }
+    }
+    Sleep(120);
   }
+  if (ready) { printf("\rLoading complete          |100.0%%| [####################]    \n"); fflush(stdout); }
   if (!ready) {
     DWORD ec = 1;
     GetExitCodeProcess(pi.hProcess, &ec);

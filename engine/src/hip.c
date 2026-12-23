@@ -16716,7 +16716,7 @@ static void run_ops(gpu_backend *b, uint32_t i0, uint32_t i1, const u32 *toks, u
   }
   u32 kv_need = kv_base + T;
   if (b->tr_on && pos + (u32)b->tr_tab[IE_TR_KEND] > kv_need) kv_need = pos + (u32)b->tr_tab[IE_TR_KEND];
-  if (b->kv_hot_stride && !b->kv_hot && !i0 && kv_need <= (b->kv_hot_stride - KV_SLACK) / 2u)
+  if (b->kv_hot_stride && !b->kv_hot && !i0 && kv_need <= b->kv_hot_stride - KV_SLACK)
     qwen4_kv_residency(b, 1, pos);
   kv_ensure(b, kv_need);
   if (!i0 && b->kv_tags) {

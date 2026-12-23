@@ -5217,7 +5217,7 @@ static uint32_t prefill_range(backend *b, const graph *g, const uint32_t *toks, 
       const double rate = seconds > 0 ? count / seconds : 0.0;
       meter->last_ms = now;
       meter->last = p0 + T;
-      if (meter->log) fprintf(stderr, "prefill: %u tokens processed, last %u at %.0f tokens/s\n", meter->last, count, rate);
+      if (meter->log && getenv("IE_LEGACY_PREFILL_LOG")) fprintf(stderr, "prefill: %u tokens processed, last %u at %.0f tokens/s\n", meter->last, count, rate);
       if (params->progress && params->progress(params->ctx, meter->last, meter->cached, rate)) {
         meter->cancelled = 1;
         b->ext_rows = NULL;

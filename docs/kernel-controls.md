@@ -12,7 +12,7 @@ This checkout keeps two model families: **Qwen4 35B A3B** and **Muse Glimmer 1.5
 ## Qwen4 35B A3B
 
 - `IE_QWEN4_EMBED_BF16=1` — server fast profile reads BF16 embeddings from pinned host memory. Direct `ie-run.exe` defaults to the F32 embedding path (the two are within noise on 1024-token prefill; both keep greedy output parity).
-- `IE_DSA=1` — sparse long-context attention index, used by the launcher when context exceeds 65K.
+- `IE_DSA=1` — sparse long-context attention index, used by the launcher. `IE_DSA_TOPK=128` is the optimized default for Qwen4 prefill/decode (the full 256K prompt recall remains exact). Prompts up to 26,624 tokens stay in the VRAM-resident KV staging fast path before pinned-RAM host KV staging is used.
 - gfx12 HC upmix (`ie_hc_upmix_t`) and RN (`ie_hc_upmix_rn_t`) kernels live in `engine/kernels/ie_hc_upmix_g12.inc`; the RN path matches the baseline greedy IDs bit-for-bit.
 - Fused Qwen4 HC blocks are selected for batches with `T >= IE_HC_FUSE_MIN` (default **256**: prefill chunks), while decode and small DFlash verify batches use the faster unfused launch path with identical results. `IE_HC_FUSE_DECODE=1` forces decode fusion, `IE_HC_FUSE=0` disables all HC fusion, and `IE_HC_FUSE_PREFILL=0` disables the large-batch fusion.
 - Decode weight prefetch is enabled by default (`IE_PF=1`); `IE_PF=0` disables the overlap stream. `IE_PF_MB` (default 24) and `IE_PF_WG` (default 24) adjust its window and workgroup count.
@@ -46,4 +46,4 @@ Remove-Item Env:IE_SALUKI_KERNELS -ErrorAction SilentlyContinue
   --n 129 --draft 0 --chunk 1024
 ```
 
-Latest server-measured results through the native launcher at 270,336 Q8 context: Muse prefill (3,846-token prompt, chunk 1024) **1,752 t/s**, code decode **153.9 t/s** (range 145.9-153.9, mtp 4.83-5.12), prose decode **86.9 t/s** (range 84.5-86.9, mtp 2.69-2.78); Qwen4 review prefill (6,167 tokens, 16 cached) **3,649 t/s**, code decode **258.2 t/s**, prose decode **139.4 t/s** (DFlash on for all decode numbers; see `status.txt` and per-model guides for ranges and no-draft notes). Add `$env:IE_PROFILE = '1'` to print kernel timings, or `--mmproj <file> --image <png>` to exercise vision input.
+Latest server-measured results through the native launcher at 270,336 Q8 context: Muse prefill (16,384-token benchmark, chunk 1024) **1,962 t/s**, code decode **153.9 t/s** (range 145.9-153.9, mtp 4.83-5.12), prose decode **86.9 t/s** (range 84.5-86.9, mtp 2.69-2.78); Qwen4 prefill (16,384 tokens, chunk 4096, DSA top-128) **5,692 t/s**, code decode **258.2 t/s**, prose decode **139.4 t/s** (DFlash on for all decode numbers; see `status.txt` and per-model guides for ranges and no-draft notes). Add `$env:IE_PROFILE = '1'` to print kernel timings, or `--mmproj <file> --image <png>` to exercise vision input.

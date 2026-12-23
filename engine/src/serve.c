@@ -208,6 +208,8 @@ static pthread_mutex_t QM = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t QC = PTHREAD_COND_INITIALIZER, READY = PTHREAD_COND_INITIALIZER;
 static job *QH, *QT;
 static int QN, BUSY, IS_READY;
+static char LOAD_PHASE[48] = "starting";
+static double LOAD_BAR;
 static unsigned long NEXT_RID;
 
 /* ---- socket helpers ---- */
@@ -922,11 +924,24 @@ static int prefill_cancelled(void *ctx) {
 /* Opt-in progress events carry no output tokens. Standard streams stay unchanged. */
 static int on_prefill(void *ctx, uint32_t done, uint32_t cached, double rate) {
   job *j = ctx;
+  const uint32_t total = j->prompt.n ? j->prompt.n : 1u;
+  const double pct = 100.0 * (double)done / (double)total;
+  const unsigned width = 20u;
+  unsigned fill = (unsigned)(pct * width / 100.0 + 0.5);
+  if (fill > width) fill = width;
+  char bar[32];
+  for (unsigned k = 0; k < width; k++) bar[k] = k < fill ? '#' : '.';
+  bar[width] = 0;
+  if (pct < 100.0) {
+    fprintf(stderr, "\r[%lu] prefill %5.1f%% |%s| %u/%u tok  %.0f t/s%s", j->rid, pct, bar, done, total, rate,
+            cached ? " (cached)" : "");
+    fflush(stderr);
+  }
   if (!j->dead) {
     sbuf b = {0};
     sse_begin(&b, j);
-    sb_printf(&b, ",\"choices\":[],\"prefill\":{\"processed\":%u,\"total\":%u,\"cached\":%u,\"tokens_per_second\":%.1f}}\n\n",
-              done, j->prompt.n, cached, rate);
+    sb_printf(&b, ",\"choices\":[],\"prefill\":{\"processed\":%u,\"total\":%u,\"cached\":%u,\"tokens_per_second\":%.1f,\"percent\":%.1f}}\n\n",
+              done, total, cached, rate, pct);
     sse_send(j, &b);
   }
   if (j->dead) j->finish = 2;
@@ -1222,15 +1237,16 @@ static void run_job(job *j) {
   static const char *const ckn[] = {" with the last prompt", " with the last answer", " from where a prompt changed", " from a checkpoint",
                                     " from the disk cache", " from where a prompt is likely to change", " from an agent prefix"};
   const double prefill = st.prefill_ms > 0 ? (st.n_prompt - st.cached) * 1000.0 / st.prefill_ms : 0.0;
-  fprintf(stderr, "[%lu] prompt %u tokens (%u cached%s, %.0f ms; %u in common, %u checkpoints), prefill %.0f tokens/s, "
-                  "output %u tokens in %.2f s (%.1f tokens/s)", j->rid, st.n_prompt,
-          st.cached, st.cache_hit >= 0 && st.cache_hit <= GEN_CK_PREFIX ? ckn[st.cache_hit] : "", st.prefill_ms,
-          st.common, st.n_ck, prefill, n_gen, gs, gs > 0 ? n_gen / gs : 0.0);
-  if (st.steps) fprintf(stderr, ", mtp %.2f tokens per step", (double)st.n_out / st.steps);
-  if (st.dry_hits) fprintf(stderr, ", loop penalty on %u candidates", st.dry_hits);
-  if (st.reasoning_limited) fprintf(stderr, ", closed reasoning at %u tokens", j->gp.reasoning_budget);
-  if (n_calls) fprintf(stderr, ", %d tool calls", n_calls);
-  fprintf(stderr, ", %s\n", j->finish == 2 ? "client gone" : fin);
+  fprintf(stderr, "\r[%lu] prefill 100%% |####################| %u/%u tok  %.0f t/s  (%.0f ms)\n", j->rid, st.n_prompt, st.n_prompt,
+          prefill, st.prefill_ms);
+  if (st.cached) fprintf(stderr, "[%lu] cache: %u/%u cached%s, %u in common, %u checkpoints\n", j->rid, st.cached, st.n_prompt,
+          st.cache_hit >= 0 && st.cache_hit <= GEN_CK_PREFIX ? ckn[st.cache_hit] : "", st.common, st.n_ck);
+  fprintf(stderr, "[%lu] decode: %u tok in %.2f s  %.1f t/s", j->rid, n_gen, gs, gs > 0 ? n_gen / gs : 0.0);
+  if (st.steps) fprintf(stderr, "  draft %.2f tok/step", (double)st.n_out / st.steps);
+  if (n_calls) fprintf(stderr, "  tools %d", n_calls);
+  if (st.dry_hits) fprintf(stderr, "  loop-penalty %u", st.dry_hits);
+  if (st.reasoning_limited) fprintf(stderr, "  reasoning-closed %u", j->gp.reasoning_budget);
+  fprintf(stderr, "  finish %s\n", j->finish == 2 ? "client-gone" : fin);
   if (j->finish != 2 && st.n_prompt) hit_note(&st);
 }
 
@@ -1305,8 +1321,21 @@ static void disk_kick(void) { /* the disk thread writes what was queued (also wh
 }
 
 /* ---- engine thread: load, then run the queue ---- */
+static void load_progress(const char *phase, double pct) {
+  snprintf(LOAD_PHASE, sizeof LOAD_PHASE, "%s", phase ? phase : "loading");
+  LOAD_BAR = pct < 0.0 ? 0.0 : pct > 100.0 ? 100.0 : pct;
+  const unsigned width = 20u;
+  unsigned fill = (unsigned)(LOAD_BAR * width / 100.0 + 0.5);
+  if (fill > width) fill = width;
+  char bar[32];
+  for (unsigned k = 0; k < width; k++) bar[k] = k < fill ? '#' : '.';
+  bar[width] = 0;
+  fprintf(stderr, "load %5.1f%% |%s| %s\n", LOAD_BAR, bar, LOAD_PHASE);
+  fflush(stderr);
+}
 static void *engine_main(void *arg) {
   (void)arg;
+  load_progress("loading GGUF", 1.0);
   const int gpu = !strcmp(O.backend, "gpu");
   gguf_open(&G, O.path);
   const char *se = getenv("IE_STREAM");
@@ -1317,6 +1346,7 @@ static void *engine_main(void *arg) {
     model_load_lora(&M, &G, &adapter);
     gguf_close(&adapter);
   } else model_load(&M, &G);
+  load_progress("weights loaded", 35.0);
   if (O.draft == DRAFT_AUTO) { /* no --draft: drafts if there is a head */
     O.draft = gpu && (O.mtp || gguf_has_mtp(&G) || O.dflash || O.dspark) ? MTP_DRAFT_DEFAULT : 0u;
     if (!O.draft && gpu) fprintf(stderr, "ie-serve: no MTP head in %s (--mtp FILE): no speculative decoding\n", O.path);
@@ -1358,6 +1388,7 @@ static void *engine_main(void *arg) {
     gguf_close(&Gds);
     model_make_ds_head(&M, &G);
   }
+  load_progress("assembling model", 55.0);
   char err[256];
   if (!(TK = tok_open(&M, &G, err, sizeof err))) ie_die("tokenizer: %s", err);
   THINK_END_ID = tok_find(TK, "</think>");
@@ -1453,11 +1484,14 @@ static void *engine_main(void *arg) {
   uint32_t gT = O.draft ? spec_verify_max() : 1u;
   if (O.draft + 1u > gT) gT = O.draft + 1u;
   if (chunk > gT) gT = chunk;
+  load_progress("building graph", 65.0);
   graph_build(&GR, &M, O.ctx, gT, O.draft > 0);
   graph_cap_logits(&GR); /* 16 rows of logits, not one per prompt chunk token */
   if (gpu) graph_cap_exp_gu(&GR, &M);
   plan_arena(&GR, 1);
+  load_progress("uploading weights", 75.0);
   B = gpu ? gpu_open(&M, &GR, O.hsaco) : cpu_open(&M, &GR);
+  load_progress("initializing KV cache", 92.0);
   gen_init(&GC, B, &M, &GR);
   if (O.mmproj) {
     if (INKLING2) {
@@ -1503,6 +1537,7 @@ static void *engine_main(void *arg) {
     if (STOP_IDS[i] >= 0) fprintf(stderr, " %lld", (long long)STOP_IDS[i]);
   fprintf(stderr, "%s\n", FLINT ? " (flint chat template)" : INKLING2 ? " (inkling2 chat template)" : "");
 
+  load_progress("warming up GPU", 97.0);
   if (gpu && !(getenv("IE_SERVE_WARMUP") && getenv("IE_SERVE_WARMUP")[0] == '0')) {
     const uint32_t wT = gT < 18u ? gT : 18u;
     if (wT >= 1u && O.ctx > wT + 2u) {
@@ -1519,6 +1554,7 @@ static void *engine_main(void *arg) {
   IS_READY = 1;
   pthread_cond_broadcast(&READY);
   pthread_mutex_unlock(&QM);
+  load_progress("ready", 100.0);
   /* IE_DISK_IDLE_S (default 10): the disk cache gets the checkpoints that are not in it yet when no request has come for
    * this long (and when a request leaves the cached conversation, or a full cache drops one: gen.h). 0: right after
    * each request */
@@ -2137,9 +2173,10 @@ static void handle_chat(int fd, const request *r) {
   if (j->gp.dry_mult > 0.0f && j->gp.temp > 0.0f)
     snprintf(dry, sizeof dry, ", loop penalty %g/%g/%u%s", j->gp.dry_mult, j->gp.dry_base, j->gp.dry_allowed,
              j->gp.dry_pause_open_plus_one ? " (paused in tool_call)" : "");
-  fprintf(stderr, "[%lu] queued: %u prompt tokens, max %u output tokens, %s%s, temp %g top_p %g top_k %u%s, %d before it\n", j->rid,
-          j->prompt.n, j->gp.max_new, j->stream ? "stream" : "no stream", j->tools ? ", tools" : "", j->gp.temp, j->gp.top_p,
+  fprintf(stderr, "[%lu] queued: %u prompt tok  max %u out  %s%s  temp %g top_p %g top_k %u%s  %d ahead\n", j->rid,
+          j->prompt.n, j->gp.max_new, j->stream ? "stream" : "no-stream", j->tools ? "  tools" : "", j->gp.temp, j->gp.top_p,
           j->gp.top_k, dry, waiting);
+  fflush(stderr);
   return; /* the engine thread writes the response and closes fd */
 bad:
   j->fd = -1;
@@ -2182,6 +2219,10 @@ static void *conn_main(void *arg) {
   } else if (!strcmp(p, "/health")) {
     const char *b = "{\"status\":\"ok\"}";
     http_reply(fd, 200, "application/json", b, strlen(b));
+  } else if (!strcmp(p, "/load-progress")) {
+    char lb[256];
+    snprintf(lb, sizeof lb, "{\"phase\":\"%s\",\"percent\":%.1f,\"ready\":%s}", LOAD_PHASE, LOAD_BAR, IS_READY ? "true" : "false");
+    http_reply(fd, 200, "application/json", lb, strlen(lb));
   } else if (O.api_key && (strncmp(r.auth, "Bearer ", 7) || !same_secret(r.auth + 7, O.api_key))) {
     http_error(fd, 401, "authentication_error", "missing or wrong API key (Authorization: Bearer KEY)");
   } else if (!is_v1 && !strcmp(p, "/") && getenv("IE_WEBUI")) {

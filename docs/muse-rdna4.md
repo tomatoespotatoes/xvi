@@ -58,6 +58,8 @@ The exact Q4_K embedding lookup avoids the 1.43 GB Q8_0 requantized copy and sav
 .\rafer-rdna4.exe --muse               # interactive chat page + API
 .\rafer-rdna4.exe --muse --nowebui     # server only
 .\rafer-rdna4.exe --muse --no-draft    # disable DFlash
+.\rafer-rdna4.exe --muse --show-console # show live console logs/progress bars (default hidden)
+.\rafer-rdna4.exe --muse --no-console   # force hidden console
 .\rafer-rdna4.exe --status             # active model, context, port, PID
 .\rafer-rdna4.exe --stop               # release VRAM
 ```
@@ -101,14 +103,14 @@ Measured on Windows 11, AMD RX 9070 XT 16 GiB, Ryzen 7 5700G, 32 GiB RAM, throug
 
 | Benchmark | Result |
 |---|---:|
-| Prefill, 3,846-token prompt at chunk 1024 | **1,752 t/s** (2.195 s) |
+| Prefill, 16,384-token prompt at chunk 1024 | **1,962 t/s** (8.35 s) |
 | Code decode, 256 tokens, temp 0, DFlash | **145.9-153.9 t/s** (latest warm **153.9**, `mtp 4.83-5.12`, default Meta INT4-Q4_K) | |
 | Prose decode, 256 tokens, temp 0, DFlash | **86.9 t/s** (range 84.5-86.9, `mtp 2.69-2.78`) |
 | Code decode, 256 tokens, no draft | **50.4 t/s** |
 | Prose decode, 256 tokens, no draft | **50.3 t/s** |
 | 256K Q8 recall | **266,198 tokens**, exact `LARCH-7815`; 882 t/s average prefill, 301.97 s prompt, 303.4 s wall |
 
-The code/prose prompts are the standard 256-token temperature-0 benchmark prompts (`code` = Python LRU cache, `prose` = ocean tides). Prefill is a 3,846-token text prompt at the launcher's chunk size 1024.
+The code/prose prompts are the standard 256-token temperature-0 benchmark prompts (`code` = Python LRU cache, `prose` = ocean tides). Prefill is a 16,384-token benchmark prompt at the launcher's chunk size 1024.
 
 ## Reproduce
 

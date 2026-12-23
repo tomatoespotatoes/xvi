@@ -15,15 +15,15 @@ models/
     qwen4-dflash2-q8_0.gguf
 ```
 
-The launcher default is **270,336 total tokens** with **Q8 KV** (full 256K window plus verification room), chunk 512, QSA sparse long-context attention, F16 vision projector and DFlash2 drafting. The 10.73 GiB IQ4_NL Engram/PLE table stays memory-mapped on the host. The server reports `892 arrays (12.42 GB)` and `VRAM free after loading: ~3,772 MB of 17096 MB` with the real launcher profile.
+The launcher default is **270,336 total tokens** with **Q8 KV** (full 256K window plus verification room), chunk 4096, QSA sparse long-context attention with top-128 (`IE_DSA_TOPK=128`), F16 vision projector and DFlash2 drafting. The 10.73 GiB IQ4_NL Engram/PLE table stays memory-mapped on the host. The server reports `892 arrays (12.42 GB)` and `VRAM free after loading: ~3,772 MB of 17096 MB` with the real launcher profile.
 
-The server enables `--draft 7` with `models\dflash2\qwen4-dflash2-q8_0.gguf`, uses the launcher env (`IE_DRAFT_VOCAB=65536`, `IE_DFLASH_HEAD=q8`, `IE_TREE_B=7`, `IE_TREE_VC=...`, `IE_TREE_TD=1.95`, `IE_QWEN4_KV_HOST=10`, `IE_QWEN4_KV_SPARSE_FROM=2048`, `IE_SLAB_MB=32`, `IE_DSA=1`) and leaves Saluki off for Qwen.
+The server enables `--draft 7` with `models\dflash2\qwen4-dflash2-q8_0.gguf`, uses the launcher env (`IE_DRAFT_VOCAB=65536`, `IE_DFLASH_HEAD=q8`, `IE_TREE_B=7`, `IE_TREE_VC=...`, `IE_TREE_TD=1.95`, `IE_QWEN4_KV_HOST=10`, `IE_QWEN4_KV_SPARSE_FROM=2048`, `IE_SLAB_MB=32`, `IE_DSA=1`, `IE_DSA_TOPK=128`) and leaves Saluki off for Qwen. Prompts up to 26,624 tokens stay resident in the VRAM staging slab (`IE_QWEN4_KV_HOT` path); longer prompts switch transparently to pinned-RAM KV with block staging, preserving full 256K Q8 recall.
 
 ## Launcher defaults and reasoning controls
 
 Qwen4 defaults through `rafer-rdna4.exe --qwen`:
 
-- `--ctx 270336 --chunk 512`
+- `--ctx 270336 --chunk 4096`
 - `--think-temp 0.6 --temp 0.7 --top-k 20 --top-p 0.95 --effort medium`
 - **`--reasoning-budget 16384`** — an open reasoning block is closed after 16,384 thinking tokens, then the model continues into the answer within the request's completion limit.
 - **`--dry-multiplier 1.05`** — dry-loop repetition penalty (base 1.75, allowed length 24) when sampling with temperature > 0.
@@ -51,20 +51,20 @@ With `chat_template_kwargs.enable_thinking=true` the API returns `reasoning_cont
 
 ## Latest measured performance
 
-Measured on Windows 11, AMD RX 9070 XT 16 GiB, Ryzen 7 5700G, 32 GiB RAM, through `rafer-rdna4.exe --qwen` at the defaults above (270,336 Q8 context, F16 mmproj, DFlash2 on, chunk 512):
+Measured on Windows 11, AMD RX 9070 XT 16 GiB, Ryzen 7 5700G, 32 GiB RAM, through `rafer-rdna4.exe --qwen` at the defaults above (270,336 Q8 context, F16 mmproj, DFlash2 on, chunk 4096, DSA top-128):
 
 | Benchmark | Result |
 |---|---:|
-| Prefill, 6,167-token review prompt (16 cached) | **3,649 t/s** (1.69 s) |
+| Prefill, 16,384-token prompt (chunk 4096, DSA top-128) | **5,692 t/s** (2.88 s) |
 | Code decode, 256 tokens, temp 0, DFlash | **147.1-258.2 t/s** (latest warm **258.2**, `mtp 6.10`) |
 | Prose decode, 256 tokens, temp 0, DFlash | **78.1-139.4 t/s** (latest warm **139.4**, `mtp 2.23`) |
 | Code decode, 256 tokens, no draft | **151.6 t/s** warm (cold 110.2) |
 | Prose decode, 256 tokens, no draft | **152.2 t/s** warm (cold 98.3) |
 | Short prompt prefill (39-64 tokens) | 281-335 t/s (includes request overhead) |
 | Thinking/reasoning check (`17*23`) | 101 tokens, 138.4 t/s, `mtp 5.67` |
-| 256K Q8 recall | **264,670 tokens**, exact `LARCH-7815`; 1,469 t/s prefill, 48.5 t/s decode, 180.4 s wall |
+| 256K Q8 recall | **264,670 tokens**, exact `LARCH-7815`; 4,576 t/s prefill, 78.0 t/s decode, 58.0 s wall |
 
-The code/prose prompts are the standard 256-token temperature-0 benchmark prompts from `scripts/bench_qwen4.py` (`code` = Python LRU cache, `prose` = ocean tides); `prefill` is its 6,167-token tokenizer-source review prompt. Warm runs are higher because the first request of a session includes GPU clock ramp-up; both ranges are reported. DFlash wins code strongly (258.2 vs 151.6 t/s); on prose its 2.23 mtp verification overhead is slightly slower than direct decode (139.4 vs 152.2 t/s), so `--no-draft` is the faster choice for prose-only workloads.
+The code/prose prompts are the standard 256-token temperature-0 benchmark prompts from `scripts/bench_qwen4.py` (`code` = Python LRU cache, `prose` = ocean tides); the prefill row is a 16,384-token benchmark prompt run at the launcher defaults (chunk 4096, `IE_DSA_TOPK=128`). Warm runs are higher because the first request of a session includes GPU clock ramp-up; both ranges are reported. DFlash wins code strongly (258.2 vs 151.6 t/s); on prose its 2.23 mtp verification overhead is slightly slower than direct decode (139.4 vs 152.2 t/s), so `--no-draft` is the faster choice for prose-only workloads.
 
 Direct kernel-path work retained in this build: batched embeddings, gfx12 HC upmix/RN fusion (`T >= 256`), Saluki raw GEMM kernels when enabled, raw IQ3_S handling for the 30 IQ3_S tensors, and exact Q4_K raw/Q8 paths for the MoE experts. The direct Qwen4 embedding and HC kernels keep token-for-token parity against the baseline greedy run.
 
@@ -77,7 +77,7 @@ Direct kernel-path work retained in this build: batched embeddings, gfx12 HC upm
 ## How memory is used
 
 - The GPU reads input embeddings in the original BF16 representation from pinned host memory. Expert projection kernels dispatch by GGUF type and batch size.
-- Ten full-attention layers keep the full Q8 history in about 2.7 GiB of pinned host RAM and stage active blocks on the GPU. Qwen's sparse index selects up to 512 complete blocks per query; the active speculative path is handled separately.
+- Ten full-attention layers keep the full Q8 history in about 2.7 GiB of pinned host RAM and stage active blocks on the GPU. Prompts up to 26,624 tokens stay in the VRAM-resident short-context KV staging slab first. Qwen's sparse index uses the optimized top-128 setting (`IE_DSA_TOPK=128`, 32 complete blocks per query) by default; the active speculative path is handled separately.
 - The server keeps recurrent-state checkpoints in memory so a follow-up that edits only the end of a long document can reuse the prefix. Restarting clears the cache.
 
 ## Reproduce

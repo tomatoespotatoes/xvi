@@ -390,7 +390,11 @@ int main(int argc, char **argv) {
   if (compare(out_ref, out_ref2, "REF run 1 vs run 2")) {
     printf("REF is not deterministic (atomics or a race decide some output bytes), so a byte comparison cannot judge "
            "this kernel\n");
-    return 4;
+    if (!force) return 4;
+    printf("--force: timing only\n");
+    free_out(out_ref2);
+    free_out(out_ref);
+    goto do_time;
   }
   free_out(out_ref2);
   int match = 1;
@@ -400,9 +404,9 @@ int main(int argc, char **argv) {
       match = 0;
     }
   printf("replay matches engine: %s\n", match ? "yes" : "NO (the capture or replay is not faithful)");
-  if (!match) return 3; /* wrong inputs: the kernel may read past the captured memory, so no candidate run or timing */
+  if (!match && !force) return 3; /* wrong inputs: the kernel may read past the captured memory, so no candidate run or timing */
 
-  if (fc) {
+  if (fc && !(!match)) {
     /* the candidate must match REF byte for byte (slack included: no write past the captured memory), give the
      * same bytes on a second run (no race), and leave the same state for a following launch (two launches back to
      * back without a restore: counters and partial buffers a kernel resets for the next launch) */
@@ -428,6 +432,7 @@ int main(int argc, char **argv) {
   }
   free_out(out_ref);
 
+do_time:
   CK(H.EventCreate(&e0));
   CK(H.EventCreate(&e1));
   double tr[100], tc[100];

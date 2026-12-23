@@ -10207,7 +10207,7 @@ static inline __attribute__((always_inline)) void dsa_step_h8_v2(
     const f32x4 d = q0 * k0 + q1 * k1;
     const float s = wave_sum_all((d[0] + d[1]) + (d[2] + d[3]));
     const float mn = __builtin_fmaxf(m[h], s);
-    const float a = ls[h] > 0.0f ? av_exp2f(m[h] - mn) : 0.0f;
+    const float a = av_exp2f(m[h] - mn);
     const float b = av_exp2f(s - mn);
     m[h] = mn;
     ls[h] = __builtin_fmaf(ls[h], a, b);
@@ -10327,27 +10327,20 @@ KERNEL ie_attn_dsa_tok_v2(const G float *q, const G kvt *kc, const G kvt *vc, co
     float L = 0.0f, od = 0.0f;
 #pragma unroll
     for (u32 x = 0; x < 8u; x++) {
-      const float wt = dsa_l[x] > 0.0f ? av_exp2f(dsa_m[x] - M) : 0.0f;
+      const float wt = av_exp2f(dsa_m[x] - M);
       L += dsa_l[x] * wt;
       od = __builtin_fmaf(dsa_q[x][t_id], wt, od);
     }
     const u32 gh = kh * 8u + h;
     if (nsplit == 1u) {
-      lbarrier();
-      dsa_q[0][t_id] = od / L;
-      lbarrier();
-      if (w == 0u) {
-        G float *ox = out ? (G float *)((G u8 *)out + (unsigned long)t_rel * os) + (unsigned long)gh * 256ul : (G float *)0;
-        G u8 *oqx = oq ? oq + (unsigned long)t_rel * oqs : oq;
-        const G float *gxh = gate ? (const G float *)((const G u8 *)gate + (unsigned long)t_rel * gs) + (unsigned long)gh * gstride : gate;
-#pragma unroll
-        for (u32 i = 0; i < 8u; i++) {
-          float o = dsa_q[0][32u * i + l];
-          if (gxh) o = o * sigmoidf(gxh[32u * i + l]);
-          if (ox) ox[32u * i + l] = o;
-          if (oqx) quant_wave(o, gh * 8u + i, oqx, n_head * 8u);
-        }
-      }
+      /* every thread holds its own dim t_id = 32 w + l: wave w holds block w of the head */
+      float o = od / L;
+      G float *ox = out ? (G float *)((G u8 *)out + (unsigned long)t_rel * os) + (unsigned long)gh * 256ul : (G float *)0;
+      G u8 *oqx = oq ? oq + (unsigned long)t_rel * oqs : oq;
+      const G float *gxh = gate ? (const G float *)((const G u8 *)gate + (unsigned long)t_rel * gs) + (unsigned long)gh * gstride : gate;
+      if (gxh) o = o * sigmoidf(gxh[t_id]);
+      if (ox) ox[t_id] = o;
+      if (oqx) quant_wave(o, gh * 8u + w, oqx, n_head * 8u);
     } else {
       G float *pp = part + (((unsigned long)t_rel * n_head + gh) * nsplit + sg) * AL_PSZ;
       pp[4u + t_id] = od;

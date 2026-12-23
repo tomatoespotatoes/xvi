@@ -167,13 +167,13 @@ until "$CC_WIN" $HOST_CFLAGS -o "$B/ie-serve.exe" $SERVE_SRC -lm -lws2_32 -lpthr
   sleep 5
 done
 
-# rafer-rdna4.exe: native Windows launcher for Qwen4 35B A3B and Muse Glimmer 1.5
-echo "== $B/rafer-rdna4.exe"
-"$CC_WIN" $HOST_CFLAGS -o "$B/rafer-rdna4.exe" src/rafer.c -lws2_32 -lshell32 -lbcrypt -static || {
-  echo "build-win.sh: rafer-rdna4.exe failed" >&2
+# xvi.exe: native Windows launcher for Qwen4 35B A3B and Muse Glimmer 1.5
+echo "== $B/xvi.exe"
+"$CC_WIN" $HOST_CFLAGS -o "$B/xvi.exe" src/xvi.c -lws2_32 -lshell32 -lbcrypt -static || {
+  echo "build-win.sh: xvi.exe failed" >&2
   exit 1
 }
-cp -f "$B/rafer-rdna4.exe" "$ROOT/../rafer-rdna4.exe"
+cp -f "$B/xvi.exe" "$ROOT/../xvi.exe"
 
 # ie-lab: the model resident for weight-editing experiments (src/lab.c); stop a running one to rebuild
 echo "== $B/ie-lab.exe"

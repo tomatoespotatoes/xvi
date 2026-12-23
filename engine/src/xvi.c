@@ -1,6 +1,6 @@
-/* rafer.c -- native Windows launcher for the two RX 9070 / 9070 XT models.
+/* xvi.c -- native Windows launcher for the two RX 9070 / 9070 XT models.
  *
- * Builds to rafer-rdna4.exe next to the repository / release root.  No
+ * Builds to xvi.exe next to the repository / release root.  No
  * PowerShell or Python is involved at run time: it resolves the model files,
  * prepares the ROCm user-space environment, launches ie-serve.exe hidden and
  * detached with logs in logs/, waits for /v1/models, and opens the web UI.
@@ -28,7 +28,7 @@
 #define BCRYPT_SHA256_ALGORITHM L"SHA256"
 #endif
 
-#define RAFER_VERSION "1.0.0"
+#define XVI_VERSION "1.0.0"
 #define DEFAULT_PORT 8090
 #define DEFAULT_CTX 270336
 #define QWEN_CHUNK 4096
@@ -190,9 +190,9 @@ static int parse_int(const wchar_t *s, int *out) {
 }
 
 static void print_usage(void) {
-  puts("rafer-rdna4 " RAFER_VERSION "  -  Qwen4 35B A3B / Muse Glimmer 1.5 on RX 9070 / 9070 XT (16 GiB)");
+  puts("xvi " XVI_VERSION "  -  Qwen4 35B A3B / Muse Glimmer 1.5 on RX 9070 / 9070 XT (16 GiB)");
   puts("");
-  puts("Usage: rafer-rdna4.exe [--qwen | --muse] [options]");
+  puts("Usage: xvi.exe [--qwen | --muse] [options]");
   puts("");
   puts("  --qwen, --muse       Select the model. If neither is given, asks interactively.");
   puts("  --nowebui            Do not open the browser automatically (server UI still available).");
@@ -213,7 +213,7 @@ static void print_usage(void) {
   puts("Always uses Q8 KV, 270,336-token context by default, and auto-loads the matching mmproj.");
   puts("Qwen4 launcher defaults: reasoning cap 16,384 tokens and loop penalty 1.05");
   puts("(override with --reasoning-budget N and --dry-multiplier M).");
-  puts("Vision and tool calling work on both models. Logs: logs\\rafer-<port>.log");
+  puts("Vision and tool calling work on both models. Logs: logs\\xvi-<port>.log");
 }
 
 static void print_state_status(const server_state *st, const char *http_body, DWORD pid) {
@@ -240,11 +240,11 @@ static void print_state_status(const server_state *st, const char *http_body, DW
   if (!ctx && st && st->valid) ctx = (unsigned)st->ctx;
   if (!chunk && st && st->valid) chunk = (unsigned)st->chunk;
   if (!draft && st && st->valid) draft = st->draft ? 7 : 0;
-  if (!id[0]) { puts("rafer-rdna4 is not running on this port."); return; }
+  if (!id[0]) { puts("xvi is not running on this port."); return; }
   char label[96];
   if (strstr(id, "qwen")) snprintf(label, sizeof label, "qwen4-35b-a3b");
   else snprintf(label, sizeof label, "muse-glimmer-1.5-30b");
-  printf("rafer-rdna4  %s  |  %u context  |  ", label, ctx);
+  printf("xvi  %s  |  %u context  |  ", label, ctx);
   if (draft) printf("DFlash2 (%u)\n", draft); else puts("direct decode");
   printf("Chat  http://127.0.0.1:%d/    API  http://127.0.0.1:%d/v1", g_opt.port, g_opt.port);
   if (pid) printf("    PID %lu", (unsigned long)pid);
@@ -338,7 +338,7 @@ static int resolve_root(const wchar_t *exe_path) {
 
 static void state_path(int port, wchar_t *out, size_t cap) {
   wchar_t name[64];
-  _snwprintf(name, 64, L"rafer-%d.state", port);
+  _snwprintf(name, 64, L"xvi-%d.state", port);
   wjoin(out, cap, g_logs, name);
 }
 
@@ -463,7 +463,7 @@ static int read_load_progress(const wchar_t *path, char *phase, size_t cap, doub
 
 static void print_log_tail(int port, int lines) {
   wchar_t name[64], path[MAX_PATHW];
-  _snwprintf(name, 64, L"rafer-%d.log", port);
+  _snwprintf(name, 64, L"xvi-%d.log", port);
   wjoin(path, MAX_PATHW, g_logs, name);
   HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
   if (h == INVALID_HANDLE_VALUE) return;
@@ -790,12 +790,12 @@ static void setup_rocm_env(void) {
     env_default(L"HIP_PATH", core);
     wchar_t hipdll[MAX_PATHW];
     wjoin(hipdll, MAX_PATHW, core, L"amdhip64_7.dll");
-    if (!is_file(hipdll)) fprintf(stderr, "rafer-rdna4: warning: %ls missing; install ROCm or use a release bundle.\n", hipdll);
+    if (!is_file(hipdll)) fprintf(stderr, "xvi: warning: %ls missing; install ROCm or use a release bundle.\n", hipdll);
   } else {
     wchar_t hipdll[MAX_PATHW];
     wjoin(hipdll, MAX_PATHW, core, L"amdhip64_7.dll");
     if (!is_file(hipdll)) {
-      fprintf(stderr, "rafer-rdna4: missing ROCm HIP runtime at %ls\n", core);
+      fprintf(stderr, "xvi: missing ROCm HIP runtime at %ls\n", core);
       fprintf(stderr, "  Install ROCm wheels (rocm-sdk-core rocm-sdk-libraries rocm-sdk-device-gfx1201) into .rocm-venv or use the release bundle.\n");
       exit(1);
     }
@@ -969,27 +969,27 @@ static int parse_args(int argc, wchar_t **argv) {
         const wchar_t *v = argv[++i];
         if (!_wcsicmp(v, L"off") || !wcscmp(v, L"0")) g_opt.draft = 0;
         else if (!_wcsicmp(v, L"on") || !wcscmp(v, L"1")) g_opt.draft = 1;
-        else { fprintf(stderr, "rafer-rdna4: --draft expects on/off\n"); return 0; }
+        else { fprintf(stderr, "xvi: --draft expects on/off\n"); return 0; }
       } else g_opt.draft = 1;
     }
     else if (!wcsncmp(a, L"--draft=", 8)) {
       const wchar_t *v = a + 8;
       if (!_wcsicmp(v, L"off") || !wcscmp(v, L"0")) g_opt.draft = 0;
       else if (!_wcsicmp(v, L"on") || !wcscmp(v, L"1")) g_opt.draft = 1;
-      else { fprintf(stderr, "rafer-rdna4: --draft expects on/off\n"); return 0; }
+      else { fprintf(stderr, "xvi: --draft expects on/off\n"); return 0; }
     }
     else if (!wcscmp(a, L"--port") || !wcscmp(a, L"-Port")) {
-      if (i + 1 >= argc || !parse_int(argv[++i], &g_opt.port) || g_opt.port < 1 || g_opt.port > 65535) { fprintf(stderr, "rafer-rdna4: invalid --port\n"); return 0; }
+      if (i + 1 >= argc || !parse_int(argv[++i], &g_opt.port) || g_opt.port < 1 || g_opt.port > 65535) { fprintf(stderr, "xvi: invalid --port\n"); return 0; }
     } else if (!wcsncmp(a, L"--port=", 7)) {
-      if (!parse_int(a + 7, &g_opt.port) || g_opt.port < 1 || g_opt.port > 65535) { fprintf(stderr, "rafer-rdna4: invalid --port\n"); return 0; }
+      if (!parse_int(a + 7, &g_opt.port) || g_opt.port < 1 || g_opt.port > 65535) { fprintf(stderr, "xvi: invalid --port\n"); return 0; }
     } else if (!wcscmp(a, L"--ctx") || !wcscmp(a, L"-Ctx")) {
-      if (i + 1 >= argc || !parse_int(argv[++i], &g_opt.ctx) || g_opt.ctx < 64) { fprintf(stderr, "rafer-rdna4: invalid --ctx\n"); return 0; }
+      if (i + 1 >= argc || !parse_int(argv[++i], &g_opt.ctx) || g_opt.ctx < 64) { fprintf(stderr, "xvi: invalid --ctx\n"); return 0; }
     } else if (!wcsncmp(a, L"--ctx=", 6)) {
-      if (!parse_int(a + 6, &g_opt.ctx) || g_opt.ctx < 64) { fprintf(stderr, "rafer-rdna4: invalid --ctx\n"); return 0; }
+      if (!parse_int(a + 6, &g_opt.ctx) || g_opt.ctx < 64) { fprintf(stderr, "xvi: invalid --ctx\n"); return 0; }
     } else if (!wcscmp(a, L"--chunk") || !wcscmp(a, L"-Chunk")) {
-      if (i + 1 >= argc || !parse_int(argv[++i], &g_opt.chunk) || g_opt.chunk < 1 || g_opt.chunk > 4096) { fprintf(stderr, "rafer-rdna4: invalid --chunk\n"); return 0; }
+      if (i + 1 >= argc || !parse_int(argv[++i], &g_opt.chunk) || g_opt.chunk < 1 || g_opt.chunk > 4096) { fprintf(stderr, "xvi: invalid --chunk\n"); return 0; }
     } else if (!wcsncmp(a, L"--chunk=", 8)) {
-      if (!parse_int(a + 8, &g_opt.chunk) || g_opt.chunk < 1 || g_opt.chunk > 4096) { fprintf(stderr, "rafer-rdna4: invalid --chunk\n"); return 0; }
+      if (!parse_int(a + 8, &g_opt.chunk) || g_opt.chunk < 1 || g_opt.chunk > 4096) { fprintf(stderr, "xvi: invalid --chunk\n"); return 0; }
     } else if (!wcscmp(a, L"--restart") || !wcscmp(a, L"-Restart")) g_opt.restart = 1;
     else if (!wcscmp(a, L"--dry-run") || !wcscmp(a, L"-DryRun")) g_opt.dry_run = 1;
     else if (!wcscmp(a, L"--status") || !wcscmp(a, L"-status")) g_opt.action = 1;
@@ -1002,7 +1002,7 @@ static int parse_args(int argc, wchar_t **argv) {
     } else if (!wcsncmp(a, L"--", 2) || a[0] == L'-') {
       if (g_opt.nextra < 128) g_opt.extra[g_opt.nextra++] = argv[i];
     } else {
-      fprintf(stderr, "rafer-rdna4: unknown argument '%ls' (try --help)\n", a);
+      fprintf(stderr, "xvi: unknown argument '%ls' (try --help)\n", a);
       return 0;
     }
   }
@@ -1025,21 +1025,21 @@ static void print_server_command(int model, wchar_t *weights, wchar_t *drafter, 
 int main(void) {
   SetConsoleOutputCP(CP_UTF8);
   WSADATA wsa;
-  if (WSAStartup(MAKEWORD(2, 2), &wsa)) { fprintf(stderr, "rafer-rdna4: WSAStartup failed\n"); return 1; }
+  if (WSAStartup(MAKEWORD(2, 2), &wsa)) { fprintf(stderr, "xvi: WSAStartup failed\n"); return 1; }
   int argc = 0;
   wchar_t **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-  if (!argv) { fprintf(stderr, "rafer-rdna4: CommandLineToArgvW failed\n"); return 1; }
+  if (!argv) { fprintf(stderr, "xvi: CommandLineToArgvW failed\n"); return 1; }
   if (!parse_args(argc, argv)) { LocalFree(argv); return 2; }
   wchar_t exe[MAX_PATHW];
   DWORD elen = GetModuleFileNameW(NULL, exe, MAX_PATHW);
   if (!elen || elen >= MAX_PATHW || !resolve_root(exe)) {
-    fprintf(stderr, "rafer-rdna4: cannot locate engine\\build\\ie-serve.exe next to the executable.\n");
-    fprintf(stderr, "Put rafer-rdna4.exe in the release or repository root next to engine\\ and models\\.\n");
+    fprintf(stderr, "xvi: cannot locate engine\\build\\ie-serve.exe next to the executable.\n");
+    fprintf(stderr, "Put xvi.exe in the release or repository root next to engine\\ and models\\.\n");
     LocalFree(argv);
     return 1;
   }
   if (g_opt.action == 3) { print_usage(); LocalFree(argv); WSACleanup(); return 0; }
-  if (g_opt.action == 4) { printf("rafer-rdna4 %s\n", RAFER_VERSION); LocalFree(argv); WSACleanup(); return 0; }
+  if (g_opt.action == 4) { printf("xvi %s\n", XVI_VERSION); LocalFree(argv); WSACleanup(); return 0; }
   if (g_opt.action == 5) { do_fetch(); LocalFree(argv); WSACleanup(); return 0; }
 
   if (g_opt.action == 2) { /* stop */
@@ -1048,7 +1048,7 @@ int main(void) {
       stop_pid(st.pid, st.model, 1);
       clear_state(g_opt.port);
     } else {
-      printf("No rafer-rdna4 server on port %d.\n", g_opt.port);
+      printf("No xvi server on port %d.\n", g_opt.port);
     }
     LocalFree(argv);
     WSACleanup();
@@ -1064,7 +1064,7 @@ int main(void) {
     } else if (running) {
       print_state_status(&st, NULL, st.pid);
     } else {
-      printf("rafer-rdna4 is not running on port %d.\n", g_opt.port);
+      printf("xvi is not running on port %d.\n", g_opt.port);
     }
     LocalFree(argv);
     WSACleanup();
@@ -1085,36 +1085,36 @@ int main(void) {
     wjoin(second, MAX_PATHW, g_models, L"Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00002-of-00002.gguf");
     wjoin(drafter, MAX_PATHW, g_models, L"dflash2\\qwen4-dflash2-q8_0.gguf");
     wjoin(mmproj, MAX_PATHW, g_models, L"mmproj-Qwen4-35B-A3B-F16.gguf");
-    if (!is_file(weights)) { fprintf(stderr, "rafer-rdna4: missing %ls\n", weights); LocalFree(argv); WSACleanup(); return 1; }
-    if (!is_file(second)) { fprintf(stderr, "rafer-rdna4: missing matching Engram shard %ls\n", second); LocalFree(argv); WSACleanup(); return 1; }
+    if (!is_file(weights)) { fprintf(stderr, "xvi: missing %ls\n", weights); LocalFree(argv); WSACleanup(); return 1; }
+    if (!is_file(second)) { fprintf(stderr, "xvi: missing matching Engram shard %ls\n", second); LocalFree(argv); WSACleanup(); return 1; }
   } else {
     wjoin(weights, MAX_PATHW, g_models, L"Muse-Glimmer-1.5-30B-IQ3_XXS.gguf");
     wjoin(drafter, MAX_PATHW, g_models, L"dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf");
     wjoin(mmproj, MAX_PATHW, g_models, L"mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf");
-    if (!is_file(weights)) { fprintf(stderr, "rafer-rdna4: missing %ls (run rafer-rdna4.exe --fetch)\n", weights); LocalFree(argv); WSACleanup(); return 1; }
+    if (!is_file(weights)) { fprintf(stderr, "xvi: missing %ls (run xvi.exe --fetch)\n", weights); LocalFree(argv); WSACleanup(); return 1; }
   }
-  if (!is_file(g_serve) || !is_file(g_hsaco)) { fprintf(stderr, "rafer-rdna4: missing %ls or %ls\n", g_serve, g_hsaco); LocalFree(argv); WSACleanup(); return 1; }
+  if (!is_file(g_serve) || !is_file(g_hsaco)) { fprintf(stderr, "xvi: missing %ls or %ls\n", g_serve, g_hsaco); LocalFree(argv); WSACleanup(); return 1; }
   if (is_file(mmproj)) have_mmproj = 1; else mmproj[0] = 0;
   int has_draft = is_file(drafter);
   int use_draft;
   if (g_opt.draft == 0) use_draft = 0;
   else if (g_opt.draft == 1) {
-    if (!has_draft) { fprintf(stderr, "rafer-rdna4: missing drafter %ls\n", drafter); LocalFree(argv); WSACleanup(); return 1; }
+    if (!has_draft) { fprintf(stderr, "xvi: missing drafter %ls\n", drafter); LocalFree(argv); WSACleanup(); return 1; }
     use_draft = 1;
   } else {
     use_draft = has_draft;
   }
   int chunk = g_opt.chunk ? g_opt.chunk : (g_opt.model == 0 ? QWEN_CHUNK : MUSE_CHUNK);
   if (g_opt.chunk) { /* validate */ }
-  if (use_draft && chunk < 16) { fprintf(stderr, "rafer-rdna4: DFlash needs --chunk 16 or larger\n"); LocalFree(argv); WSACleanup(); return 1; }
+  if (use_draft && chunk < 16) { fprintf(stderr, "xvi: DFlash needs --chunk 16 or larger\n"); LocalFree(argv); WSACleanup(); return 1; }
   if (!use_draft && !has_draft && g_opt.draft < 0) {
-    fprintf(stderr, "rafer-rdna4: warning: drafter %ls not found; running direct decode.\n", drafter);
+    fprintf(stderr, "xvi: warning: drafter %ls not found; running direct decode.\n", drafter);
   }
   apply_model_env(g_opt.model, use_draft, have_mmproj);
   wchar_t stdout_path[MAX_PATHW], stderr_path[MAX_PATHW], name[64];
-  _snwprintf(name, 64, L"rafer-%d.out", g_opt.port);
+  _snwprintf(name, 64, L"xvi-%d.out", g_opt.port);
   wjoin(stdout_path, MAX_PATHW, g_logs, name);
-  _snwprintf(name, 64, L"rafer-%d.log", g_opt.port);
+  _snwprintf(name, 64, L"xvi-%d.log", g_opt.port);
   wjoin(stderr_path, MAX_PATHW, g_logs, name);
 
   if (g_opt.dry_run) {
@@ -1153,7 +1153,7 @@ int main(void) {
     char tmp[256];
     int code = 0;
     if (http_get(g_opt.port, "/v1/models", tmp, sizeof tmp, &code)) {
-      fprintf(stderr, "rafer-rdna4: port %d is already in use by another service. Choose another --port.\n", g_opt.port);
+      fprintf(stderr, "xvi: port %d is already in use by another service. Choose another --port.\n", g_opt.port);
       LocalFree(argv);
       WSACleanup();
       return 1;
@@ -1175,7 +1175,7 @@ int main(void) {
   HANDLE hout = CreateFileW(stdout_path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
   HANDLE herr = CreateFileW(stderr_path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
   if (hin == INVALID_HANDLE_VALUE || hout == INVALID_HANDLE_VALUE || herr == INVALID_HANDLE_VALUE) {
-    fprintf(stderr, "rafer-rdna4: cannot create log or NUL handles under %ls\n", g_logs);
+    fprintf(stderr, "xvi: cannot create log or NUL handles under %ls\n", g_logs);
     if (hin != INVALID_HANDLE_VALUE) CloseHandle(hin);
     if (hout != INVALID_HANDLE_VALUE) CloseHandle(hout);
     if (herr != INVALID_HANDLE_VALUE) CloseHandle(herr);
@@ -1215,7 +1215,7 @@ int main(void) {
   CloseHandle(herr);
   free(cmd.p);
   if (!ok) {
-    fprintf(stderr, "rafer-rdna4: CreateProcessW failed (error %lu). Check %ls\n", (unsigned long)GetLastError(), g_serve);
+    fprintf(stderr, "xvi: CreateProcessW failed (error %lu). Check %ls\n", (unsigned long)GetLastError(), g_serve);
     LocalFree(argv);
     WSACleanup();
     return 1;
@@ -1277,7 +1277,7 @@ int main(void) {
     }
     CloseHandle(pi.hProcess);
     clear_state(g_opt.port);
-    fprintf(stderr, "rafer-rdna4: server did not become ready. Last log lines (%ls):\n", stderr_path);
+    fprintf(stderr, "xvi: server did not become ready. Last log lines (%ls):\n", stderr_path);
     print_log_tail(g_opt.port, 18);
     LocalFree(argv);
     WSACleanup();

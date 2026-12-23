@@ -2,9 +2,9 @@
 
 `ie-serve` turns the engine into an HTTP server. Chat front ends (for example Open WebUI) can connect to it directly.
 
-## rafer-rdna4 on Windows
+## xvi on Windows
 
-From the repository root, `.\rafer-rdna4.exe --muse` or `.\rafer-rdna4.exe --qwen` starts the server on loopback. Without `--qwen` or `--muse`, the native executable asks which model to load. Add `--nowebui` to skip opening the browser automatically; the server still serves the local page. The default profile is a 270,336-token Q8 context with the matching vision `mmproj` and DFlash enabled automatically when its drafter is present (`--no-draft` disables it). Only RX 9070 / RX 9070 XT 16 GiB cards are supported. The launcher sets `IE_WEBUI` to the absolute path of `engine/web/index.html`. When set, `GET /` serves that single local file. The UI uses the same origin for all requests and requires no second process. `GET /v1/models` also reports `context_length`, `chunk_size` and `draft_tokens`.
+From the repository root, `.\xvi.exe --muse` or `.\xvi.exe --qwen` starts the server on loopback. Without `--qwen` or `--muse`, the native executable asks which model to load. Add `--nowebui` to skip opening the browser automatically; the server still serves the local page. The default profile is a 270,336-token Q8 context with the matching vision `mmproj` and DFlash enabled automatically when its drafter is present (`--no-draft` disables it). Only RX 9070 / RX 9070 XT 16 GiB cards are supported. The launcher sets `IE_WEBUI` to the absolute path of `engine/web/index.html`. When set, `GET /` serves that single local file. The UI uses the same origin for all requests and requires no second process. `GET /v1/models` also reports `context_length`, `chunk_size` and `draft_tokens`.
 
 Muse uses the chat template in its model file (system, user, assistant, tool and images). Its default is a direct answer. Set `chat_template_kwargs.enable_thinking` to true with `reasoning_effort` set to `low`, `medium` or `high` to enable reasoning. The API separates `reasoning_content` and `content`. The chat page shows a thinking indicator and displays the answer. Muse accepts image inputs (`image_url` content parts and browser image attachments) when `models\mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` is loaded; Qwen4 uses `models\mmproj-Qwen4-35B-A3B-F16.gguf` the same way. Both models support OpenAI-style `tools` and return `tool_calls` (Muse uses the template's ATEM `<atem:function_calls>` recipient format internally and converts to standard `tool_calls` for the API). For either profile, streaming clients can opt into completed prefill counts and interval rates with `stream_options.include_progress` set to true. The resulting chunks have an empty `choices` array and a `prefill` object. See the [Muse guide](../docs/muse-rdna4.md) and [Qwen4 guide](../docs/qwen4-rdna4.md) for examples and memory settings.
 
@@ -33,14 +33,14 @@ Both build `ie-serve`, `ie-run` and every code object in `build/`: `ie_kernels.h
 
 ## 2. Start
 
-On Windows, the supported launchers are `rafer-rdna4.exe` and the two parent-folder bats:
+On Windows, the supported launchers are `xvi.exe` and the two parent-folder bats:
 
 ```
-Launch-Qwen4.bat          # rafer-rdna4.exe --qwen %*  (Qwen4-35B-A3B, mmproj, DFlash2)
-Launch-Glimmer-1.5.bat    # rafer-rdna4.exe --muse %*  (Muse Glimmer 1.5 30B, mmproj, DFlash2)
+Launch-Qwen4.bat          # xvi.exe --qwen %*  (Qwen4-35B-A3B, mmproj, DFlash2)
+Launch-Glimmer-1.5.bat    # xvi.exe --muse %*  (Muse Glimmer 1.5 30B, mmproj, DFlash2)
 ```
 
-From the repository root, `.\rafer-rdna4.exe --qwen` and `.\rafer-rdna4.exe --muse` switch the shared background server between the two supported models. Qwen4's [long-context profile](../docs/qwen4-rdna4.md) enables a 270,336-token context, Q8 KV, sparse attention, DFlash2 when its drafter exists, a 16,384-token reasoning cap and a 1.05 dry-loop penalty. Muse's [profile](../docs/muse-rdna4.md) uses the Magnitude Dev IQ3_XXS target (uniform IQ3_XXS trunk, Q4_K exact embedding lookup, raw IQ3_XXS/Saluki kernels, fused Muse attention/norm graph, Q8 KV, preallocated 270,336-position KV) and the official Meta INT4-Q4_K DFlash2 drafter with Q8 vision mmproj. Use `--no-draft` for ordinary decoding, `--nowebui` to skip the browser, or `--dry-run` to inspect the command. `rafer-rdna4.cmd` is only a thin compatibility shim.
+From the repository root, `.\xvi.exe --qwen` and `.\xvi.exe --muse` switch the shared background server between the two supported models. Qwen4's [long-context profile](../docs/qwen4-rdna4.md) enables a 270,336-token context, Q8 KV, sparse attention, DFlash2 when its drafter exists, a 16,384-token reasoning cap and a 1.05 dry-loop penalty. Muse's [profile](../docs/muse-rdna4.md) uses the Magnitude Dev IQ3_XXS target (uniform IQ3_XXS trunk, Q4_K exact embedding lookup, raw IQ3_XXS/Saluki kernels, fused Muse attention/norm graph, Q8 KV, preallocated 270,336-position KV) and the official Meta INT4-Q4_K DFlash2 drafter with Q8 vision mmproj. Use `--no-draft` for ordinary decoding, `--nowebui` to skip the browser, or `--dry-run` to inspect the command. `xvi.cmd` is only a thin compatibility shim.
 
 Any model can also be started directly. This example runs Qwen4 with its mmproj and DFlash2 drafter on a 16 GB card:
 
@@ -134,7 +134,7 @@ Term: a **tool call** is when the model does not answer directly but asks the cl
 5. The assistant `tool_calls` in the history (`arguments` is a JSON string) and the results with the `tool` role are written back into the prompt according to the template. Muse renders assistant calls as `to=<name>` ATEM messages and tool results as `<|start|>tool <name>...<tool_output name="name">...</tool_output>` messages.
 6. If a call block is incomplete (for example `max_tokens` was reached), the server does not emit `tool_calls` and returns the text normally.
 
-Both Qwen4 and Muse Glimmer 1.5 support OpenAI-style tool calling. `python scripts/check_rafer.py --port PORT` exercises the tool path on either loaded model.
+Both Qwen4 and Muse Glimmer 1.5 support OpenAI-style tool calling. `python scripts/check_xvi.py --port PORT` exercises the tool path on either loaded model.
 
 To use tools in Open WebUI: Admin Panel → Settings → Models → edit the Qwen4 or Muse model → Advanced Params → set Function Calling to "Native".
 
@@ -247,7 +247,7 @@ Note: on first start Open WebUI downloads a text embedding model; if the downloa
 
 ## 4b. Connecting omp (the oh-my-pi coding assistant)
 
-1. You edit `~/.omp/agent/models.yml` and add the provider below. `baseUrl` is the server's address (`http://127.0.0.1:8090/v1` with the launchers) and `id` is the server's `--name` (`qwen4-35b-a3b` for `.\rafer-rdna4.exe --qwen`, `muse-glimmer-1.5-30b-uncensored` for `.\rafer-rdna4.exe --muse`).
+1. You edit `~/.omp/agent/models.yml` and add the provider below. `baseUrl` is the server's address (`http://127.0.0.1:8090/v1` with the launchers) and `id` is the server's `--name` (`qwen4-35b-a3b` for `.\xvi.exe --qwen`, `muse-glimmer-1.5-30b-uncensored` for `.\xvi.exe --muse`).
 2. You run `omp --model local/qwen4-35b-a3b`, or pick it in omp with `/model`.
 
 ```yaml
@@ -293,7 +293,7 @@ Set `contextWindow` to the server's `--ctx`. For a server on another machine, pu
 3. You run `sudo systemctl daemon-reload && sudo systemctl enable --now ie-serve`.
 4. You read the log with `journalctl -u ie-serve -f`.
 
-Each request has clean log lines: a `queued` line with prompt/output limits and sampling settings, a live single-line prefill % bar while processing, then final `prefill` and `decode` summary lines with token counts, speed and MTP tokens per step. The server console is hidden by default when started through `rafer-rdna4.exe`; `--show-console` (or the `-showcmd` bat variants) displays it, and the launcher also shows a live loading % bar from the server's load progress log.
+Each request has clean log lines: a `queued` line with prompt/output limits and sampling settings, a live single-line prefill % bar while processing, then final `prefill` and `decode` summary lines with token counts, speed and MTP tokens per step. The server console is hidden by default when started through `xvi.exe`; `--show-console` (or the `-showcmd` bat variants) displays it, and the launcher also shows a live loading % bar from the server's load progress log.
 
 ## 6. Check results on the GPU (2026-10-08)
 

@@ -1,3 +1,3 @@
 @echo off
-"%~dp0rafer-rdna4.exe" %*
+"%~dp0xvi.exe" %*
 exit /b %ERRORLEVEL%

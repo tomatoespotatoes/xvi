@@ -1,4 +1,4 @@
 @echo off
 setlocal
-"%~dp0rafer-rdna4.exe" --qwen %*
+"%~dp0xvi.exe" --qwen %*
 exit /b %ERRORLEVEL%

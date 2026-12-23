@@ -1,6 +1,6 @@
-# Muse Glimmer 1.5 30B on rafer-rdna4
+# Muse Glimmer 1.5 30B on xvi
 
-Run `.\rafer-rdna4.exe --muse` (or `.\rafer-rdna4.exe` and pick `2`) to start the managed local server and open [local chat](http://127.0.0.1:8090/). Add `--nowebui` to skip opening the browser. The OpenAI-compatible API is at `http://127.0.0.1:8090/v1` without an API key.
+Run `.\xvi.exe --muse` (or `.\xvi.exe` and pick `2`) to start the managed local server and open [local chat](http://127.0.0.1:8090/). Add `--nowebui` to skip opening the browser. The OpenAI-compatible API is at `http://127.0.0.1:8090/v1` without an API key.
 
 ## Model files
 
@@ -18,7 +18,7 @@ Sources:
 - Drafter: `https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/resolve/main/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (SHA-256 `f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2`)
 - Vision: `https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/resolve/main/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` (SHA-256 `8934867026bc5c3a34ae42a2fc56b122c30c4e3e8c6724c3ec5ab598371dc107`)
 
-`.\rafer-rdna4.exe --fetch` downloads and verifies those three files with curl.
+`.\xvi.exe --fetch` downloads and verifies those three files with curl.
 
 ### Drafter bake-off
 
@@ -54,17 +54,17 @@ The exact Q4_K embedding lookup avoids the 1.43 GB Q8_0 requantized copy and sav
 ## Launcher defaults and options
 
 ```powershell
-.\rafer-rdna4.exe --fetch              # download/verify IQ3_XXS, Q8 mmproj and Meta INT4-Q4_K DFlash
-.\rafer-rdna4.exe --muse               # interactive chat page + API
-.\rafer-rdna4.exe --muse --nowebui     # server only
-.\rafer-rdna4.exe --muse --no-draft    # disable DFlash
-.\rafer-rdna4.exe --muse --show-console # show live console logs/progress bars (default hidden)
-.\rafer-rdna4.exe --muse --no-console   # force hidden console
-.\rafer-rdna4.exe --status             # active model, context, port, PID
-.\rafer-rdna4.exe --stop               # release VRAM
+.\xvi.exe --fetch              # download/verify IQ3_XXS, Q8 mmproj and Meta INT4-Q4_K DFlash
+.\xvi.exe --muse               # interactive chat page + API
+.\xvi.exe --muse --nowebui     # server only
+.\xvi.exe --muse --no-draft    # disable DFlash
+.\xvi.exe --muse --show-console # show live console logs/progress bars (default hidden)
+.\xvi.exe --muse --no-console   # force hidden console
+.\xvi.exe --status             # active model, context, port, PID
+.\xvi.exe --stop               # release VRAM
 ```
 
-Defaults: Q8 KV, `--ctx 270336`, `--chunk 1024`, `--draft 7` with DFlash and the launcher environment `IE_KV_GROW=0`, `IE_DFLASH_N=7`, `IE_DFLASH_TREE=0`, `IE_DFLASH_HEAD=raw`, `IE_DFLASH_PMIN=0.3`, `IE_DRAFT_VOCAB=32768`, `IE_DF_KV_F16=1`, `IE_SALUKI_KERNELS=engine\build\ie_saluki_kernels.hsaco`. `--port`, `--ctx`, `--chunk`, `--restart`, `--dry-run` and extra `ie-serve.exe` arguments are passed through. Logs go to `logs\rafer-<port>.log`.
+Defaults: Q8 KV, `--ctx 270336`, `--chunk 1024`, `--draft 7` with DFlash and the launcher environment `IE_KV_GROW=0`, `IE_DFLASH_N=7`, `IE_DFLASH_TREE=0`, `IE_DFLASH_HEAD=raw`, `IE_DFLASH_PMIN=0.3`, `IE_DRAFT_VOCAB=32768`, `IE_DF_KV_F16=1`, `IE_SALUKI_KERNELS=engine\build\ie_saluki_kernels.hsaco`. `--port`, `--ctx`, `--chunk`, `--restart`, `--dry-run` and extra `ie-serve.exe` arguments are passed through. Logs go to `logs\xvi-<port>.log`.
 
 For direct `ie-serve.exe` runs, set `IE_KV_Q8=1`, `IE_SALUKI_KERNELS=engine\build\ie_saluki_kernels.hsaco`, and the same DFlash environment variables above for equivalent speed.
 
@@ -115,7 +115,7 @@ The code/prose prompts are the standard 256-token temperature-0 benchmark prompt
 ## Reproduce
 
 ```powershell
-.\rafer-rdna4.exe --muse --nowebui --restart
+.\xvi.exe --muse --nowebui --restart
 $body = @{
     model = 'muse-glimmer-1.5-30b'
     messages = @(@{role='user'; content='Write a Python implementation of a least recently used cache with a capacity limit. Use a doubly linked list and a dictionary. Include a test. Output only Python code.'})
@@ -124,7 +124,7 @@ $body = @{
     chat_template_kwargs = @{enable_thinking=$false}
 } | ConvertTo-Json -Depth 8 -Compress
 Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8090/v1/chat/completions' -ContentType 'application/json' -Body $body | Select-Object -ExpandProperty usage
-.\rafer-rdna4.exe --stop
+.\xvi.exe --stop
 ```
 
 For the 256K recall test, generate a 19,000-record inventory prompt with the special code `LARCH-7815` near the start (the Muse tokenizer gives 266,198 tokens for this template) and confirm the server reports the full prompt token count and returns only the code.

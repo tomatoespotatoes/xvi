@@ -3,14 +3,14 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$name = "rafer-rdna4-v$Version-win-x64"
+$name = "xvi-v$Version-win-x64"
 $dist = Join-Path $root 'dist'
 $stage = Join-Path $dist $name
 $zip = Join-Path $dist "$name.zip"
 
 $files = @(
-    'rafer-rdna4.exe',
-    'rafer-rdna4.cmd',
+    'xvi.exe',
+    'xvi.cmd',
     'Launch-Qwen4.bat',
     'Launch-Qwen4-showcmd.bat',
     'Launch-Qwen4-nocmd.bat',
@@ -29,9 +29,17 @@ $files = @(
     'docs\muse-rdna4.md',
     'docs\kernel-controls.md',
     'docs\webui.png',
+    'docs\logo.png',
+    'docs\favicon.ico',
+    'docs\assets\banner.svg',
+    'docs\assets\banner.png',
+    'docs\assets\benchmarks.svg',
+    'docs\assets\pipeline.svg',
+    'docs\assets\logo-mark.svg',
+    'docs\assets\logo-wordmark.svg',
     'engine\SERVE.md',
     'scripts\bench_qwen4.py',
-    'scripts\check_rafer.py'
+    'scripts\check_xvi.py'
 )
 foreach ($f in $files) {
     $src = Join-Path $root $f
@@ -62,7 +70,7 @@ foreach ($r in $runtime) {
 }
 
 @'
-rafer-rdna4 v1.0.0 release layout
+xvi v1.0.0 release layout
 
 Required model files (put them under models/):
 
@@ -77,7 +85,7 @@ Muse Glimmer 1.5 30B (Magnitude Dev IQ3_XXS + Meta INT4-Q4_K drafter):
   models\mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf
   models\dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
 
-Run `rafer-rdna4.exe --fetch` to download and SHA-256 verify the Magnitude IQ3_XXS weights, Meta INT4-Q4_K drafter and Q8 mmproj with curl.
+Run `xvi.exe --fetch` to download and SHA-256 verify the Magnitude IQ3_XXS weights, Meta INT4-Q4_K drafter and Q8 mmproj with curl.
 Place the Qwen files manually (they are not hosted by this repository).
 Only Radeon RX 9070 / RX 9070 XT (16 GiB, gfx1201) are supported. Both models launch with
 Q8 KV, the full 270,336-token context (256K + verification room), vision, tool calling and

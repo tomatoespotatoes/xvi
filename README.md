@@ -1,17 +1,21 @@
-# rafer-rdna4
+# xvi
 
-Native Windows inference for **Qwen4 35B A3B** and **Muse Glimmer 1.5 30B** on the second-gen Radeon RX 9070 / RX 9070 XT (16 GiB, `gfx1201`).
+![xvi](docs/assets/banner.svg)
+
+![RX 9070 XT](docs/assets/badge-gpu.svg) ![256K Q8 context](docs/assets/badge-context.svg) ![vision, tools, DFlash](docs/assets/badge-modes.svg) ![native C11, no Python](docs/assets/badge-runtime.svg)
+
+**xvi** is a native Windows inference engine for **Qwen4 35B A3B** and **Muse Glimmer 1.5 30B** on the Radeon RX 9070 / RX 9070 XT (16 GiB, `gfx1201`). One C11 launcher, one C11 server and hand-tuned `gfx1201` HIP kernels — no Python, no framework, no cloud.
 
 - **Full 256K context** (270,336-token Q8 KV) on both models, verified to recall exact facts near the start of a 264K-token prompt.
 - **Built-in chat UI + OpenAI-compatible API** at `http://127.0.0.1:8090` (`/v1/chat/completions`, streaming, tools).
 - **Vision** (image input via the matching `mmproj`), **tool calling**, and **DFlash speculative decoding** on by default.
-- **No Python.** One native C11 launcher, C11 host engine and hand-tuned `gfx1201` HIP kernels (`.hsaco`).
-
-![Built-in chat UI](docs/webui.png)
+- Starts in the background from a double-click, and `--stop` unloads the model and frees VRAM.
 
 ## Performance
 
-RX 9070 XT 16 GiB, Windows 11, Ryzen 7 5700G, 32 GiB RAM, launcher defaults (256K Q8 context, `mmproj`, DFlash on, chunk 4096 Qwen / 1024 Muse):
+Measured on one RX 9070 XT 16 GiB, Windows 11, Ryzen 7 5700G, 32 GiB RAM, at launcher defaults (256K Q8 context, `mmproj`, vision, DFlash on, chunk 4096 Qwen / 1024 Muse):
+
+![Benchmarks](docs/assets/benchmarks.svg)
 
 | Model | Prefill (16K prompt) | Decode, code (256 tok) | Decode, prose (256 tok) |
 |---|---:|---:|---:|
@@ -22,9 +26,13 @@ RX 9070 XT 16 GiB, Windows 11, Ryzen 7 5700G, 32 GiB RAM, launcher defaults (256
 - 256K Q8 recall (264,670 / 266,198-token prompts): exact `LARCH-7815` on both models. Qwen prefill **4,913 t/s**, Muse same-path run previously **882 t/s** (~5 min prompt at full 256K).
 - Numbers are run-to-run ranges across repeated runs on the same machine; prefill varies ±3% with GPU temperature/clock.
 
+## Chat UI
+
+![xvi chat UI](docs/webui.png)
+
 ## Quick start
 
-1. Get the model files into `models/`. `.\rafer-rdna4.exe --fetch` downloads and SHA-256 verifies the Muse Glimmer files automatically; Qwen4 files must be placed manually:
+1. Get the model files into `models/`. `.\xvi.exe --fetch` downloads and SHA-256 verifies the Muse Glimmer files automatically; Qwen4 files must be placed manually:
 
 ```text
 models/
@@ -41,19 +49,19 @@ models/
 2. Double-click one of the launchers, or from PowerShell:
 
 ```powershell
-.\rafer-rdna4.exe --fetch         # download + verify Muse files (one time)
-.\rafer-rdna4.exe --qwen          # Qwen4 35B A3B
-.\rafer-rdna4.exe --muse          # Muse Glimmer 1.5 30B
+.\xvi.exe --fetch         # download + verify Muse files (one time)
+.\xvi.exe --qwen          # Qwen4 35B A3B
+.\xvi.exe --muse          # Muse Glimmer 1.5 30B
 ```
 
 The launcher starts the server in the background, waits for the model, and opens `http://127.0.0.1:8090`. The API is on the same port (`/v1`).
 
 ```powershell
-.\rafer-rdna4.exe --qwen --nowebui    # don't open a browser
-.\rafer-rdna4.exe --qwen --no-draft   # disable DFlash speculative decoding
-.\rafer-rdna4.exe --status            # active model, context, port, PID
-.\rafer-rdna4.exe --stop              # unload the model and free VRAM
-.\rafer-rdna4.exe --help              # every option
+.\xvi.exe --qwen --nowebui    # don't open a browser
+.\xvi.exe --qwen --no-draft   # disable DFlash speculative decoding
+.\xvi.exe --status            # active model, context, port, PID
+.\xvi.exe --stop              # unload the model and free VRAM
+.\xvi.exe --help              # every option
 ```
 
 ### Launch variants
@@ -69,7 +77,9 @@ The launcher starts the server in the background, waits for the model, and opens
 
 All launchers forward extra arguments (e.g. `--port 8091 --ctx 16384 --restart`). Qwen4 defaults to a 16,384-token thinking budget with a 1.05 dry-loop penalty; pass `--reasoning-budget 0` or `--reasoning-budget N` per launch to override.
 
-## What makes it fast
+## Under the hood
+
+![How xvi runs a request](docs/assets/pipeline.svg)
 
 - `gfx1201`-specific kernels written in HIP C and shipped precompiled (`.hsaco`), no runtime compilation.
 - **Qwen4:** BF16-pair F32 GEMM (`ie_gemm_f32_bf16_g12`), 128-row Q8R GEMM (`ie_gemm_q8r_t128`), 128x64 grouped expert GEMMs (`ie_gemm_rq_exp_*`), BF16 embeddings, QSA sparse long-context index (top-128), gfx12 HC upmix/norm fusion, VRAM-resident short-context KV fast path.

@@ -1,4 +1,4 @@
-"""Benchmark the active rafer-rdna4 model, including a long-context recall probe."""
+"""Benchmark the active xvi model, including a long-context recall probe."""
 
 import argparse
 import json

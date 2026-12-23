@@ -86,7 +86,7 @@ static void usage(void) {
           "  --temp T --top-k K --top-p P   defaults when a request does not set them (thinking: the model file's\n"
           "                      general.sampling.*, else 0.6, 20, 0.95; no thinking: 0.7, 20, 0.8)\n"
           "  --think-temp T      the default temperature when thinking only (after --temp)\n"
-          "  --dry-multiplier M  the loop penalty (default 0: off; rafer-rdna4 --qwen passes 1.05): a candidate that would continue a span of\n"
+          "  --dry-multiplier M  the loop penalty (default 0: off; xvi --qwen passes 1.05): a candidate that would continue a span of\n"
           "                      at least --dry-allowed-length N (24) tokens already in the answer loses\n"
           "                      M * --dry-base B (1.75) ^ (match - N) from its logit; sampling only; output\n"
           "                      only, new spans after </think>, paused inside <tool_call>...</tool_call>\n"
@@ -98,7 +98,7 @@ static void usage(void) {
           "  --no-think          end the prompt with an empty <think></think> block (no reasoning text)\n"
           "  --effort E          reasoning effort when thinking: xhigh (default), medium, low; Inkling-2: none,\n"
           "                      minimal, low, medium, high (default), xhigh, max, or a number 0 to 0.99\n"
-          "  --reasoning-budget N   cap an open Qwen reasoning block at N tokens (0: unlimited; rafer-rdna4 --qwen passes 16384)\n"
+          "  --reasoning-budget N   cap an open Qwen reasoning block at N tokens (0: unlimited; xvi --qwen passes 16384)\n"
           "  --no-cache          compute every prompt from the start (no prompt cache)\n"
           "  --think-in-content  send the reasoning in content as <think>...</think> (default: in reasoning_content)\n"
           "  --queue N           the most waiting requests (default 8; more: HTTP 503)\n"
@@ -1455,7 +1455,7 @@ static void *engine_main(void *arg) {
   if (xs) STOP_IDS[7] = atoll(xs);
   if (!O.name) {
     char *gn = gguf_get_str(&G, "general.name");
-    snprintf(MODEL_ID, sizeof MODEL_ID, "%s", gn ? gn : "rafer-rdna4");
+    snprintf(MODEL_ID, sizeof MODEL_ID, "%s", gn ? gn : "xvi");
     free(gn);
   } else snprintf(MODEL_ID, sizeof MODEL_ID, "%s", O.name);
   /* no white space in the id (Open WebUI refuses a model id with spaces): "Qwen3.8 27B" -> "Qwen3.8-27B" */
@@ -2234,7 +2234,7 @@ static void *conn_main(void *arg) {
       sbuf b = {0};
       sb_puts(&b, "{\"object\":\"list\",\"data\":[{\"id\":");
       sb_json_str(&b, MODEL_ID, strlen(MODEL_ID));
-      sb_printf(&b, ",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"rafer-rdna4\",\"context_length\":%u,"
+      sb_printf(&b, ",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"xvi\",\"context_length\":%u,"
                     "\"chunk_size\":%u,\"draft_tokens\":%u}]}", (long)T_START, O.ctx, O.chunk, O.draft);
       http_reply(fd, 200, "application/json", b.p, b.n);
       sb_free(&b);

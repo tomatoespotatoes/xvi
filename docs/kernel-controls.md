@@ -1,6 +1,6 @@
 # Kernel controls
 
-This checkout keeps two model families: **Qwen4 35B A3B** and **Muse Glimmer 1.5 30B**. The defaults below are the optimized paths used by `rafer-rdna4.exe`, `Launch-Qwen4.bat` and `Launch-Glimmer-1.5.bat`.
+This checkout keeps two model families: **Qwen4 35B A3B** and **Muse Glimmer 1.5 30B**. The defaults below are the optimized paths used by `xvi.exe`, `Launch-Qwen4.bat` and `Launch-Glimmer-1.5.bat`.
 
 ## Shared
 

@@ -1,4 +1,4 @@
 @echo off
 setlocal
-"%~dp0rafer-rdna4.exe" --muse --show-console %*
+"%~dp0xvi.exe" --muse --show-console %*
 exit /b %ERRORLEVEL%

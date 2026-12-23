@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B on the Radeon RX 9070 XT
 
-Run `.\rafer-rdna4.exe --qwen` (or `Launch-Qwen4.bat`, which calls `rafer-rdna4.exe --qwen %*`) to start the managed background server and open the local chat page. The server listens on **http://127.0.0.1:8090/v1** with model id **qwen4-35b-a3b** and no API key on loopback. Use `--nowebui` to skip opening the browser, `--status` to inspect the active server, and `--stop` to release VRAM.
+Run `.\xvi.exe --qwen` (or `Launch-Qwen4.bat`, which calls `xvi.exe --qwen %*`) to start the managed background server and open the local chat page. The server listens on **http://127.0.0.1:8090/v1** with model id **qwen4-35b-a3b** and no API key on loopback. Use `--nowebui` to skip opening the browser, `--status` to inspect the active server, and `--stop` to release VRAM.
 
 ## Files and context
 
@@ -21,19 +21,19 @@ The server enables `--draft 7` with `models\dflash2\qwen4-dflash2-q8_0.gguf`, us
 
 ## Launcher defaults and reasoning controls
 
-Qwen4 defaults through `rafer-rdna4.exe --qwen`:
+Qwen4 defaults through `xvi.exe --qwen`:
 
 - `--ctx 270336 --chunk 4096`
 - `--think-temp 0.6 --temp 0.7 --top-k 20 --top-p 0.95 --effort medium`
 - **`--reasoning-budget 16384`** — an open reasoning block is closed after 16,384 thinking tokens, then the model continues into the answer within the request's completion limit.
 - **`--dry-multiplier 1.05`** — dry-loop repetition penalty (base 1.75, allowed length 24) when sampling with temperature > 0.
 
-Both are launcher defaults and can be changed per launch (`.\rafer-rdna4.exe --qwen --reasoning-budget 0` for unlimited, or `--dry-multiplier 0` to disable) or per request (`reasoning_budget`, `dry_multiplier`, `dry_base`, `dry_allowed_length` in the JSON body). Verified on the current build: the server log shows `loop penalty 1.05/1.75/24` and, with a request override of `reasoning_budget: 32`, `closed reasoning at 32 tokens` while still finishing the answer normally.
+Both are launcher defaults and can be changed per launch (`.\xvi.exe --qwen --reasoning-budget 0` for unlimited, or `--dry-multiplier 0` to disable) or per request (`reasoning_budget`, `dry_multiplier`, `dry_base`, `dry_allowed_length` in the JSON body). Verified on the current build: the server log shows `loop penalty 1.05/1.75/24` and, with a request override of `reasoning_budget: 32`, `closed reasoning at 32 tokens` while still finishing the answer normally.
 
 ## Run and check
 
 ```powershell
-.\rafer-rdna4.exe --qwen --nowebui
+.\xvi.exe --qwen --nowebui
 Invoke-RestMethod http://127.0.0.1:8090/health
 $body = @{
   model = 'qwen4-35b-a3b'
@@ -51,7 +51,7 @@ With `chat_template_kwargs.enable_thinking=true` the API returns `reasoning_cont
 
 ## Latest measured performance
 
-Measured on Windows 11, AMD RX 9070 XT 16 GiB, Ryzen 7 5700G, 32 GiB RAM, through `rafer-rdna4.exe --qwen` at the defaults above (270,336 Q8 context, F16 mmproj, DFlash2 on, chunk 4096, DSA top-128):
+Measured on Windows 11, AMD RX 9070 XT 16 GiB, Ryzen 7 5700G, 32 GiB RAM, through `xvi.exe --qwen` at the defaults above (270,336 Q8 context, F16 mmproj, DFlash2 on, chunk 4096, DSA top-128):
 
 | Benchmark | Result |
 |---|---:|
@@ -81,9 +81,9 @@ Latest kernel-path work: a 128x64 double-buffered WMMA tile for the grouped expe
 ## Reproduce
 
 ```powershell
-.\rafer-rdna4.exe --qwen --restart
+.\xvi.exe --qwen --restart
 python scripts\bench_qwen4.py --tokens 256 --table
-.\rafer-rdna4.exe --stop
+.\xvi.exe --stop
 ```
 
 For the 256K Q8 recall test, use the 12,600-record inventory prompt with the special code `LARCH-7815` near the start (the Qwen tokenizer gives 264,670 tokens for this template) and confirm the server-reported prompt token count and exact returned code.

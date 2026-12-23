@@ -1,4 +1,4 @@
-"""Smoke-test an active local rafer-rdna4 server, including streamed chat."""
+"""Smoke-test an active local xvi server, including streamed chat."""
 import argparse
 import json
 import time
@@ -39,7 +39,7 @@ def main():
             return res.read().decode("utf-8")
 
     require(json.loads(get("/health"))["status"] == "ok", "health check failed")
-    require("<title>rafer-rdna4</title>" in get("/"), "missing chat UI")
+    require("<title>xvi</title>" in get("/"), "missing chat UI")
     model = json.loads(get("/v1/models"))["data"][0]
     require(model["context_length"] >= model["chunk_size"] > 0, "invalid context metadata")
     muse = model["id"].startswith("muse-glimmer")

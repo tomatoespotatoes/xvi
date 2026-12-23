@@ -1,0 +1,8 @@
+﻿<svg xmlns="http://www.w3.org/2000/svg" width="252" height="32" viewBox="0 0 252 32">
+  <rect width="252" height="32" rx="8" fill="#0d1017"/>
+  <rect x="0.5" y="0.5" width="251" height="31" rx="7.5" fill="none" stroke="#262c3c"/>
+  <rect x="0" y="0" width="74" height="32" rx="8" fill="#161b26"/>
+  <rect x="66" y="0" width="8" height="32" fill="#161b26"/>
+  <text x="14" y="21" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="600" fill="#a8aebb">runtime</text>
+  <text x="86" y="21" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700" fill="#ff6a55">native C11 · no Python</text>
+</svg>

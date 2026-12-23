@@ -1,4 +1,4 @@
-/* ie_kernels.c -- the GPU kernels for gfx1201 (RDNA4, wave32), in plain C.
+﻿/* ie_kernels.c -- the GPU kernels for gfx1201 (RDNA4, wave32), in plain C.
  *
  * Build (see Makefile):
  *   clang -x c -std=c11 --target=amdgcn-amd-amdhsa -mcpu=gfx1201 -nogpulib -O3
@@ -19308,6 +19308,30 @@ KERNEL_CALL ie_gemv_raw_iq3s_tr(const G u8 *q, const G u8 *xq, G float *y, u32 r
   }
 }
 
+#ifndef IE_MEGA
+/* Q3_K and IQ4_XS raw one-token GEMV kernels (single-format, outside the raw family offsets). */
+KERNEL_LOOP ie_gemv_raw_q3k(const G u8 *q, const G u8 *xq, G float *y, u32 rows, u32 nb, u32 type,
+                            const G float *bias, const G float *res, const G float *nw, G float *ny, G u8 *nq,
+                            float eps, G u32 *count, u32 xs, u32 ys, u32 rs) {
+  (void)type;
+  const G u8 *x = TOKC(xq, xs);
+  G float *yy = TOK(y, ys);
+  const G float *rr = res ? (const G float *)((const G u8 *)res + (unsigned long)tokid() * rs) : res;
+  gemv_rawq_rows(wgid(), q, x, yy, rows, nb, IE_RQ_Q3_K, bias, rr);
+  if (nw) gemv_norm_tail(yy, rows, nw, ny, nq, eps, count);
+}
+KERNEL_LOOP ie_gemv_raw_iq4xs(const G u8 *q, const G u8 *xq, G float *y, u32 rows, u32 nb, u32 type,
+                              const G float *bias, const G float *res, const G float *nw, G float *ny, G u8 *nq,
+                              float eps, G u32 *count, u32 xs, u32 ys, u32 rs) {
+  (void)type;
+  const G u8 *x = TOKC(xq, xs);
+  G float *yy = TOK(y, ys);
+  const G float *rr = res ? (const G float *)((const G u8 *)res + (unsigned long)tokid() * rs) : res;
+  gemv_rawq_rows(wgid(), q, x, yy, rows, nb, IE_RQ_IQ4_XS, bias, rr);
+  if (nw) gemv_norm_tail(yy, rows, nw, ny, nq, eps, count);
+}
+#endif
+
 #ifndef IE_MEGA /* Q2_0 runs as separate launches only: no megakernel set lists these */
 /* Q2_0 (Ternary Bonsai: 64 weights in 18 bytes, codes -1/0/+1 times one f16 scale), read as raw 256-weight blocks of
  * four ggml blocks (72 bytes; tag IE_RQ_Q2_0, kernels/ie_iqraw.inc). The one-token and the 2-to-8-token kernels, with
@@ -19778,6 +19802,7 @@ static inline __attribute__((always_inline)) float tr8_dot(const ie_rq_u32 type,
       TR8_RET(dav * (dq0 * (float)t0 + dq1 * (float)t1));
 #endif
     }
+    case IE_RQ_Q3_K: return ie_rq_sub_q3k(p, 0u, xb, nb, b);
     default: return 0.0f;
   }
 }
@@ -20283,6 +20308,25 @@ KERNEL ie_gemv_iq4xsq8_tr8(const G u32 *qw, const G u16 *qs, const G u8 *xq, G f
 KERNEL ie_gemv_iq4xsq8_tr16(const G u32 *qw, const G u16 *qs, const G u8 *xq, G float *y, u32 rows, u32 nb, u32 T,
                             const G float *bias, const G float *res, u32 xs, u32 ys, u32 rs) {
   gemv_iq4xs_tr_run(IQ4_TR16_T, qw, qs, xq, y, rows, nb, T, bias, res, xs, ys, rs);
+}
+/* Multi-token Q3_K raw verification/prefill kernels (exact, same per-16 scales as ie_rq_sub_q3k). */
+KERNEL ie_gemv_raw_q3k_tr4(const G u8 *q, const G u8 *xq, G float *y, u32 rows, u32 nb, u32 T,
+                           const G float *bias, const G float *res, const G float *nw, G float *ny, G u8 *nq,
+                           float eps, G u32 *count, u32 xs, u32 ys, u32 rs) {
+  (void)nw, (void)ny, (void)nq, (void)eps, (void)count;
+  gemv_raw_tr4(IE_RQ_Q3_K, q, xq, y, rows, nb, T, bias, res, xs, ys, rs);
+}
+KERNEL ie_gemv_raw_q3k_tr8(const G u8 *q, const G u8 *xq, G float *y, u32 rows, u32 nb, u32 T,
+                           const G float *bias, const G float *res, const G float *nw, G float *ny, G u8 *nq,
+                           float eps, G u32 *count, u32 xs, u32 ys, u32 rs) {
+  (void)nw, (void)ny, (void)nq, (void)eps, (void)count;
+  gemv_raw_tr8(IE_RQ_Q3_K, q, xq, y, rows, nb, T, bias, res, xs, ys, rs, 0);
+}
+KERNEL ie_gemv_raw_q3k_tr16(const G u8 *q, const G u8 *xq, G float *y, u32 rows, u32 nb, u32 T,
+                            const G float *bias, const G float *res, const G float *nw, G float *ny, G u8 *nq,
+                            float eps, G u32 *count, u32 xs, u32 ys, u32 rs) {
+  (void)nw, (void)ny, (void)nq, (void)eps, (void)count;
+  gemv_raw_tr16(IE_RQ_Q3_K, q, xq, y, rows, nb, T, bias, res, xs, ys, rs);
 }
 #include "ie_raw_swiglu.inc"
 #endif /* !IE_MEGA */

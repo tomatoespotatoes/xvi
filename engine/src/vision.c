@@ -864,9 +864,13 @@ vision_ctx *vision_open(const char *mmproj_path, const char *hsaco_hint, uint32_
       GETB(up_b, "ffn_up.bias");
       GETB(dn_w, "ffn_down.weight");
       GETB(dn_b, "ffn_down.bias");
-      if (b->q_w->type != 1u || b->k_w->type != 1u || b->v_w->type != 1u ||
-          b->out_w->type != 1u || b->up_w->type != 1u || b->dn_w->type != 1u)
-        ie_die("mmproj: Muse-Glimmer vision weights must be F16 (blk.%u)", i);
+      {
+        const uint32_t wt = b->q_w->type;
+        if ((wt != 1u && wt != 8u) || b->k_w->type != wt || b->v_w->type != wt ||
+            b->out_w->type != wt || b->up_w->type != wt || b->dn_w->type != wt)
+          ie_die("mmproj: Muse-Glimmer vision weights must be F16 or Q8_0 (blk.%u)", i);
+        if (wt == 8u && (b->q_w->ne[0] & 31u) != 0u) ie_die("mmproj: Muse-Glimmer Q8_0 K not multiple of 32 (blk.%u)", i);
+      }
       vc->muse_pk[i] = muse_calc_pack(vc, b);
       if (vc->muse_pk[i].total_bytes > vc->muse_slot_bytes) vc->muse_slot_bytes = vc->muse_pk[i].total_bytes;
     } else {
@@ -916,8 +920,14 @@ vision_ctx *vision_open(const char *mmproj_path, const char *hsaco_hint, uint32_
     vc->mm1_b = gguf_tensor_find(&vc->g, "mm.1.bias");
     vc->mm2_w = need_t(&vc->g, "mm.2.weight");
     vc->mm2_b = gguf_tensor_find(&vc->g, "mm.2.bias");
-    if (vc->mm0_w->type != 1u || vc->mm1_w->type != 1u || vc->mm2_w->type != 1u)
-      ie_die("mmproj: Muse-Glimmer projector weights must be F16");
+    {
+      const uint32_t wt = vc->mm0_w->type;
+      if ((wt != 1u && wt != 8u) || vc->mm1_w->type != wt || vc->mm2_w->type != wt)
+        ie_die("mmproj: Muse-Glimmer projector weights must be F16 or Q8_0");
+      if (wt == 8u && (((uint32_t)vc->mm0_w->ne[0] & 31u) != 0u || ((uint32_t)vc->mm1_w->ne[0] & 31u) != 0u ||
+                       ((uint32_t)vc->mm2_w->ne[0] & 31u) != 0u))
+        ie_die("mmproj: Muse-Glimmer projector K not multiple of 32");
+    }
     const uint32_t ph = (uint32_t)vc->mm0_w->ne[1];
     if ((uint32_t)vc->mm1_w->ne[0] != ph || (uint32_t)vc->mm1_w->ne[1] != ph ||
         (uint32_t)vc->mm2_w->ne[0] != ph || (uint32_t)vc->mm2_w->ne[1] != vc->proj_dim)
@@ -2253,6 +2263,16 @@ static void ink_wmma_gemm(const vision_ctx *vc, uint32_t wtype,
   }
 }
 
+static void muse_wmma_gemm(const vision_ctx *vc, uint32_t wt, void *d_A, void *d_W, void *d_bias,
+                           void *d_ls, void *d_res, void *d_C, uint32_t N, uint32_t M, uint32_t K,
+                           uint32_t act, uint32_t out_f16) {
+  if (wt == 1u || wt == 8u) {
+    ink_wmma_gemm(vc, wt, d_A, d_W, d_bias, d_ls, d_res, d_C, N, M, K, act, out_f16);
+    return;
+  }
+  ie_die("vision GPU WMMA: unsupported Muse weight type %u", wt);
+}
+
 static void vit_run_inkling2_gpu(vision_ctx *vc, const uint16_t *patches_f16, const float *pos_host,
                                  uint32_t gw, uint32_t gh, float *out_host) {
   const uint32_t D = vc->dim, F = vc->ffn, nh = vc->n_head, hd = vc->hd;
@@ -2645,9 +2665,10 @@ static void vit_run_muse_gpu(vision_ctx *vc, const muse_host_prep *mp, float *ou
       gpu_vis_launch(vc->k_ln_f16, N, 1, 1, 256, 1, 1, args);
     }
     /* Q, K, V GEMMs (separate weights, biases) -> f16 */
-    ink_wmma_gemm(vc, 1u, d_h, ws + pk.off_q, ws + pk.off_q_b, NULL, NULL, d_q, N, D, D, 0u, 1u);
-    ink_wmma_gemm(vc, 1u, d_h, ws + pk.off_k, ws + pk.off_k_b, NULL, NULL, d_k, N, D, D, 0u, 1u);
-    ink_wmma_gemm(vc, 1u, d_h, ws + pk.off_v, ws + pk.off_v_b, NULL, NULL, d_v, N, D, D, 0u, 1u);
+    const uint32_t wt = vc->blk[i].q_w->type;
+    muse_wmma_gemm(vc, wt, d_h, ws + pk.off_q, ws + pk.off_q_b, NULL, NULL, d_q, N, D, D, 0u, 1u);
+    muse_wmma_gemm(vc, wt, d_h, ws + pk.off_k, ws + pk.off_k_b, NULL, NULL, d_k, N, D, D, 0u, 1u);
+    muse_wmma_gemm(vc, wt, d_h, ws + pk.off_v, ws + pk.off_v_b, NULL, NULL, d_v, N, D, D, 0u, 1u);
     /* 2D axial RoPE on separate q/k */
     {
       void *qp = d_q, *kp = d_k, *rc = d_rcos, *rs = d_rsin;
@@ -2667,7 +2688,7 @@ static void vit_run_muse_gpu(vision_ctx *vc, const muse_host_prep *mp, float *ou
       gpu_vis_launch(vc->k_muse_attn, nb, nh, 1, 256, 1, 1, args);
     }
     /* Out linear + residual into d_x (f32) */
-    ink_wmma_gemm(vc, 1u, d_att, ws + pk.off_out, ws + pk.off_out_b, NULL, d_x, d_x, N, D, D, 0u, 0u);
+    muse_wmma_gemm(vc, wt, d_att, ws + pk.off_out, ws + pk.off_out_b, NULL, d_x, d_x, N, D, D, 0u, 0u);
     /* LN2 f32 -> f16 */
     {
       void *xp = d_x, *lw = ws + pk.off_ln2_w, *lb = ws + pk.off_ln2_b;
@@ -2678,9 +2699,9 @@ static void vit_run_muse_gpu(vision_ctx *vc, const muse_host_prep *mp, float *ou
       gpu_vis_launch(vc->k_ln_f16, N, 1, 1, 256, 1, 1, args);
     }
     /* FFN up + exact erf GELU -> f16 */
-    ink_wmma_gemm(vc, 1u, d_h, ws + pk.off_up, ws + pk.off_up_b, NULL, NULL, d_ff, N, F, D, 2u, 1u);
+    muse_wmma_gemm(vc, wt, d_h, ws + pk.off_up, ws + pk.off_up_b, NULL, NULL, d_ff, N, F, D, 2u, 1u);
     /* FFN down + residual into d_x (f32) */
-    ink_wmma_gemm(vc, 1u, d_ff, ws + pk.off_dn, ws + pk.off_dn_b, NULL, d_x, d_x, N, D, F, 0u, 0u);
+    muse_wmma_gemm(vc, wt, d_ff, ws + pk.off_dn, ws + pk.off_dn_b, NULL, d_x, d_x, N, D, F, 0u, 0u);
 
     gpu_vis_event_record(vc->ev_done[s], NULL);
 
@@ -2729,9 +2750,10 @@ static void vit_run_muse_gpu(vision_ctx *vc, const muse_host_prep *mp, float *ou
   const size_t mm2_b_off = align256((size_t)vc->mm2_w->nbytes);
 
   /* mm.0 (slot0, exact erf GELU, f16 out into d_q) */
+  const uint32_t mm_wt = vc->mm0_w->type;
   gpu_vis_stream_wait(NULL, vc->ev_h2d[0]);
-  ink_wmma_gemm(vc, 1u, d_h, d_wslot[0], vc->mm0_b ? (void *)(d_wslot[0] + mm0_b_off) : NULL,
-                NULL, NULL, d_q, n_tok, ph, mdim, 2u, 1u);
+  muse_wmma_gemm(vc, mm_wt, d_h, d_wslot[0], vc->mm0_b ? (void *)(d_wslot[0] + mm0_b_off) : NULL,
+                 NULL, NULL, d_q, n_tok, ph, mdim, 2u, 1u);
   gpu_vis_event_record(vc->ev_done[0], NULL);
 
   /* Prefetch mm.2 into slot0 while mm.1 runs */
@@ -2743,13 +2765,13 @@ static void vit_run_muse_gpu(vision_ctx *vc, const muse_host_prep *mp, float *ou
 
   /* mm.1 (slot1, exact erf GELU, f16 out into d_att) */
   gpu_vis_stream_wait(NULL, vc->ev_h2d[1]);
-  ink_wmma_gemm(vc, 1u, d_q, d_wslot[1], vc->mm1_b ? (void *)(d_wslot[1] + mm1_b_off) : NULL,
-                NULL, NULL, d_att, n_tok, ph, ph, 2u, 1u);
+  muse_wmma_gemm(vc, mm_wt, d_q, d_wslot[1], vc->mm1_b ? (void *)(d_wslot[1] + mm1_b_off) : NULL,
+                 NULL, NULL, d_att, n_tok, ph, ph, 2u, 1u);
 
   /* mm.2 (slot0, no activation, f32 out) */
   gpu_vis_stream_wait(NULL, vc->ev_h2d[0]);
-  ink_wmma_gemm(vc, 1u, d_att, d_wslot[0], vc->mm2_b ? (void *)(d_wslot[0] + mm2_b_off) : NULL,
-                NULL, NULL, d_out, n_tok, vc->proj_dim, ph, 0u, 0u);
+  muse_wmma_gemm(vc, mm_wt, d_att, d_wslot[0], vc->mm2_b ? (void *)(d_wslot[0] + mm2_b_off) : NULL,
+                 NULL, NULL, d_out, n_tok, vc->proj_dim, ph, 0u, 0u);
 
   gpu_vis_stream_sync(vc->vis_cs);
   gpu_vis_sync();

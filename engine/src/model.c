@@ -209,6 +209,54 @@ static void dequant_raw(uint32_t type, const uint8_t *p, const char *name, uint6
       }
       break;
     }
+    case GGML_Q3_K: {
+      /* blocks of 256 (ggml's block_q3_K): hmask[32], qs[64], 12-byte 6-bit
+       * scales, f16 d (110 bytes). This is the host dequantizer; the model
+       * loader requantizes it to Q8_0. */
+      const uint64_t b0 = first / 256, b1 = (first + n + 255) / 256;
+      float tmp[256];
+      for (uint64_t bk = b0; bk < b1; bk++) {
+        const uint8_t *blk = p + bk * 110, *hm = blk, *q = blk + 32, *sc = blk + 96;
+        uint16_t h;
+        memcpy(&h, blk + 108, 2);
+        const float d_all = ie_f16_to_f32(h);
+        uint32_t aux[4] = {0, 0, 0, 0};
+        memcpy(aux, sc, 12);
+        const uint32_t kmask1 = 0x03030303u, kmask2 = 0x0f0f0f0fu;
+        const uint32_t tmpw = aux[2];
+        uint8_t scales[16];
+        uint32_t aw[4];
+        aw[0] = (aux[0] & kmask2) | (((tmpw >> 0) & kmask1) << 4);
+        aw[1] = (aux[1] & kmask2) | (((tmpw >> 2) & kmask1) << 4);
+        aw[2] = ((aux[0] >> 4) & kmask2) | (((tmpw >> 4) & kmask1) << 4);
+        aw[3] = ((aux[1] >> 4) & kmask2) | (((tmpw >> 6) & kmask1) << 4);
+        memcpy(scales, aw, 16);
+        int is = 0;
+        uint8_t m = 1;
+        for (int j = 0; j < 256; j += 128) {
+          int shift = 0;
+          for (int jj = 0; jj < 4; ++jj) {
+            const float dl0 = d_all * (float)((int)scales[is++] - 32);
+            for (int l = 0; l < 16; ++l) {
+              const int qv = (int)((q[j / 4 + l] >> shift) & 3) - ((hm[l] & m) ? 0 : 4);
+              tmp[j + jj * 32 + l] = dl0 * qv;
+            }
+            const float dl1 = d_all * (float)((int)scales[is++] - 32);
+            for (int l = 0; l < 16; ++l) {
+              const int qv = (int)((q[j / 4 + l + 16] >> shift) & 3) - ((hm[l + 16] & m) ? 0 : 4);
+              tmp[j + jj * 32 + 16 + l] = dl1 * qv;
+            }
+            shift += 2;
+            m <<= 1;
+          }
+        }
+        for (int j = 0; j < 256; j++) {
+          const uint64_t e = bk * 256 + j;
+          if (e >= first && e < first + n) out[e - first] = tmp[j];
+        }
+      }
+      break;
+    }
     case GGML_Q4_K:
     case GGML_Q5_K: {
       const int ttype = (int)type;
@@ -845,7 +893,7 @@ static void load_mat_src(mat *w, uint32_t ttype, const uint8_t *data, const char
     repack_q8(w, q8);
     free(q8);
     *bytes += (uint64_t)rows * w->nb * 34;
-  } else if (ttype == GGML_Q4_K && kq) {
+  } else if (ttype == GGML_Q4_K && kq && !getenv("IE_Q4K_RAW")) {
     w->kind = MAT_Q4K;
     w->nb = cols / 32;
     repack_q4k(w, data);
@@ -855,12 +903,16 @@ static void load_mat_src(mat *w, uint32_t ttype, const uint8_t *data, const char
     w->nb = cols / 32;
     repack_q5k(w, data);
     *bytes += (uint64_t)rows * w->nb * 22;
-  } else if (ttype == GGML_IQ4_XS && kq) {
+  } else if (ttype == GGML_IQ4_XS && kq && !getenv("IE_IQ4XS_Q8")) {
     w->kind = MAT_IQ4XS;
     w->nb = cols / 32;
     repack_iq4xs(w, data);
     *bytes += (uint64_t)rows * w->nb * 17;
-  } else if (ie_rq_bs(rqt) != 0u && kq && emb != 1 && !(ttype == GGML_IQ3_S && getenv("IE_IQ3S_Q8"))) {
+  } else if (ie_rq_bs(rqt) != 0u && kq && emb != 1 &&
+             !(ttype == GGML_IQ3_S && getenv("IE_IQ3S_Q8")) &&
+             !(ttype == GGML_Q3_K && getenv("IE_Q3K_Q8")) &&
+             !(ttype == GGML_IQ4_XS && getenv("IE_IQ4XS_Q8")) &&
+             ttype != GGML_IQ4_XS) {
     /* IE_IQ3S_Q8=1: keep the old load-time expansion of IQ3_S to Q8_0, so the
      * native dot can be A/B'd against the path it replaced without a rebuild. */
     /* Q2_K, Q2_0 and the IQ2/IQ1/IQ3_XXS blocks: kept raw (MAT_RAWQ), the kernels
@@ -894,7 +946,7 @@ static void load_mat_src(mat *w, uint32_t ttype, const uint8_t *data, const char
     w->nb = cols / 32;
     repack_q6k(w, data);
     *bytes += (uint64_t)rows * w->nb * 210 / 8;
-  } else if ((ttype == GGML_Q6_K || ttype == GGML_Q5_K || ttype == GGML_Q4_K || ttype == GGML_IQ3_S || ttype == GGML_IQ4_XS) && q8_ok &&
+  } else if ((ttype == GGML_Q6_K || ttype == GGML_Q5_K || ttype == GGML_Q4_K || ttype == GGML_IQ3_S || ttype == GGML_IQ4_XS || ttype == GGML_Q3_K) && q8_ok &&
              ie_q8_sizes_ok(rows, cols / 32)) {
     /* Q6_K, Q5_K (not native), IQ3_S (and a K or IQ embedding): no integer
      * kernel; requantize to Q8_0 at load (an approximation: Q8_0 has one
@@ -2148,7 +2200,20 @@ void model_load_lora(model *m, gguf_file *g, const gguf_file *adapter) {
   /* Only the untied, untransformed input table can take this path. Keeping
    * the GGUF representation saves a GiB of pinned RAM on Qwen4-35B. */
   const char *ebf = getenv("IE_QWEN4_EMBED_BF16");
-  if (muse && ie_mat_sink && te->type == GGML_Q2_K && te->ne[0] == m->dim && m->dim % 256u == 0 &&
+  if (muse && ie_mat_sink && te->type == GGML_BF16 && te->ne[0] == m->dim && m->dim % 4u == 0 &&
+      te->ne[2] == 1 && te->ne[3] == 1 && gguf_tensor_find(g, "output.weight") && !emb_had &&
+      !(getenv("IE_MUSE_EMBED") && getenv("IE_MUSE_EMBED")[0] == '0')) {
+    /* ISTA Muse Glimmer 1.5 keeps the token embedding at BF16; keep it in
+     * pinned host memory (IE_EMBED_HOST=0: VRAM) and expand rows with the
+     * existing BF16 embedding kernel. */
+    m->tok.kind = MAT_EMBED_BF16;
+    m->tok.rows = m->vocab;
+    m->tok.cols = m->dim;
+    wb = (uint64_t)m->dim * m->vocab * sizeof(uint16_t);
+    m->tok.qs = ie_alloc((size_t)wb);
+    memcpy(m->tok.qs, te->data, (size_t)wb);
+    tref_add("token_embd.weight", &m->tok, NULL, te, m->vocab, m->dim, 1, 1, q4_as_q8);
+  } else if (muse && ie_mat_sink && te->type == GGML_Q2_K && te->ne[0] == m->dim && m->dim % 256u == 0 &&
       te->ne[2] == 1 && te->ne[3] == 1 && gguf_tensor_find(g, "output.weight") &&
       !(getenv("IE_MUSE_EMBED") && getenv("IE_MUSE_EMBED")[0] == '0')) {
     /* Exact GPU lookup from the original GGUF, no 1.43 GB Q8 copy. */
@@ -2192,7 +2257,7 @@ void model_load_lora(model *m, gguf_file *g, const gguf_file *adapter) {
     }
   }
   m->tok.host = (gguf_tensor_find(g, "output.weight") || tied_native) &&
-                (eh ? eh[0] != '0' : !muse);
+                (eh ? eh[0] != '0' : (!muse || m->tok.kind == MAT_EMBED_BF16));
   if (ie_mat_sink) ie_mat_sink(&m->tok);
   if (tied_native) {
     if (ie_mat_sink) ie_mat_sink(&m->out);

@@ -122,6 +122,7 @@ uint64_t ggml_nbytes(uint32_t type, uint64_t n) {
     case GGML_IQ3_S: return n % 256 ? 0 : ggml_nb_mul(n / 256, 110);
     case GGML_IQ4_XS: return n % 256 ? 0 : ggml_nb_mul(n / 256, 136);
     case GGML_Q2_K: return n % 256 ? 0 : ggml_nb_mul(n / 256, 84);
+    case GGML_Q3_K: return n % 256 ? 0 : ggml_nb_mul(n / 256, 110);
     case GGML_IQ2_XXS: return n % 256 ? 0 : ggml_nb_mul(n / 256, 66);
     case GGML_IQ2_XS: return n % 256 ? 0 : ggml_nb_mul(n / 256, 74);
     case GGML_IQ3_XXS: return n % 256 ? 0 : ggml_nb_mul(n / 256, 98);
@@ -149,6 +150,7 @@ const char *ggml_type_name(uint32_t type) {
     case GGML_IQ3_S: return "IQ3_S";
     case GGML_IQ4_XS: return "IQ4_XS";
     case GGML_Q2_K: return "Q2_K";
+    case GGML_Q3_K: return "Q3_K";
     case GGML_IQ2_XXS: return "IQ2_XXS";
     case GGML_IQ2_XS: return "IQ2_XS";
     case GGML_IQ3_XXS: return "IQ3_XXS";

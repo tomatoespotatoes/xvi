@@ -46,6 +46,9 @@
 /* ie_dot4_us / ie_dot4_ss / ie_sum_s8x4 / ie_byte: the verified core. On the
  * GPU ie_dot4_* is v_dot4_i32_iu8, on the host its model. */
 #include "../core/ie_core.h"
+#ifdef IE_IQ4_DEBUG
+#include <stdio.h>
+#endif
 
 /* ---------------------------------------------------------------- types */
 typedef unsigned char ie_rq_u8;
@@ -56,6 +59,8 @@ typedef unsigned long long ie_rq_u64;
 
 /* ggml tensor types handled here (the engine's common.h enum). */
 #define IE_RQ_Q2_K 10u
+#define IE_RQ_Q3_K 11u
+#define IE_RQ_IQ4_XS 23u
 #define IE_RQ_IQ2_XXS 16u
 #define IE_RQ_IQ2_XS 17u
 #define IE_RQ_IQ3_XXS 18u
@@ -76,6 +81,8 @@ static inline ie_rq_u32 ie_rq_bs(ie_rq_u32 type) {
     case IE_RQ_Q2_0: return 72u; /* switch on a runtime type (ie_gexp_raw*) keep the code they had before Q2_0 */
 #endif
     case IE_RQ_Q2_K: return 84u;
+    case IE_RQ_Q3_K: return 110u;
+    case IE_RQ_IQ4_XS: return 136u;
     case IE_RQ_IQ2_XXS: return 66u;
     case IE_RQ_IQ2_XS: return 74u;
     case IE_RQ_IQ3_XXS: return 98u;
@@ -1330,6 +1337,74 @@ static inline float ie_rq_sub_q2k(IE_RQP *row, ie_rq_u32 po, IE_RQP *xq, ie_rq_u
   return acc;
 }
 
+static inline float ie_rq_sub_q3k(IE_RQP *row, ie_rq_u32 po, IE_RQP *xq, ie_rq_u32 nb, ie_rq_u32 b) {
+#pragma clang fp contract(off)
+  /* Exact ggml block_q3_K (110 B): hmask[32], qs[64], 12-byte 6-bit
+     scales, f16 d at 108. Each 32-weight sub-block has two 16-weight scales. */
+  IE_RQF *da = (IE_RQF *)(xq + 32u * nb);
+  IE_RQP *pd = row + po;
+  const ie_rq_u32 s = b & 7u;
+  const float d = ie_rq_h2f(ie_rq_a16(pd, 108u));
+  const ie_rq_u32 aux0 = ie_rq_a32(pd, 96u), aux1 = ie_rq_a32(pd, 100u), aux2 = ie_rq_a32(pd, 104u);
+  const ie_rq_u32 sw0 = (aux0 & 0x0f0f0f0fu) | (((aux2 >> 0u) & 0x03030303u) << 4u);
+  const ie_rq_u32 sw1 = (aux1 & 0x0f0f0f0fu) | (((aux2 >> 2u) & 0x03030303u) << 4u);
+  const ie_rq_u32 sw2 = ((aux0 >> 4u) & 0x0f0f0f0fu) | (((aux2 >> 4u) & 0x03030303u) << 4u);
+  const ie_rq_u32 sw3 = ((aux1 >> 4u) & 0x0f0f0f0fu) | (((aux2 >> 6u) & 0x03030303u) << 4u);
+  const ie_rq_u32 sw = (s >> 1u) == 0u ? sw0 : (s >> 1u) == 1u ? sw1 : (s >> 1u) == 2u ? sw2 : sw3;
+  const ie_rq_u32 sc0 = (sw >> (8u * 2u * (s & 1u))) & 255u;
+  const ie_rq_u32 sc1 = (sw >> (8u * (2u * (s & 1u) + 1u))) & 255u;
+  const float dw0 = d * (float)((int)sc0 - 32), dw1 = d * (float)((int)sc1 - 32);
+  const ie_rq_u32 qbase = 32u + 32u * (s >> 2u);
+  const ie_rq_u32 shift = 2u * (s & 3u);
+  const ie_rq_u32 hshift = s;
+  IE_RQP *x0 = xq + 32u * b, *x1 = x0 + 16u;
+  ie_rq_u32 id0 = 0u, id1 = 0u;
+  for (ie_rq_u32 w = 0; w < 4u; w++) {
+    const ie_rq_u32 q0 = (ie_rq_a32(pd, qbase + 4u * w) >> shift) & 0x03030303u;
+    const ie_rq_u32 h0 = (ie_rq_a32(pd, 4u * w) >> hshift) & 0x01010101u;
+    const ie_rq_u32 m0 = (0x01010101u - h0) * 0xFCu;
+    id0 = ie_dot4_ss(id0, q0 + m0, ((const IE_RQU *)x0)[w]);
+    const ie_rq_u32 q1 = (ie_rq_a32(pd, qbase + 16u + 4u * w) >> shift) & 0x03030303u;
+    const ie_rq_u32 h1 = (ie_rq_a32(pd, 16u + 4u * w) >> hshift) & 0x01010101u;
+    const ie_rq_u32 m1 = (0x01010101u - h1) * 0xFCu;
+    id1 = ie_dot4_ss(id1, q1 + m1, ((const IE_RQU *)x1)[w]);
+  }
+  return da[b] * (dw0 * (float)(int)id0 + dw1 * (float)(int)id1);
+}
+
+static inline ie_rq_u32 ie_rq_iq4_lut(ie_rq_u32 q) {
+  /* nibble 0..15 -> signed value in [-8, 7] packed as bytes; subtract 8 after dot */
+  return (q & 0x0f0f0f0fu);
+}
+static inline unsigned ie_kv_lut(ie_rq_u32 e) {
+  static const signed char t[16] = {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+  return (unsigned)(int)t[e & 15u];
+}
+static inline float ie_rq_sub_iq4xs(IE_RQP *row, ie_rq_u32 po, IE_RQP *xq, ie_rq_u32 nb, ie_rq_u32 b) {
+#pragma clang fp contract(off)
+  /* Exact float dequantization of ggml IQ4_XS sub-block b (32 weights). */
+  IE_RQF *da = (IE_RQF *)(xq + 32u * nb);
+  const ie_rq_u32 ib = b & 7u;
+  IE_RQP *blk = row + po;
+  const float d = ie_rq_h2f(ie_rq_a16(blk, 0u));
+  const ie_rq_u32 sh = ie_rq_a16(blk, 2u);
+  const ie_rq_u32 sl = ie_rq_b(blk, 4u + (ib >> 1u));
+  const ie_rq_u32 ls = ((sl >> (4u * (ib & 1u))) & 15u) | (((sh >> (2u * ib)) & 3u) << 4u);
+  const float dl = d * (float)((int)ls - 32);
+  IE_RQP *qs = blk + 8u;
+  IE_RQP *x = xq + 32u * b;
+  float acc = 0.0f;
+  for (ie_rq_u32 j = 0; j < 16u; j++) {
+    const ie_rq_u32 qbyte = ie_rq_b(qs, 16u * ib + j);
+    const int w0 = (int)(signed char)ie_kv_lut(qbyte & 15u);
+    const int w1 = (int)(signed char)ie_kv_lut(qbyte >> 4u);
+    const int x0 = (int)(signed char)ie_rq_b(x, j);
+    const int x1 = (int)(signed char)ie_rq_b(x, j + 16u);
+    acc += dl * (float)(w0 * x0 + w1 * x1);
+  }
+  return da[b] * acc;
+}
+
 static inline float ie_rq_sub_iq2xxs(IE_RQP *row, ie_rq_u32 po, IE_RQP *xq, ie_rq_u32 nb, ie_rq_u32 b) {
 #pragma clang fp contract(off)
   /* d, qs[32] u16: 4 grid indices and 3 sign indices + the 4-bit scale per 32 weights. */
@@ -1560,6 +1635,8 @@ static inline float ie_rq_dot_sub(ie_rq_u32 type, IE_RQP *p, IE_RQP *xq, ie_rq_u
   float acc = 0.0f;
   switch (type) {
     case IE_RQ_Q2_K: acc += ie_rq_sub_q2k(p, 0u, xq, nb, b); break;
+    case IE_RQ_Q3_K: acc += ie_rq_sub_q3k(p, 0u, xq, nb, b); break;
+    case IE_RQ_IQ4_XS: acc += ie_rq_sub_iq4xs(p, 0u, xq, nb, b); break;
     case IE_RQ_IQ2_XXS: acc += ie_rq_sub_iq2xxs(p, 0u, xq, nb, b); break;
     case IE_RQ_IQ2_XS: acc += ie_rq_sub_iq2xs(p, 0u, xq, nb, b); break;
     case IE_RQ_IQ2_S: acc += ie_rq_sub_iq2s(p, 0u, xq, nb, b); break;
@@ -1580,6 +1657,8 @@ static inline float ie_rq_dot_sub(ie_rq_u32 type, IE_RQP *p, IE_RQP *xq, ie_rq_u
 static inline float ie_rq_dot_row(ie_rq_u32 type, IE_RQP *row, IE_RQP *xq, ie_rq_u32 nb, ie_rq_u32 b) {
   switch (type) {
     case IE_RQ_Q2_K: return ie_rq_sub_q2k(row, (b >> 3u) * 84u, xq, nb, b);
+    case IE_RQ_Q3_K: return ie_rq_sub_q3k(row, (b >> 3u) * 110u, xq, nb, b);
+    case IE_RQ_IQ4_XS: return ie_rq_sub_iq4xs(row, (b >> 3u) * 136u, xq, nb, b);
     case IE_RQ_IQ2_XXS: return ie_rq_sub_iq2xxs(row, (b >> 3u) * 66u, xq, nb, b);
     case IE_RQ_IQ2_XS: return ie_rq_sub_iq2xs(row, (b >> 3u) * 74u, xq, nb, b);
     case IE_RQ_IQ2_S: return ie_rq_sub_iq2s(row, (b >> 3u) * 82u, xq, nb, b);
@@ -1935,6 +2014,39 @@ static void ie_rq_dequant(ie_rq_u32 type, const ie_rq_u8 *p, float *y) {
             y[32u * s + 8u * l + j] = dw * (float)ie_byte(g1, j) * (((sm >> j) & 1u) != 0u ? -1.0f : 1.0f);
             y[32u * s + 8u * l + 4u + j] = dw * (float)ie_byte(g2, j) * (((sm >> (j + 4u)) & 1u) != 0u ? -1.0f : 1.0f);
           }
+        }
+      }
+      break;
+    }
+    case IE_RQ_Q3_K: {
+      const float d = ie_rq_h2f(ie_rq_hb16(p, 108u));
+      const ie_rq_u32 aux0 = ie_rq_hb32(p, 96u), aux1 = ie_rq_hb32(p, 100u), aux2 = ie_rq_hb32(p, 104u);
+      const ie_rq_u32 k1 = 0x03030303u, k2 = 0x0f0f0f0fu;
+      const ie_rq_u32 aw[4] = {(aux0 & k2) | (((aux2 >> 0u) & k1) << 4u), (aux1 & k2) | (((aux2 >> 2u) & k1) << 4u),
+                              ((aux0 >> 4u) & k2) | (((aux2 >> 4u) & k1) << 4u), ((aux1 >> 4u) & k2) | (((aux2 >> 6u) & k1) << 4u)};
+      uint8_t scales[16]; memcpy(scales, aw, 16);
+      int is = 0; uint8_t m = 1;
+      for (int j = 0; j < 256; j += 128) {
+        int shift = 0;
+        for (int jj = 0; jj < 4; ++jj) {
+          const float dl0 = d * (float)((int)scales[is++] - 32);
+          for (int l = 0; l < 16; ++l) { const int qv = (int)((p[32 + j / 4 + l] >> shift) & 3) - ((p[l] & m) ? 0 : 4); y[j + jj * 32 + l] = dl0 * qv; }
+          const float dl1 = d * (float)((int)scales[is++] - 32);
+          for (int l = 0; l < 16; ++l) { const int qv = (int)((p[32 + j / 4 + l + 16] >> shift) & 3) - ((p[l + 16] & m) ? 0 : 4); y[j + jj * 32 + 16 + l] = dl1 * qv; }
+          shift += 2; m <<= 1;
+        }
+      }
+      break;
+    }
+    case IE_RQ_IQ4_XS: {
+      const float d = ie_rq_h2f(ie_rq_hb16(p, 0u));
+      const ie_rq_u32 sh = ie_rq_hb16(p, 2u), sl = ie_rq_hb32(p, 4u);
+      for (ie_rq_u32 ib = 0; ib < 8u; ib++) {
+        const ie_rq_u32 ls = (((sl >> (4u * (ib % 2u))) & 15u) | (((sh >> (2u * ib)) & 3u) << 4u));
+        const float dl = d * (float)((int)ls - 32);
+        for (ie_rq_u32 j = 0; j < 16u; j++) {
+          y[32u * ib + j] = dl * (float)(int8_t)ie_kv_byte(ie_rq_hb(p, 8u + 16u * ib + j) & 15u);
+          y[32u * ib + j + 16u] = dl * (float)(int8_t)ie_kv_byte(ie_rq_hb(p, 8u + 16u * ib + j) >> 4);
         }
       }
       break;

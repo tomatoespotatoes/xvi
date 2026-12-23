@@ -209,6 +209,8 @@ static void print_usage(void) {
   puts("");
   puts("Unrecognized arguments beginning with -- are passed through to ie-serve.exe.");
   puts("Always uses Q8 KV, 270,336-token context by default, and auto-loads the matching mmproj.");
+  puts("Qwen4 launcher defaults: reasoning cap 16,384 tokens and loop penalty 1.05");
+  puts("(override with --reasoning-budget N and --dry-multiplier M).");
   puts("Vision and tool calling work on both models. Logs: logs\\rafer-<port>.log");
 }
 
@@ -231,7 +233,7 @@ static void print_state_status(const server_state *st, const char *http_body, DW
     if (d) draft = (unsigned)strtoul(d + 15, NULL, 10);
   }
   if (!id[0] && st && st->valid) {
-    snprintf(id, sizeof id, "%s", st->model == 0 ? "qwen4-35b-a3b" : "muse-glimmer-1.5-30b-uncensored");
+    snprintf(id, sizeof id, "%s", st->model == 0 ? "qwen4-35b-a3b" : "muse-glimmer-1.5-30b");
   }
   if (!ctx && st && st->valid) ctx = (unsigned)st->ctx;
   if (!chunk && st && st->valid) chunk = (unsigned)st->chunk;
@@ -239,7 +241,7 @@ static void print_state_status(const server_state *st, const char *http_body, DW
   if (!id[0]) { puts("rafer-rdna4 is not running on this port."); return; }
   char label[96];
   if (strstr(id, "qwen")) snprintf(label, sizeof label, "qwen4-35b-a3b");
-  else snprintf(label, sizeof label, "muse-glimmer-1.5-30b-uncensored");
+  else snprintf(label, sizeof label, "muse-glimmer-1.5-30b");
   printf("rafer-rdna4  %s  |  %u context  |  ", label, ctx);
   if (draft) printf("DFlash2 (%u)\n", draft); else puts("direct decode");
   printf("Chat  http://127.0.0.1:%d/    API  http://127.0.0.1:%d/v1", g_opt.port, g_opt.port);
@@ -638,7 +640,7 @@ static void fetch_one(const wchar_t *dir, const char *name_a, const wchar_t *nam
   wb_putc(&b, L' ');
   wchar_t url[MAX_PATHW];
   _snwprintf(url, MAX_PATHW,
-             L"https://huggingface.co/AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF/resolve/f20fac75066605b274f66f86defa22bc4533fe5f/%hs",
+             L"https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/resolve/main/%hs",
              name_a);
   wb_arg(&b, url);
   DWORD pid = 0;
@@ -660,16 +662,16 @@ static void do_fetch(void) {
   puts("Muse Glimmer 1.5: downloading/verifying files under models\\");
   wchar_t dir[MAX_PATHW];
   wcopy(dir, MAX_PATHW, g_models);
-  fetch_one(dir, "Muse-Glimmer-1.5-30B-Uncensored-RCO-8700M-IQ2_XXS_RM.gguf",
-            L"Muse-Glimmer-1.5-30B-Uncensored-RCO-8700M-IQ2_XXS_RM.gguf", 8699840960ULL,
-            "851d622f3d1d3571a660aa7f5afbc9f49846fa2ca2319f65d66f9e3f9563ea12");
+  fetch_one(dir, "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf",
+            L"Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf", 13442362880ULL,
+            "646f88d3fc5837a5d1c2a5e698c26669c800ca3a693ad069301708849ea984a5");
   if (g_opt.draft != 0) {
-    fetch_one(dir, "dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf", L"dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf",
-              1573620736ULL, "ade49be1cfe1eb9c697431ebd0c86533529207ce19bebc8b98d1ecabe755611a");
+    fetch_one(dir, "dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf", L"dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf",
+              1645665280ULL, "c3e5501f312c505bd77debe4094e45a192aa7b06ec0d7e3a7a3ce0492b15d076");
   }
-  fetch_one(dir, "mmproj-Muse-Glimmer-1.5-30B-Uncensored-F16.gguf",
-            L"mmproj-Muse-Glimmer-1.5-30B-Uncensored-F16.gguf", 3849174048ULL,
-            "c59b3318db3e93dda9c60a651b4fcbff81451540946b5ee46ea1dfe1a8d146c7");
+  fetch_one(dir, "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+            L"mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf", 2055298080ULL,
+            "8934867026bc5c3a34ae42a2fc56b122c30c4e3e8c6724c3ec5ab598371dc107");
   puts("Muse weights, drafter and vision mmproj verified. Qwen4 split GGUFs, drafter and mmproj must be placed in models\\ separately.");
 }
 
@@ -811,13 +813,15 @@ static void build_server_cmd(int model, wchar_t *weights, wchar_t *drafter, int 
   add_arg(cmd, L"--chunk");
   add_arg(cmd, num);
   add_arg(cmd, L"--name");
-  add_arg(cmd, model == 0 ? L"qwen4-35b-a3b" : L"muse-glimmer-1.5-30b-uncensored");
+  add_arg(cmd, model == 0 ? L"qwen4-35b-a3b" : L"muse-glimmer-1.5-30b");
   if (model == 0) {
     add_arg(cmd, L"--think-temp"); add_arg(cmd, L"0.6");
     add_arg(cmd, L"--temp"); add_arg(cmd, L"0.7");
     add_arg(cmd, L"--top-k"); add_arg(cmd, L"20");
     add_arg(cmd, L"--top-p"); add_arg(cmd, L"0.95");
     add_arg(cmd, L"--effort"); add_arg(cmd, L"medium");
+    add_arg(cmd, L"--reasoning-budget"); add_arg(cmd, L"16384");
+    add_arg(cmd, L"--dry-multiplier"); add_arg(cmd, L"1.05");
   } else {
     add_arg(cmd, L"--temp"); add_arg(cmd, L"1.0");
     add_arg(cmd, L"--top-k"); add_arg(cmd, L"64");
@@ -843,7 +847,7 @@ static void apply_model_env(int model, int use_draft, int have_mmproj) {
   if (have_mmproj) env_default(L"IE_IMAGE_MAX_TOKENS", L"4096");
   env_default(L"IE_TOK_SEG_CACHE", L"1");
   env_default(L"IE_STREAM_PACE", L"0");
-  env_default(L"IE_KV_GROW", L"1");
+  env_default(L"IE_KV_GROW", model == 1 ? L"0" : L"1");
   env_default(L"IE_KV_CHUNK_MB", L"2");
   env_default(L"IE_KV_PREMAP", L"1024");
   if (model == 0) {
@@ -1039,9 +1043,9 @@ int main(void) {
     if (!is_file(weights)) { fprintf(stderr, "rafer-rdna4: missing %ls\n", weights); LocalFree(argv); WSACleanup(); return 1; }
     if (!is_file(second)) { fprintf(stderr, "rafer-rdna4: missing matching Engram shard %ls\n", second); LocalFree(argv); WSACleanup(); return 1; }
   } else {
-    wjoin(weights, MAX_PATHW, g_models, L"Muse-Glimmer-1.5-30B-Uncensored-RCO-8700M-IQ2_XXS_RM.gguf");
-    wjoin(drafter, MAX_PATHW, g_models, L"dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf");
-    wjoin(mmproj, MAX_PATHW, g_models, L"mmproj-Muse-Glimmer-1.5-30B-Uncensored-F16.gguf");
+    wjoin(weights, MAX_PATHW, g_models, L"Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf");
+    wjoin(drafter, MAX_PATHW, g_models, L"dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf");
+    wjoin(mmproj, MAX_PATHW, g_models, L"mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf");
     if (!is_file(weights)) { fprintf(stderr, "rafer-rdna4: missing %ls (run rafer-rdna4.exe --fetch)\n", weights); LocalFree(argv); WSACleanup(); return 1; }
   }
   if (!is_file(g_serve) || !is_file(g_hsaco)) { fprintf(stderr, "rafer-rdna4: missing %ls or %ls\n", g_serve, g_hsaco); LocalFree(argv); WSACleanup(); return 1; }
@@ -1113,7 +1117,7 @@ int main(void) {
   wbuf cmd; wb_init(&cmd);
   build_server_cmd(g_opt.model, weights, drafter, use_draft, mmproj, have_mmproj, &cmd);
   printf("Loading %s  |  Q8 KV  |  %d context  |  chunk %d  |  DFlash2 %s%s\n",
-         g_opt.model == 0 ? "qwen4-35b-a3b" : "muse-glimmer-1.5-30b-uncensored",
+         g_opt.model == 0 ? "qwen4-35b-a3b" : "muse-glimmer-1.5-30b",
          g_opt.ctx, chunk, use_draft ? "on" : "off", have_mmproj ? "  |  vision" : "");
   fflush(stdout);
   wchar_t app[MAX_PATHW];
@@ -1187,7 +1191,7 @@ int main(void) {
     int code = 0;
     if (http_get(g_opt.port, "/v1/models", body, sizeof body, &code) && code == 200) {
       /* ensure this is our server's expected id */
-      if (strstr(body, g_opt.model == 0 ? "qwen4-35b-a3b" : "muse-glimmer-1.5-30b-uncensored")) { ready = 1; break; }
+      if (strstr(body, g_opt.model == 0 ? "qwen4-35b-a3b" : "muse-glimmer-1.5-30b")) { ready = 1; break; }
     }
     if (WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0) break;
     if (GetTickCount64() - t0 > 300000) break;
@@ -1219,3 +1223,4 @@ int main(void) {
   WSACleanup();
   return 0;
 }
+

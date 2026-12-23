@@ -20,8 +20,9 @@ This checkout keeps two model families: **Qwen4 35B A3B** and **Muse Glimmer 1.5
 
 ## Muse Glimmer 1.5 30B
 
-- `RCO-8700M-IQ2_XXS_RM` profile, Q8 KV, 1024-token chunks and `dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf` (Q4_0 DFlash2).
-- Raw prefill runs the Saluki IQ2/IQ3 kernels via `ie_requant_sb` + `ie_gemm_ri_*` (`IE_RAW_GEMM_I256` defaults on for `ARCH_MUSE`). The greedy token stream is identical to the baseline run.
+- `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf` profile (ISTA-DASLab, IQ3_S 3.24 bpw, highest quant in that repo), Q8 KV, 1024-token chunks, `mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` and `dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf` (Q4_K DFlash2).
+- Raw Q3_K is enabled in the loader (only IQ4_XS stays excluded from the raw gate): the vectorized `ie_rq_sub_q3k` uses the two 16-weight scales per 32-weight sub-block, exact per-block dot products, and 4-byte qs/hmask loads. Multi-token raw Q3_K kernels `ie_gemv_raw_q3k_tr4/_tr8/_tr16` handle verification and prefill; the single-token kernel handles decode. This avoids expanding Q3_K to Q8 at load and saves about 2.4 GB VRAM.
+- Muse's BF16 token embedding stays in pinned host memory as a direct lookup table (no GPU copy). Raw prefill runs Saluki IQ2/IQ3 kernels via `ie_requant_sb` + `ie_gemm_ri_*` (`IE_RAW_GEMM_I256` defaults on for `ARCH_MUSE`) and raw Q3_K kernels. The greedy token stream is identical to the baseline run.
 - Muse vision kernels live in `engine/kernels/ie_muse.inc` and `engine/kernels/ie_vision_muse.inc` (window-permuted 2D RoPE, exact erf GELU, channel-outer pixel shuffle and 3-layer projector). `engine/tests/muse_vision_test.c` checks GPU vs CPU parity, and `engine/tests/muse_pattern_test.c` checks the image-pattern outputs.
 
 ## Direct benchmark commands
@@ -33,7 +34,7 @@ PowerShell, from `rdna4-amd-infer`:
 $env:IE_KV_Q8 = '1'
 $env:IE_SALUKI_KERNELS = (Resolve-Path 'engine\build\ie_saluki_kernels.hsaco').Path
 $env:IE_QWEN4_EMBED_BF16 = '1'
-.\engine\build\ie-run.exe models\Muse-Glimmer-1.5-30B-Uncensored-RCO-8700M-IQ2_XXS_RM.gguf `
+.\engine\build\ie-run.exe models\Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf `
   --backend gpu --hsaco engine\build\ie_kernels_q8.hsaco --tokens-file logs\tok1024.ids `
   --n 129 --draft 0 --chunk 1024
 
@@ -43,4 +44,4 @@ Remove-Item Env:IE_SALUKI_KERNELS -ErrorAction SilentlyContinue
   --n 129 --draft 0 --chunk 1024
 ```
 
-Muse prefill is 2,040 t/s with Saluki enabled and falls to about 1,150 t/s when disabled. Qwen4 prefill is 4,514 t/s with Saluki disabled and drops to about 2,310 t/s when enabled. Add `$env:IE_PROFILE = '2'` to print kernel timings, or `--mmproj <file> --image <png>` to exercise vision input.
+Latest server-measured results through the native launcher at 270,336 Q8 context: Muse review prefill (5,739 tokens, 149 cached) **489 t/s**, code decode **124.8 t/s**, prose decode **66.3 t/s**; Qwen4 review prefill (6,167 tokens, 16 cached) **3,649 t/s**, code decode **258.2 t/s**, prose decode **139.4 t/s** (DFlash on for all decode numbers; see `status.txt` and per-model guides for ranges and no-draft notes). Add `$env:IE_PROFILE = '2'` to print kernel timings, or `--mmproj <file> --image <png>` to exercise vision input.

@@ -57,6 +57,7 @@ static inline __attribute__((always_inline)) float tr4_dot_sub(const ie_rq_u32 t
   IE_RQP *pd = row + po;
 
   switch (type) {
+    case IE_RQ_Q3_K: return ie_rq_sub_q3k(row, po, xb, nb, b);
     case IE_RQ_Q2_K: {
       IE_RQP *ps = row + (po + 2u * s);
       IE_RQP *pq = row + (po + (s >> 2u) * 32u);

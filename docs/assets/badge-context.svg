@@ -1,8 +1,8 @@
-﻿<svg xmlns="http://www.w3.org/2000/svg" width="152" height="32" viewBox="0 0 152 32">
-  <rect width="152" height="32" rx="8" fill="#0d1017"/>
-  <rect x="0.5" y="0.5" width="151" height="31" rx="7.5" fill="none" stroke="#262c3c"/>
-  <rect x="0" y="0" width="74" height="32" rx="8" fill="#161b26"/>
-  <rect x="66" y="0" width="8" height="32" fill="#161b26"/>
-  <text x="14" y="21" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="600" fill="#a8aebb">context</text>
-  <text x="86" y="21" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700" fill="#f5f5f5">256K Q8</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="152" height="32" viewBox="0 0 152 32">
+  <rect width="152" height="32" rx="8" fill="#160A2B"/>
+  <rect x="0.5" y="0.5" width="151" height="31" rx="7.5" fill="none" stroke="#3A2763"/>
+  <rect x="0" y="0" width="74" height="32" rx="8" fill="#23143F"/>
+  <rect x="66" y="0" width="8" height="32" fill="#23143F"/>
+  <text x="14" y="21" font-family="Space Grotesk, Segoe UI, Arial, sans-serif" font-size="13" font-weight="600" fill="#B9A8E0">context</text>
+  <text x="86" y="21" font-family="Space Grotesk, Segoe UI, Arial, sans-serif" font-size="13" font-weight="700" fill="#F1EAFF">256K Q8</text>
 </svg>

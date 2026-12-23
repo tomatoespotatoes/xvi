@@ -18,7 +18,7 @@ Sources:
 - Drafter: `https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/resolve/main/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (SHA-256 `f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2`)
 - Vision: `https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/resolve/main/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` (SHA-256 `8934867026bc5c3a34ae42a2fc56b122c30c4e3e8c6724c3ec5ab598371dc107`)
 
-`.\xvi.exe --fetch` downloads and verifies those three files with curl.
+`.\xvi.exe --muse --fetch` downloads and verifies those three files with curl.
 
 ### Drafter bake-off
 
@@ -54,7 +54,7 @@ The exact Q4_K embedding lookup avoids the 1.43 GB Q8_0 requantized copy and sav
 ## Launcher defaults and options
 
 ```powershell
-.\xvi.exe --fetch              # download/verify IQ3_XXS, Q8 mmproj and Meta INT4-Q4_K DFlash
+.\xvi.exe --muse --fetch       # download/verify IQ3_XXS, Q8 mmproj and Meta INT4-Q4_K DFlash
 .\xvi.exe --muse               # interactive chat page + API
 .\xvi.exe --muse --nowebui     # server only
 .\xvi.exe --muse --no-draft    # disable DFlash

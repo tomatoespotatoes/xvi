@@ -20,14 +20,14 @@ body:
     id: model
     attributes:
       label: Model file
-      placeholder: Inkling-2-Mini-Uncensored-IQ3_XXS.gguf
+      placeholder: Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf
     validations:
       required: true
   - type: input
     id: command
     attributes:
-      label: Command or script
-      placeholder: serve-inkling2.ps1 -Ctx 262144
+      label: Command
+      placeholder: xvi.exe --qwen --nowebui
   - type: input
     id: build
     attributes:
@@ -37,5 +37,5 @@ body:
     id: log
     attributes:
       label: Log
-      description: The `ie-serve` / `ie-run` output from startup to the failure.
+      description: The `ie-serve` / `xvi` output from startup to the failure.
       render: text

@@ -1,47 +1,59 @@
-﻿<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="400" viewBox="0 0 1200 400">
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="400" viewBox="0 0 1200 400">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#11141c"/>
-      <stop offset="1" stop-color="#05060a"/>
+      <stop offset="0" stop-color="#1C0D36"/>
+      <stop offset="1" stop-color="#12071F"/>
     </linearGradient>
-    <linearGradient id="acc" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#ff6a55"/>
-      <stop offset="1" stop-color="#d21f2b"/>
+    <linearGradient id="acc" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#B593FF"/>
+      <stop offset="1" stop-color="#7C2CF5"/>
     </linearGradient>
     <radialGradient id="glow" cx=".5" cy=".5" r=".5">
-      <stop offset="0" stop-color="#d21f2b" stop-opacity=".22"/>
-      <stop offset="1" stop-color="#d21f2b" stop-opacity="0"/>
+      <stop offset="0" stop-color="#7C2CF5" stop-opacity=".38"/>
+      <stop offset="1" stop-color="#7C2CF5" stop-opacity="0"/>
     </radialGradient>
-    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
-      <path d="M40 0 H0 V40" fill="none" stroke="#1f2430" stroke-width="1"/>
+    <pattern id="grid" width="48" height="48" patternUnits="userSpaceOnUse">
+      <path d="M48 0 H0 V48" fill="none" stroke="#2C1B4D" stroke-width="1"/>
     </pattern>
   </defs>
   <rect width="1200" height="400" fill="url(#bg)"/>
   <rect width="1200" height="400" fill="url(#grid)" opacity=".55"/>
-  <circle cx="1010" cy="90" r="320" fill="url(#glow)"/>
-  <rect x="56" y="64" width="150" height="150" rx="34" fill="#10131b"/>
-  <rect x="57.5" y="65.5" width="147" height="147" rx="32.5" fill="none" stroke="url(#acc)" stroke-opacity=".65" stroke-width="3"/>
-  <g transform="translate(56 64) scale(1.1719)">
-    <path d="M17.5 39 H28.5 L39 55 L49.5 39 H60.5 L45.5 66.5 L61 95 H50 L39 78.5 L28 95 H17 L32.5 66.5 Z" fill="#f5f5f5"/>
-    <path d="M63 39 H73.5 L81 79 L88.5 39 H99 L87 95 H75 Z" fill="url(#acc)"/>
-    <rect x="103.5" y="51" width="9" height="44" rx="1" fill="#f5f5f5"/>
-    <circle cx="108" cy="36" r="6" fill="#f5f5f5"/>
+  <circle cx="980" cy="80" r="340" fill="url(#glow)"/>
+  <g transform="translate(64 70) scale(0.86)">
+    <g fill="#B593FF">
+      <rect x="41" y="54" width="36" height="36" rx="5"/>
+      <rect x="87" y="54" width="36" height="36" rx="5"/>
+      <rect x="133" y="54" width="36" height="36" rx="5"/>
+      <rect x="41" y="100" width="36" height="36" rx="5"/>
+      <rect x="87" y="100" width="36" height="36" rx="5"/>
+      <rect x="133" y="100" width="36" height="36" rx="5"/>
+      <rect x="179" y="100" width="36" height="36" rx="5"/>
+      <rect x="41" y="146" width="36" height="36" rx="5"/>
+      <rect x="87" y="146" width="36" height="36" rx="5"/>
+      <rect x="133" y="146" width="36" height="36" rx="5"/>
+      <rect x="179" y="146" width="36" height="36" rx="5"/>
+      <rect x="41" y="192" width="36" height="36" rx="5"/>
+      <rect x="87" y="192" width="36" height="36" rx="5"/>
+      <rect x="133" y="192" width="36" height="36" rx="5"/>
+      <rect x="179" y="192" width="36" height="36" rx="5"/>
+    </g>
+    <rect x="195" y="28" width="36" height="36" rx="5" fill="#7C2CF5"/>
   </g>
-  <text x="240" y="146" font-family="Segoe UI, Arial, sans-serif" font-weight="700" font-size="96" fill="#f5f5f5" letter-spacing="-2">xvi</text>
-  <text x="246" y="190" font-family="Segoe UI, Arial, sans-serif" font-weight="600" font-size="21" fill="#a8aebb" letter-spacing="3.2">LOCAL INFERENCE ENGINE · RX 9070 / 9070 XT · gfx1201</text>
-  <rect x="56" y="262" width="1088" height="1" fill="#232838"/>
-  <g font-family="Segoe UI, Arial, sans-serif">
-    <rect x="56" y="292" width="250" height="72" rx="14" fill="#0d1017" stroke="#222738"/>
-    <text x="76" y="323" font-size="14" font-weight="600" fill="#8a91a0" letter-spacing="1.6">QWEN4 35B A3B PREFILL</text>
-    <text x="76" y="352" font-size="26" font-weight="700" fill="#f5f5f5">~6,000 t/s</text>
-    <rect x="322" y="292" width="250" height="72" rx="14" fill="#0d1017" stroke="#222738"/>
-    <text x="342" y="323" font-size="14" font-weight="600" fill="#8a91a0" letter-spacing="1.6">QWEN4 CODE DECODE</text>
-    <text x="342" y="352" font-size="26" font-weight="700" fill="#f5f5f5">245-258 t/s</text>
-    <rect x="588" y="292" width="250" height="72" rx="14" fill="#0d1017" stroke="#222738"/>
-    <text x="608" y="323" font-size="14" font-weight="600" fill="#8a91a0" letter-spacing="1.6">MUSE PREFILL</text>
-    <text x="608" y="352" font-size="26" font-weight="700" fill="#f5f5f5">~1,950 t/s</text>
-    <rect x="854" y="292" width="290" height="72" rx="14" fill="#0d1017" stroke="#222738"/>
-    <text x="874" y="323" font-size="14" font-weight="600" fill="#8a91a0" letter-spacing="1.6">CONTEXT · VISION · TOOLS</text>
-    <text x="874" y="352" font-size="26" font-weight="700" fill="url(#acc)">256K Q8</text>
+  <text x="310" y="170" font-family="Space Grotesk, Segoe UI, Arial, sans-serif" font-weight="700" font-size="112" fill="#F1EAFF" letter-spacing="-4">xvi</text>
+  <text x="318" y="212" font-family="Space Grotesk, Segoe UI, Arial, sans-serif" font-weight="500" font-size="21" fill="#B9A8E0">native inference engine, RX 9070 / RX 9070 XT, gfx1201</text>
+  <rect x="64" y="272" width="1072" height="1" fill="#35235A"/>
+  <g font-family="Space Grotesk, Segoe UI, Arial, sans-serif">
+    <rect x="64" y="298" width="250" height="70" rx="16" fill="#1F1238" stroke="#3A2763"/>
+    <text x="84" y="327" font-size="13" font-weight="500" fill="#B9A8E0">Qwen4 16K prefill</text>
+    <text x="84" y="355" font-size="25" font-weight="700" fill="#F1EAFF">~6,500 t/s</text>
+    <rect x="328" y="298" width="250" height="70" rx="16" fill="#1F1238" stroke="#3A2763"/>
+    <text x="348" y="327" font-size="13" font-weight="500" fill="#B9A8E0">Qwen4 code decode</text>
+    <text x="348" y="355" font-size="25" font-weight="700" fill="#F1EAFF">245-258 t/s</text>
+    <rect x="592" y="298" width="250" height="70" rx="16" fill="#1F1238" stroke="#3A2763"/>
+    <text x="612" y="327" font-size="13" font-weight="500" fill="#B9A8E0">Muse Glimmer prefill</text>
+    <text x="612" y="355" font-size="25" font-weight="700" fill="#F1EAFF">~1,950 t/s</text>
+    <rect x="856" y="298" width="280" height="70" rx="16" fill="#1F1238" stroke="#3A2763"/>
+    <text x="876" y="327" font-size="13" font-weight="500" fill="#B9A8E0">context, vision, tools</text>
+    <text x="876" y="355" font-size="25" font-weight="700" fill="url(#acc)">256K Q8</text>
   </g>
 </svg>

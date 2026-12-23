@@ -1,19 +1,26 @@
-﻿<svg xmlns="http://www.w3.org/2000/svg" width="512" height="128" viewBox="0 0 512 128">
-  <defs>
-    <linearGradient id="acc" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#ff6a55"/>
-      <stop offset="1" stop-color="#d21f2b"/>
-    </linearGradient>
-  </defs>
-  <g transform="translate(8 8) scale(0.875)">
-    <rect width="128" height="128" rx="28" fill="#12151e"/>
-    <rect x="1.5" y="1.5" width="125" height="125" rx="26.5" fill="none" stroke="url(#acc)" stroke-opacity=".55" stroke-width="2"/>
-    <path d="M17.5 39 H28.5 L39 55 L49.5 39 H60.5 L45.5 66.5 L61 95 H50 L39 78.5 L28 95 H17 L32.5 66.5 Z" fill="#f5f5f5"/>
-    <path d="M63 39 H73.5 L81 79 L88.5 39 H99 L87 95 H75 Z" fill="url(#acc)"/>
-    <rect x="103.5" y="51" width="9" height="44" rx="1" fill="#f5f5f5"/>
-    <circle cx="108" cy="36" r="6" fill="#f5f5f5"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="160" viewBox="0 0 640 160">
+  <rect width="640" height="160" rx="24" fill="#160A2B"/>
+  <g transform="translate(28 30) scale(0.39)">
+    <g fill="#B593FF">
+      <rect x="41" y="54" width="36" height="36" rx="5"/>
+      <rect x="87" y="54" width="36" height="36" rx="5"/>
+      <rect x="133" y="54" width="36" height="36" rx="5"/>
+      <rect x="41" y="100" width="36" height="36" rx="5"/>
+      <rect x="87" y="100" width="36" height="36" rx="5"/>
+      <rect x="133" y="100" width="36" height="36" rx="5"/>
+      <rect x="179" y="100" width="36" height="36" rx="5"/>
+      <rect x="41" y="146" width="36" height="36" rx="5"/>
+      <rect x="87" y="146" width="36" height="36" rx="5"/>
+      <rect x="133" y="146" width="36" height="36" rx="5"/>
+      <rect x="179" y="146" width="36" height="36" rx="5"/>
+      <rect x="41" y="192" width="36" height="36" rx="5"/>
+      <rect x="87" y="192" width="36" height="36" rx="5"/>
+      <rect x="133" y="192" width="36" height="36" rx="5"/>
+      <rect x="179" y="192" width="36" height="36" rx="5"/>
+    </g>
+    <rect x="195" y="28" width="36" height="36" rx="5" fill="#7C2CF5"/>
   </g>
-  <text x="140" y="84" font-family="Segoe UI, Arial, sans-serif" font-weight="700" font-size="68" fill="#f5f5f5" letter-spacing="-1">xvi</text>
-  <rect x="236" y="66" width="268" height="2" fill="#d21f2b" opacity=".8"/>
-  <text x="238" y="60" font-family="Segoe UI, Arial, sans-serif" font-weight="600" font-size="17" fill="#9aa0ad" letter-spacing="2.5">LOCAL LLM ENGINE FOR RX 9070 XT</text>
+  <text x="146" y="104" font-family="Space Grotesk, Segoe UI, Arial, sans-serif" font-weight="700" font-size="88" fill="#F1EAFF" letter-spacing="-3">xvi</text>
+  <text x="316" y="76" font-family="Space Grotesk, Segoe UI, Arial, sans-serif" font-weight="500" font-size="19" fill="#B9A8E0">local inference engine for</text>
+  <text x="316" y="102" font-family="Space Grotesk, Segoe UI, Arial, sans-serif" font-weight="500" font-size="19" fill="#B9A8E0">RX 9070 / RX 9070 XT</text>
 </svg>

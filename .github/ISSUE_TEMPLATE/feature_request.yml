@@ -1,15 +1,15 @@
 name: Feature request
-description: A model, quant or option you want to run
+description: A change or option you want
 labels: [enhancement]
 body:
   - type: markdown
     attributes:
-      value: Planned work is listed on the [Roadmap](https://github.com/SaloQT/rdna4-amd-infer/issues/29). Comment there if your request is already on it.
+      value: This engine only supports Qwen4 35B A3B and Muse Glimmer 1.5 30B on RX 9070 / RX 9070 XT.
   - type: input
     id: model
     attributes:
       label: Model and quant
-      placeholder: Inkling-2-Mini-UD-Q4_K_M
+      placeholder: Qwen4 35B A3B or Muse Glimmer 1.5 30B
     validations:
       required: true
   - type: input
@@ -23,6 +23,6 @@ body:
     id: today
     attributes:
       label: What you run today and what should change
-      description: For example the llama.cpp command you use now, its speed and context, and what you want from this engine.
+      description: For example the command you use now, its speed and context, and what you want from this engine.
     validations:
       required: true

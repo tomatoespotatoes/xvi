@@ -5,16 +5,16 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="color-scheme" content="dark">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; form-action 'none'; base-uri 'none'">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 128 128%27%3E%3Crect width=%27128%27 height=%27128%27 rx=%2728%27 fill=%27%2312151e%27/%3E%3Cpath d=%27M17.5 39H28.5L39 55L49.5 39H60.5L45.5 66.5L61 95H50L39 78.5L28 95H17L32.5 66.5Z%27 fill=%27%23f5f5f5%27/%3E%3Cpath d=%27M63 39H73.5L81 79L88.5 39H99L87 95H75Z%27 fill=%27%23e23a33%27/%3E%3Crect x=%27103.5%27 y=%2751%27 width=%279%27 height=%2744%27 fill=%27%23f5f5f5%27/%3E%3Ccircle cx=%27108%27 cy=%2736%27 r=%276%27 fill=%27%23f5f5f5%27/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 256 256%27%3E%3Crect width=%27256%27 height=%27256%27 rx=%2752%27 fill=%27%23160A2B%27/%3E%3Cg fill=%27%23B593FF%27%3E%3Crect x=%2744%27 y=%2758%27 width=%2736%27 height=%2736%27 rx=%276%27/%3E%3Crect x=%2790%27 y=%2758%27 width=%2736%27 height=%2736%27 rx=%276%27/%3E%3Crect x=%27136%27 y=%2758%27 width=%2736%27 height=%2736%27 rx=%276%27/%3E%3Crect x=%2744%27 y=%27104%27 width=%2736%27 height=%2736%27 rx=%276%27/%3E%3Crect x=%2790%27 y=%27104%27 width=%2736%27 height=%2736%27 rx=%276%27/%3E%3Crect x=%27136%27 y=%27104%27 width=%2736%27 height=%2736%27 rx=%276%27/%3E%3Crect x=%27182%27 y=%27104%27 width=%2736%27 height=%2736%27 rx=%276%27/%3E%3Crect x=%2744%27 y=%27150%27 width=%2736%27 height=%2736%27 rx=%276%27/%3E%3Crect x=%2790%27 y=%27150%27 width=%2736%27 height=%2736%27 rx=%276%27/%3E%3Crect x=%27136%27 y=%27150%27 width=%2736%27 height=%2736%27 rx=%276%27/%3E%3Crect x=%27182%27 y=%27150%27 width=%2736%27 height=%2736%27 rx=%276%27/%3E%3Crect x=%2744%27 y=%27196%27 width=%2736%27 height=%2736%27 rx=%276%27/%3E%3Crect x=%2790%27 y=%27196%27 width=%2736%27 height=%2736%27 rx=%276%27/%3E%3Crect x=%27136%27 y=%27196%27 width=%2736%27 height=%2736%27 rx=%276%27/%3E%3Crect x=%27182%27 y=%27196%27 width=%2736%27 height=%2736%27 rx=%276%27/%3E%3C/g%3E%3Crect x=%27200%27 y=%2732%27 width=%2736%27 height=%2736%27 rx=%276%27 fill=%27%237C2CF5%27/%3E%3C/svg%3E">
 <title>xvi</title>
 <style>
 :root {
   color-scheme: dark;
-  --paper: #000; --panel: #0a0a0a; --panel2: #111; --ink: #f5f5f5; --sub: #a3a3a3; --faint: #6b6b6b;
-  --line: #1f1f1f; --low: #141414; --accent: #f5f5f5; --accent-ink: #fff;
-  --green: #6ee7a8; --alert: #ff6b6b; --shade: #0008;
+  --paper: #160A2B; --panel: #1D1036; --panel2: #241542; --ink: #F1EAFF; --sub: #B9A8E0; --faint: #8B7BB5;
+  --line: #35235A; --low: #241640; --accent: #B593FF; --accent-ink: #fff;
+  --green: #8EE6B4; --alert: #ff8a8a; --shade: #0a041688;
   --measure: min(840px, calc(100vw - 40px));
-  font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  font-family: "Space Grotesk", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
 }
 * { box-sizing: border-box }
 body { margin: 0; color: var(--ink); background: var(--paper); height: 100vh; height: 100dvh;
@@ -24,7 +24,7 @@ button, select { cursor: pointer; border: 0; background: none; padding: 0 }
 button { display: inline-flex; align-items: center; justify-content: center; gap: 8px;
   font-size: 14px; font-weight: 500; border-radius: 9px; transition: background 140ms ease, color 140ms ease, border-color 140ms ease }
 button:hover, summary:hover { background: var(--low) }
-:focus-visible { outline: 2px solid #5b8def; outline-offset: 2px }
+:focus-visible { outline: 2px solid #B593FF; outline-offset: 2px }
 button:disabled { opacity: .42; cursor: default }
 [hidden] { display: none!important }
 svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.7;
@@ -37,7 +37,7 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
   gap: 12px; border-bottom: 1px solid var(--line); background: var(--paper) }
 .brand { font-weight: 620; font-size: 17px; letter-spacing: -.3px; gap: 9px; white-space: nowrap }
 .brand svg { width: 26px; height: 26px }
-.mark { fill: var(--ink); stroke: none }
+.mark { fill: none; stroke: none }
 .divider { height: 20px; width: 1px; margin-left: 4px; background: var(--line) }
 .spacer { flex: 1 }
 summary { gap: 7px; font-size: 13px; font-weight: 520; padding: 7px 9px; border-radius: 8px;
@@ -55,7 +55,7 @@ details { position: relative }
 .light { width: 6px; height: 6px; border-radius: 50%; background: var(--faint) }
 .online .light { background: var(--green); box-shadow: 0 0 6px var(--green) }
 #new { padding: 8px 12px; background: transparent; border: 1px solid var(--line); color: var(--sub) }
-#new:hover { border-color: #3a3a3a; color: var(--ink); background: var(--low) }
+#new:hover { border-color: #5B3FA0; color: var(--ink); background: var(--low) }
 .square { width: 34px; height: 34px; color: var(--sub) }
 main { display: flex; flex: 1; min-height: 0; flex-direction: column }
 #feed { flex: 1; overflow-y: auto; overscroll-behavior: contain; scroll-behavior: auto; scrollbar-gutter: stable both-edges }
@@ -77,17 +77,17 @@ main { display: flex; flex: 1; min-height: 0; flex-direction: column }
 .busy .status { animation: breathe 1.6s ease-in-out infinite }
 @keyframes breathe { 50% { opacity: .4 } }
 @media (prefers-reduced-motion: reduce) { .busy .status { animation: none } }
-.thinking { margin: -2px 0 14px; padding: 0 0 0 13px; border-left: 2px solid #2a2a2a }
+.thinking { margin: -2px 0 14px; padding: 0 0 0 13px; border-left: 2px solid #4A3578 }
 .thinking summary { display: inline-flex; gap: 6px; padding: 3px 6px; margin-left: -6px; font-size: 12px;
   font-weight: 550; color: var(--faint); background: none }
-.thinking summary::before { content: "▸"; font-size: 11px; line-height: 1.4; transition: transform 120ms ease }
+.thinking summary::before { content: ""; display: inline-block; width: 0; height: 0; border-left: 5px solid currentColor; border-top: 4px solid transparent; border-bottom: 4px solid transparent; transition: transform 120ms ease }
 .thinking[open] summary::before { transform: rotate(90deg) }
 .thinking summary:hover { background: var(--low); color: var(--sub) }
-.thinkText { margin: 6px 0 0; white-space: pre-wrap; color: #8f8f96; font-size: 13px; line-height: 1.6;
+.thinkText { margin: 6px 0 0; white-space: pre-wrap; color: #9C8AC4; font-size: 13px; line-height: 1.6;
   max-height: 360px; overflow: auto; padding-right: 6px }
 code, pre { font-family: "Cascadia Code", Consolas, monospace; font-size: .9em }
-code { background: var(--low); padding: .1em .35em; border-radius: 4px; color: #d4d4d8 }
-pre { max-width: 100%; padding: 15px; overflow-x: auto; margin: 0; line-height: 1.55; tab-size: 4; color: #d4d4d8 }
+code { background: var(--low); padding: .1em .35em; border-radius: 4px; color: #E6DDFF }
+pre { max-width: 100%; padding: 15px; overflow-x: auto; margin: 0; line-height: 1.55; tab-size: 4; color: #E6DDFF }
 .snippet { margin: 14px 0; background: var(--panel); border: 1px solid var(--line);
   border-radius: 10px; overflow: hidden; white-space: normal }
 .snippet div { display: flex; align-items: center; justify-content: space-between; padding: 5px 10px 5px 15px;
@@ -109,11 +109,11 @@ pre { max-width: 100%; padding: 15px; overflow-x: auto; margin: 0; line-height: 
 #intro p { margin: 10px 0 0; color: var(--faint); font-size: 14px }
 #composer { background: var(--panel); border: 1px solid var(--line); border-radius: 16px;
   box-shadow: 0 10px 36px var(--shade); overflow: hidden }
-#composer:focus-within { border-color: #353535 }
+#composer:focus-within { border-color: #7C2CF5 }
 textarea { background: transparent; width: 100%; font-size: 16px; line-height: 1.55; padding: 16px 18px 0;
   display: block; resize: none; outline: none!important; border: none; min-height: 60px; max-height: min(34vh, 280px) }
 .empty textarea { min-height: 82px }
-textarea::placeholder { color: #555; opacity: .9 }
+textarea::placeholder { color: #7A68A8; opacity: .9 }
 .tools { padding: 6px 10px 10px; gap: 4px }
 .choice { position: relative; gap: 5px; color: var(--sub); font-size: 13px; padding: 0 9px;
   height: 32px; border-radius: 8px }
@@ -122,18 +122,18 @@ textarea::placeholder { color: #555; opacity: .9 }
 .choice select { font-weight: 500; appearance: none; padding: 0 20px 0 2px; height: 100%; color: var(--sub); font-size: 13px }
 .choice option { color: var(--ink); background: var(--panel2) }
 .choice svg:last-child { position: absolute; right: 9px; width: 13px }
-#send { height: 36px; width: 36px; border-radius: 50%; background: var(--ink); color: var(--paper) }
-#send:disabled { background: var(--low); color: var(--faint); opacity: 1 }
-#send:hover:enabled { background: #d4d4d8; color: #000 }
+#send { height: 36px; width: 36px; border-radius: 50%; background: #B593FF; color: #160A2B }
+#send:disabled { background: var(--low); color: #6B5A96; opacity: 1 }
+#send:hover:enabled { background: #FFFFFF; color: #160A2B }
 #send svg { width: 20px; height: 20px; stroke-width: 2.1 }
-.tips { justify-content: space-between; color: #575757; font-size: 11.5px; padding: 10px 8px 0; gap: 12px }
+.tips { justify-content: space-between; color: #7A68A8; font-size: 11.5px; padding: 10px 8px 0; gap: 12px }
 #meter { font-variant-numeric: tabular-nums }
 .empty .tips { justify-content: center; padding-top: 18px }
 .empty #keys { display: none }
 .empty .proposals { display: flex; justify-content: center; flex-wrap: wrap; gap: 8px; margin: 22px 0 0 }
 .proposals button { border: 1px solid var(--line); border-radius: 999px; padding: 8px 14px; color: var(--sub);
   font-size: 12.5px; background: transparent }
-.proposals button:hover { background: var(--panel2); border-color: #333; color: var(--ink) }
+.proposals button:hover { background: var(--panel2); border-color: #7C2CF5; color: var(--ink) }
 .proposals svg { width: 15px; height: 15px }
 .files { flex-wrap: wrap; gap: 5px; padding: 12px 15px 0 }
 .files:empty { display: none }
@@ -172,7 +172,7 @@ textarea::placeholder { color: #555; opacity: .9 }
 </head>
 <body>
 <svg id="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-  <symbol id="mark" viewBox="0 0 128 128"><defs><linearGradient id="xvibg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1a1f2c"/><stop offset="1" stop-color="#08090e"/></linearGradient><linearGradient id="xviacc" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ff6a55"/><stop offset="1" stop-color="#d21f2b"/></linearGradient></defs><rect width="128" height="128" rx="28" fill="url(#xvibg)"/><rect x="1.5" y="1.5" width="125" height="125" rx="26.5" fill="none" stroke="url(#xviacc)" stroke-opacity=".55" stroke-width="2"/><path d="M17.5 39H28.5L39 55L49.5 39H60.5L45.5 66.5L61 95H50L39 78.5L28 95H17L32.5 66.5Z" fill="#f5f5f5"/><path d="M63 39H73.5L81 79L88.5 39H99L87 95H75Z" fill="url(#xviacc)"/><rect x="103.5" y="51" width="9" height="44" rx="1" fill="#f5f5f5"/><circle cx="108" cy="36" r="6" fill="#f5f5f5"/></symbol>
+  <symbol id="mark" viewBox="0 0 256 256"><g fill="#B593FF"><rect x="44" y="58" width="36" height="36" rx="6"/><rect x="90" y="58" width="36" height="36" rx="6"/><rect x="136" y="58" width="36" height="36" rx="6"/><rect x="44" y="104" width="36" height="36" rx="6"/><rect x="90" y="104" width="36" height="36" rx="6"/><rect x="136" y="104" width="36" height="36" rx="6"/><rect x="182" y="104" width="36" height="36" rx="6"/><rect x="44" y="150" width="36" height="36" rx="6"/><rect x="90" y="150" width="36" height="36" rx="6"/><rect x="136" y="150" width="36" height="36" rx="6"/><rect x="182" y="150" width="36" height="36" rx="6"/><rect x="44" y="196" width="36" height="36" rx="6"/><rect x="90" y="196" width="36" height="36" rx="6"/><rect x="136" y="196" width="36" height="36" rx="6"/><rect x="182" y="196" width="36" height="36" rx="6"/></g><rect x="200" y="32" width="36" height="36" rx="6" fill="#7C2CF5"/></symbol>
   <symbol id="plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
   <symbol id="arrow" viewBox="0 0 24 24"><path d="M12 19V5m-7 7 7-7 7 7"/></symbol>
   <symbol id="stop" viewBox="0 0 24 24"><rect fill="currentColor" x="6" y="6" width="12" height="12" rx="2"/></symbol>
@@ -202,7 +202,7 @@ textarea::placeholder { color: #555; opacity: .9 }
 <main class="empty" id="main">
   <section id="intro">
     <h1>What can I help with?</h1>
-    <p>Local · private · 256K context</p>
+    <p>Local, private, 256K context</p>
   </section>
   <section id="feed" aria-label="Conversation"><div id="thread"></div></section>
   <div class="dock">
@@ -216,9 +216,9 @@ textarea::placeholder { color: #555; opacity: .9 }
         <label class="choice"><svg><use href="#tune"/></svg>
           <select id="effort" aria-label="Reasoning">
             <option value="off">Direct</option>
-            <option value="low">Think · Low</option>
-            <option value="medium">Think · Medium</option>
-            <option value="high">Think · High</option>
+            <option value="low">Think, low</option>
+            <option value="medium">Think, medium</option>
+            <option value="high">Think, high</option>
           </select>
           <svg><use href="#chevron"/></svg>
         </label>
@@ -231,7 +231,7 @@ textarea::placeholder { color: #555; opacity: .9 }
       <button type="button" data-prompt="Summarize this document. Include the key decisions and any open questions.&#10;&#10;"><svg><use href="#text"/></svg>Summarize a file</button>
       <button type="button" data-prompt="Help me write a clear, concise draft about "><svg><use href="#write"/></svg>Write a draft</button>
     </div>
-    <div class="tips"><span id="meter"></span><span id="keys">Enter to send · Shift + Enter for a new line</span></div>
+    <div class="tips"><span id="meter"></span><span id="keys">Enter to send, Shift + Enter for a new line</span></div>
   </div>
 </main>
 <script>
@@ -308,7 +308,7 @@ async function connect() {
                       model.id.startsWith('qwen4-') ? 'Qwen4 35B A3B' : model.id;
     $('model').textContent = shortName;
     $('model-id').textContent = model.id;
-    $('config').textContent = [fmt(model.context_length) + ' context tokens', model.draft_tokens ? 'DFlash2' : 'Direct decode'].join(' · ');
+    $('config').textContent = [fmt(model.context_length) + ' context tokens', model.draft_tokens ? 'DFlash2' : 'Direct decode'].join(', ');
     $('device').classList.add('online');
     $('connection').textContent = 'Local';
     if (changed) showUsage();
@@ -442,8 +442,8 @@ function statsLine(reply, usage, text) {
       stats.append(value);
     }
     if (usage.mtp_tokens_per_step) stats.append(el('span', '', 'MTP ' + g2(usage.mtp_tokens_per_step)));
-    stats.append(el('span','', fmt(usage.prompt_tokens) + ' in · ' + fmt(usage.completion_tokens) + ' out' +
-      (cached ? ' · ' + fmt(cached) + ' cached' : '')));
+    stats.append(el('span','', fmt(usage.prompt_tokens) + ' in, ' + fmt(usage.completion_tokens) + ' out' +
+      (cached ? ', ' + fmt(cached) + ' cached' : '')));
     showUsage(usage.total_tokens);
   }
   reply.append(stats);
@@ -499,7 +499,7 @@ async function submit() {
         const pct = Math.max(0, Math.min(100, p.percent ?? (p.total ? 100 * p.processed / p.total : 0)));
         const slots = 20, fill = Math.round(pct * slots / 100);
         status.textContent = 'Prefill ' + pct.toFixed(1) + '% |' + '#'.repeat(fill) + '.'.repeat(slots - fill) +
-          '| ' + fmt(p.processed) + '/' + fmt(p.total) + ' · ' + g2(p.tokens_per_second) + ' t/s';
+          '| ' + fmt(p.processed) + '/' + fmt(p.total) + ', ' + g2(p.tokens_per_second) + ' t/s';
         showUsage(p.processed);
       }
       usage = chunk.usage || usage;

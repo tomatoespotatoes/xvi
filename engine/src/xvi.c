@@ -204,7 +204,7 @@ static void print_usage(void) {
   puts("  --restart            Restart the managed server even if it is already running.");
   puts("  --status             Print the active server on this port.");
   puts("  --stop               Stop the managed server on this port.");
-  puts("  --fetch              Download/verify Muse weights, drafter and mmproj with curl.");
+  puts("  --fetch              Download/verify model files with curl (both models, or add --qwen / --muse).");
   puts("  --dry-run            Print the server command without launching it.");
   puts("  --help               Show this help.");
   puts("  --version            Show version.");
@@ -695,26 +695,362 @@ static void fetch_one(const wchar_t *dir, const char *name_a, const wchar_t *nam
   puts("verified");
 }
 
+/* Convert RadixArk's Qwen4-35B-A3B-Dflash2 model.safetensors into the Q8_0 GGUF
+ * that the launcher expects at models\dflash2\qwen4-dflash2-q8_0.gguf.  The
+ * output is byte-identical to scripts/qwen4_dflash_convert.py with the gguf
+ * python writer. */
+typedef struct {
+  char src[128];
+  char dst[128];
+  int is_codebook;
+  int ndim;
+  uint64_t shape[2];
+  uint64_t start, end;
+} dflash_tensor;
+
+static const struct { const char *src, *dst; int cb; } dflash_fixed[] = {
+  {"hidden_norm.weight", "enc.output_norm.weight", 0},
+  {"norm.weight", "output_norm.weight", 0},
+  {"fc.weight", "fc.weight", 0},
+  {"candidate_selector.hidden_projection.weight", "selector_hidden.weight", 0},
+  {"candidate_selector.predecessor_codebook", "selector_predecessor.weight", 1},
+  {"candidate_selector.successor_codebook", "selector_successor.weight", 1},
+};
+static const struct { const char *src, *dst; int cb; } dflash_parts[] = {
+  {"input_layernorm.weight", "attn_norm.weight", 0},
+  {"post_attention_layernorm.weight", "ffn_norm.weight", 0},
+  {"self_attn.q_norm.weight", "attn_q_norm.weight", 0},
+  {"self_attn.k_norm.weight", "attn_k_norm.weight", 0},
+  {"self_attn.q_proj.weight", "attn_q.weight", 0},
+  {"self_attn.k_proj.weight", "attn_k.weight", 0},
+  {"self_attn.v_proj.weight", "attn_v.weight", 0},
+  {"self_attn.o_proj.weight", "attn_output.weight", 0},
+  {"mlp.gate_proj.weight", "ffn_gate.weight", 0},
+  {"mlp.up_proj.weight", "ffn_up.weight", 0},
+  {"mlp.down_proj.weight", "ffn_down.weight", 0},
+  {"attention_conv.base_kernel", "attn_conv_base", 0},
+  {"mlp_conv.base_kernel", "ffn_conv_base", 0},
+  {"attention_conv.kernel_projection.weight", "attn_conv_proj.weight", 0},
+  {"mlp_conv.kernel_projection.weight", "ffn_conv_proj.weight", 0},
+};
+
+static uint16_t xvi_f32_to_f16(float f) {
+  uint32_t x;
+  memcpy(&x, &f, 4);
+  uint32_t sign = (x >> 16) & 0x8000u;
+  uint32_t exp = (x >> 23) & 0xffu;
+  uint32_t man = x & 0x7fffffu;
+  if (exp == 0xffu) return (uint16_t)(sign | 0x7c00u | (man ? 0x200u : 0u));
+  int nex = (int)exp - 127 + 15;
+  if (nex >= 31) return (uint16_t)(sign | 0x7c00u);
+  if (nex <= 0) {
+    if (nex < -10) return (uint16_t)sign;
+    man |= 0x800000u;
+    uint32_t shift = (uint32_t)(14 - nex);
+    uint32_t half = 1u << (shift - 1);
+    uint32_t m = man >> shift;
+    if ((man & (half | ((1u << shift) - 1))) > half) m++;
+    return (uint16_t)(sign | m);
+  }
+  uint32_t m = man >> 13;
+  uint32_t rem = man & 0x1fffu;
+  if (rem > 0x1000u || (rem == 0x1000u && (m & 1u))) {
+    m++;
+    if (m == 0x400u) { m = 0; nex++; if (nex >= 31) return (uint16_t)(sign | 0x7c00u); }
+  }
+  return (uint16_t)(sign | ((uint32_t)nex << 10) | m);
+}
+
+static float xvi_bf16_to_f32(uint16_t v) {
+  uint32_t u = (uint32_t)v << 16;
+  float f;
+  memcpy(&f, &u, 4);
+  return f;
+}
+
+static void xvi_put_u32(FILE *f, uint32_t v) { fwrite(&v, 4, 1, f); }
+static void xvi_put_u64(FILE *f, uint64_t v) { fwrite(&v, 8, 1, f); }
+static void xvi_put_f32(FILE *f, float v) { fwrite(&v, 4, 1, f); }
+static void xvi_put_str(FILE *f, const char *s) { uint64_t n = strlen(s); xvi_put_u64(f, n); fwrite(s, 1, (size_t)n, f); }
+
+static int dflash_parse_tensor(const char *hdr, dflash_tensor *t) {
+  char pat[256];
+  snprintf(pat, sizeof pat, "\"%s\":{", t->src);
+  const char *p = strstr(hdr, pat);
+  if (!p) return 0;
+  p += strlen(pat);
+  const char *dt = strstr(p, "\"dtype\":\"");
+  if (!dt || strncmp(dt + 9, "BF16", 4) != 0) return 0;
+  const char *sh = strstr(p, "\"shape\":[");
+  if (!sh) return 0;
+  sh += 9;
+  uint64_t dims[4] = {0, 0, 0, 0};
+  int nd = 0;
+  const char *q = sh;
+  while ((*q >= '0' && *q <= '9') && nd < 4) {
+    dims[nd++] = strtoull(q, (char **)&q, 10);
+    if (*q == ',') q++; else break;
+  }
+  const char *of = strstr(p, "\"data_offsets\":[");
+  if (!of) return 0;
+  of += 16;
+  char *e = NULL;
+  uint64_t a = strtoull(of, &e, 10);
+  if (!e || *e != ',') return 0;
+  uint64_t b = strtoull(e + 1, &e, 10);
+  if (t->is_codebook && (nd != 2 || dims[0] != 248320 || dims[1] != 256)) return 0;
+  if (nd == 2) {
+    t->ndim = 2;
+    t->shape[0] = dims[0];
+    t->shape[1] = dims[1];
+  } else {
+    uint64_t total = 1;
+    for (int i = 0; i < nd; i++) total *= dims[i];
+    t->ndim = 1;
+    t->shape[0] = total;
+    t->shape[1] = 0;
+  }
+  t->start = a;
+  t->end = b;
+  return 1;
+}
+
+static int convert_dflash2_gguf(const wchar_t *st_path, const wchar_t *out_path) {
+  FILE *fin = _wfopen(st_path, L"rb");
+  if (!fin) { fprintf(stderr, "xvi: cannot open %ls\n", st_path); return 0; }
+  uint64_t hlen = 0;
+  if (fread(&hlen, 8, 1, fin) != 1 || hlen > (1u << 24)) { fclose(fin); fprintf(stderr, "xvi: bad safetensors header\n"); return 0; }
+  char *hdr = (char *)malloc((size_t)hlen + 1);
+  if (!hdr || fread(hdr, 1, (size_t)hlen, fin) != hlen) { free(hdr); fclose(fin); fprintf(stderr, "xvi: cannot read safetensors header\n"); return 0; }
+  hdr[hlen] = 0;
+  uint64_t data_base = 8 + hlen;
+
+  dflash_tensor *ts = (dflash_tensor *)calloc(128, sizeof *ts);
+  if (!ts) { free(hdr); fclose(fin); return 0; }
+  int nt = 0;
+  for (size_t i = 0; i < sizeof dflash_fixed / sizeof dflash_fixed[0]; i++) {
+    dflash_tensor *t = &ts[nt++];
+    snprintf(t->src, sizeof t->src, "%s", dflash_fixed[i].src);
+    snprintf(t->dst, sizeof t->dst, "%s", dflash_fixed[i].dst);
+    t->is_codebook = dflash_fixed[i].cb;
+  }
+  for (int layer = 0; layer < 5; layer++) {
+    for (size_t i = 0; i < sizeof dflash_parts / sizeof dflash_parts[0]; i++) {
+      dflash_tensor *t = &ts[nt++];
+      snprintf(t->src, sizeof t->src, "layers.%d.%s", layer, dflash_parts[i].src);
+      snprintf(t->dst, sizeof t->dst, "blk.%d.%s", layer, dflash_parts[i].dst);
+      t->is_codebook = dflash_parts[i].cb;
+    }
+  }
+  for (int i = 0; i < nt; i++) {
+    if (!dflash_parse_tensor(hdr, &ts[i])) {
+      fprintf(stderr, "xvi: unexpected drafter tensor %s\n", ts[i].src);
+      free(ts); free(hdr); fclose(fin); return 0;
+    }
+  }
+  free(hdr);
+
+  int tt[128];
+  uint64_t nbytes[128], off[128];
+  uint64_t cur = 0;
+  for (int i = 0; i < nt; i++) {
+    dflash_tensor *t = &ts[i];
+    if (t->is_codebook) { tt[i] = 30; nbytes[i] = t->end - t->start; }
+    else if (t->ndim == 2) { tt[i] = 8; nbytes[i] = (t->shape[0] * t->shape[1] / 32) * 34; }
+    else { tt[i] = 0; nbytes[i] = t->shape[0] * 4; }
+    off[i] = cur;
+    cur += (nbytes[i] + 31) & ~(uint64_t)31;
+  }
+
+  FILE *fout = _wfopen(out_path, L"wb");
+  if (!fout) { fprintf(stderr, "xvi: cannot write %ls\n", out_path); free(ts); fclose(fin); return 0; }
+  xvi_put_u32(fout, 0x46554747u);
+  xvi_put_u32(fout, 3);
+  xvi_put_u64(fout, (uint64_t)nt);
+  xvi_put_u64(fout, 19);
+  xvi_put_str(fout, "general.architecture"); xvi_put_u32(fout, 8); xvi_put_str(fout, "dflash");
+  xvi_put_str(fout, "dflash.block_count"); xvi_put_u32(fout, 4); xvi_put_u32(fout, 5);
+  xvi_put_str(fout, "dflash.embedding_length"); xvi_put_u32(fout, 4); xvi_put_u32(fout, 2048);
+  xvi_put_str(fout, "dflash.feed_forward_length"); xvi_put_u32(fout, 4); xvi_put_u32(fout, 6144);
+  xvi_put_str(fout, "dflash.attention.head_count"); xvi_put_u32(fout, 4); xvi_put_u32(fout, 16);
+  xvi_put_str(fout, "dflash.attention.head_count_kv"); xvi_put_u32(fout, 4); xvi_put_u32(fout, 2);
+  xvi_put_str(fout, "dflash.attention.key_length"); xvi_put_u32(fout, 4); xvi_put_u32(fout, 128);
+  xvi_put_str(fout, "dflash.attention.value_length"); xvi_put_u32(fout, 4); xvi_put_u32(fout, 128);
+  xvi_put_str(fout, "dflash.attention.sliding_window"); xvi_put_u32(fout, 4); xvi_put_u32(fout, 2048);
+  xvi_put_str(fout, "dflash.is_causal"); xvi_put_u32(fout, 4); xvi_put_u32(fout, 1);
+  xvi_put_str(fout, "dflash.block_size"); xvi_put_u32(fout, 4); xvi_put_u32(fout, 8);
+  xvi_put_str(fout, "dflash.mask_token_id"); xvi_put_u32(fout, 4); xvi_put_u32(fout, 248077);
+  xvi_put_str(fout, "dflash.selector_top_k"); xvi_put_u32(fout, 4); xvi_put_u32(fout, 16);
+  xvi_put_str(fout, "dflash.selector_rank"); xvi_put_u32(fout, 4); xvi_put_u32(fout, 256);
+  xvi_put_str(fout, "dflash.conv_kernel_size"); xvi_put_u32(fout, 4); xvi_put_u32(fout, 2);
+  xvi_put_str(fout, "dflash.conv_group_size"); xvi_put_u32(fout, 4); xvi_put_u32(fout, 16);
+  xvi_put_str(fout, "dflash.rope.freq_base"); xvi_put_u32(fout, 6); xvi_put_f32(fout, 10000000.0f);
+  xvi_put_str(fout, "dflash.attention.layer_norm_rms_epsilon"); xvi_put_u32(fout, 6); xvi_put_f32(fout, 1e-6f);
+  xvi_put_str(fout, "dflash.target_layers"); xvi_put_u32(fout, 9); xvi_put_u32(fout, 5); xvi_put_u64(fout, 5);
+  xvi_put_u32(fout, 19); xvi_put_u32(fout, 23); xvi_put_u32(fout, 27); xvi_put_u32(fout, 31); xvi_put_u32(fout, 35);
+  for (int i = 0; i < nt; i++) {
+    dflash_tensor *t = &ts[i];
+    xvi_put_str(fout, t->dst);
+    xvi_put_u32(fout, (uint32_t)t->ndim);
+    for (int d = t->ndim - 1; d >= 0; d--) xvi_put_u64(fout, t->shape[d]);
+    xvi_put_u32(fout, (uint32_t)tt[i]);
+    xvi_put_u64(fout, off[i]);
+  }
+  {
+    long pos = ftell(fout);
+    uint64_t pad = ((uint64_t)pos + 31) & ~(uint64_t)31;
+    for (uint64_t i = (uint64_t)pos; i < pad; i++) fputc(0, fout);
+  }
+  unsigned char *raw = (unsigned char *)malloc(1 << 22);
+  unsigned char *qb = (unsigned char *)malloc(1 << 22);
+  int ok = raw && qb;
+  for (int i = 0; ok && i < nt; i++) {
+    dflash_tensor *t = &ts[i];
+    uint64_t in_bytes = t->end - t->start;
+    _fseeki64(fin, (long long)(data_base + t->start), SEEK_SET);
+    if (tt[i] == 30) {
+      uint64_t left = in_bytes;
+      while (left) {
+        uint64_t cb = left < (1u << 22) ? left : (1u << 22);
+        if (fread(raw, 1, (size_t)cb, fin) != cb) { ok = 0; break; }
+        fwrite(raw, 1, (size_t)cb, fout);
+        left -= cb;
+      }
+    } else if (tt[i] == 0) {
+      uint64_t n = t->shape[0];
+      if (n * 2 > (1u << 22) || fread(raw, 1, (size_t)(n * 2), fin) != n * 2) { ok = 0; break; }
+      for (uint64_t j = 0; j < n; j++) {
+        uint16_t h;
+        memcpy(&h, raw + j * 2, 2);
+        float f = xvi_bf16_to_f32(h);
+        fwrite(&f, 4, 1, fout);
+      }
+    } else {
+      uint64_t n = t->shape[0] * t->shape[1];
+      uint64_t blocks = n / 32;
+      uint64_t chunk_blocks = (1u << 22) / 64;
+      uint64_t done = 0;
+      while (ok && done < blocks) {
+        uint64_t cb = blocks - done < chunk_blocks ? blocks - done : chunk_blocks;
+        uint64_t elems = cb * 32;
+        if (fread(raw, 2, (size_t)elems, fin) != elems) { ok = 0; break; }
+        for (uint64_t b = 0; b < cb; b++) {
+          const uint16_t *src = (const uint16_t *)raw + b * 32;
+          float x[32], amax = 0.0f;
+          for (int k = 0; k < 32; k++) {
+            float v = xvi_bf16_to_f32(src[k]);
+            x[k] = v;
+            float a = v < 0 ? -v : v;
+            if (a > amax) amax = a;
+          }
+          float d = amax / 127.0f;
+          float id = d == 0.0f ? 0.0f : 1.0f / d;
+          uint16_t dh = xvi_f32_to_f16(d);
+          unsigned char *blk = qb + b * 34;
+          memcpy(blk, &dh, 2);
+          for (int k = 0; k < 32; k++) {
+            float q = x[k] * id;
+            q = q >= 0 ? (float)(int)(q + 0.5f) : -(float)(int)(-q + 0.5f);
+            if (q > 127.0f) q = 127.0f;
+            if (q < -128.0f) q = -128.0f;
+            blk[2 + k] = (unsigned char)(signed char)(int)q;
+          }
+        }
+        fwrite(qb, 34, (size_t)cb, fout);
+        done += cb;
+      }
+    }
+  }
+  free(raw);
+  free(qb);
+  free(ts);
+  fclose(fout);
+  fclose(fin);
+  return ok;
+}
+
+static void fetch_qwen_drafter(const wchar_t *dfdir) {
+  wchar_t out[MAX_PATHW], outpart[MAX_PATHW], cfg[MAX_PATHW], st[MAX_PATHW];
+  wjoin(out, MAX_PATHW, dfdir, L"qwen4-dflash2-q8_0.gguf");
+  const uint64_t out_size = 539371968ULL;
+  const char *out_sha = "0114d93aa790b6d626d0a967e640c0c68183c5c542b135bd82b2f43cd906f223";
+  if (is_file(out)) {
+    printf("Checking qwen4-dflash2-q8_0.gguf ... ");
+    fflush(stdout);
+    if (verify_file(out, out_size, out_sha)) { puts("verified"); return; }
+    puts("rebuilding");
+  }
+  fetch_one(dfdir, "config.json", L"radix-config.json", 2072ULL,
+            "62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f",
+            L"https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/resolve/main/config.json");
+  fetch_one(dfdir, "model.safetensors", L"radix-model.safetensors", 790326352ULL,
+            "50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d",
+            L"https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/resolve/main/model.safetensors");
+  wjoin(cfg, MAX_PATHW, dfdir, L"radix-config.json");
+  wjoin(st, MAX_PATHW, dfdir, L"radix-model.safetensors");
+  wjoin(outpart, MAX_PATHW, dfdir, L"qwen4-dflash2-q8_0.gguf.part");
+  printf("Converting RadixArk DFlash2 drafter to Q8_0 GGUF ... ");
+  fflush(stdout);
+  if (!convert_dflash2_gguf(st, outpart)) {
+    puts("FAILED");
+    fprintf(stderr, "xvi: drafter conversion failed\n");
+    exit(1);
+  }
+  if (!verify_file(outpart, out_size, out_sha)) {
+    puts("FAILED");
+    fprintf(stderr, "xvi: converted drafter SHA-256 mismatch\n");
+    exit(1);
+  }
+  MoveFileExW(outpart, out, MOVEFILE_REPLACE_EXISTING);
+  DeleteFileW(st);
+  DeleteFileW(cfg);
+  puts("verified");
+}
+
 static void do_fetch(void) {
   mkdirs(g_models);
-  puts("Muse Glimmer 1.5: downloading/verifying files under models\\");
   wchar_t dir[MAX_PATHW];
   wcopy(dir, MAX_PATHW, g_models);
-  fetch_one(dir, "Muse-Glimmer-1.5-30B-IQ3_XXS.gguf",
-            L"Muse-Glimmer-1.5-30B-IQ3_XXS.gguf", 11285113248ULL,
-            "f2e16f3fdda411b990fb04526c3515382f00a2fe6e30a0e3bfeeebdb2afc8f98",
-            L"https://huggingface.co/magnitudedev/Muse-Glimmer-1.5-30B-GGUF/resolve/main/IQ3_XXS/Muse-Glimmer-1.5-30B-IQ3_XXS.gguf");
-  if (g_opt.draft != 0) {
-    fetch_one(dir, "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
-              L"dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", 1883980192ULL,
-              "f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2",
-              L"https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/resolve/main/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf");
+  if (g_opt.model != 1) {
+    puts("Qwen4 35B A3B: downloading/verifying files under models\\");
+    fetch_one(dir, "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf",
+              L"Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf", 13386391840ULL,
+              "d7d93422aa6c6dc9b98aec2e641f4d623c01345e51a7252056694c794e09af11",
+              L"https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf");
+    fetch_one(dir, "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00002-of-00002.gguf (engram IQ4_NL)",
+              L"Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00002-of-00002.gguf", 11520258240ULL,
+              "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+              L"https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GGUF/resolve/main/engram/Swift-Qwen4-35B-A3B-engram-IQ4_NL.gguf_file");
+    fetch_one(dir, "mmproj-Qwen4-35B-A3B-F16.gguf",
+              L"mmproj-Qwen4-35B-A3B-F16.gguf", 899283104ULL,
+              "2cbab98319622627295d8bc182e79e504e5417c868633119fe1c0037561f1855",
+              L"https://huggingface.co/AtomicChat/Qwen4-35B-A3B-GGUF/resolve/main/mmproj-Qwen4-35B-A3B-F16.gguf");
+    if (g_opt.draft != 0) {
+      wchar_t dfdir[MAX_PATHW];
+      wjoin(dfdir, MAX_PATHW, g_models, L"dflash2");
+      mkdirs(dfdir);
+      fetch_qwen_drafter(dfdir);
+    }
+    puts("Qwen4 IQ2_S weights, engram table, F16 vision mmproj and Q8_0 drafter verified.");
   }
-  fetch_one(dir, "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
-            L"mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf", 2055298080ULL,
-            "8934867026bc5c3a34ae42a2fc56b122c30c4e3e8c6724c3ec5ab598371dc107",
-            L"https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/resolve/main/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf");
-  puts("Muse IQ3_XXS weights, Meta INT4-Q4_K drafter and Q8 vision mmproj verified. Qwen4 split GGUFs, drafter and mmproj must be placed in models\\ separately.");
+  if (g_opt.model != 0) {
+    puts("Muse Glimmer 1.5: downloading/verifying files under models\\");
+    fetch_one(dir, "Muse-Glimmer-1.5-30B-IQ3_XXS.gguf",
+              L"Muse-Glimmer-1.5-30B-IQ3_XXS.gguf", 11285113248ULL,
+              "f2e16f3fdda411b990fb04526c3515382f00a2fe6e30a0e3bfeeebdb2afc8f98",
+              L"https://huggingface.co/magnitudedev/Muse-Glimmer-1.5-30B-GGUF/resolve/main/IQ3_XXS/Muse-Glimmer-1.5-30B-IQ3_XXS.gguf");
+    if (g_opt.draft != 0) {
+      fetch_one(dir, "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+                L"dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", 1883980192ULL,
+                "f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2",
+                L"https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/resolve/main/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf");
+    }
+    fetch_one(dir, "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+              L"mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf", 2055298080ULL,
+              "8934867026bc5c3a34ae42a2fc56b122c30c4e3e8c6724c3ec5ab598371dc107",
+              L"https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/resolve/main/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf");
+    puts("Muse IQ3_XXS weights, Meta INT4-Q4_K drafter and Q8 vision mmproj verified.");
+  }
 }
 
 /* ---- ROCm environment ---------------------------------------------------- */
@@ -1085,13 +1421,13 @@ int main(void) {
     wjoin(second, MAX_PATHW, g_models, L"Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00002-of-00002.gguf");
     wjoin(drafter, MAX_PATHW, g_models, L"dflash2\\qwen4-dflash2-q8_0.gguf");
     wjoin(mmproj, MAX_PATHW, g_models, L"mmproj-Qwen4-35B-A3B-F16.gguf");
-    if (!is_file(weights)) { fprintf(stderr, "xvi: missing %ls\n", weights); LocalFree(argv); WSACleanup(); return 1; }
-    if (!is_file(second)) { fprintf(stderr, "xvi: missing matching Engram shard %ls\n", second); LocalFree(argv); WSACleanup(); return 1; }
+    if (!is_file(weights)) { fprintf(stderr, "xvi: missing %ls (run xvi.exe --qwen --fetch)\n", weights); LocalFree(argv); WSACleanup(); return 1; }
+    if (!is_file(second)) { fprintf(stderr, "xvi: missing matching Engram shard %ls (run xvi.exe --qwen --fetch)\n", second); LocalFree(argv); WSACleanup(); return 1; }
   } else {
     wjoin(weights, MAX_PATHW, g_models, L"Muse-Glimmer-1.5-30B-IQ3_XXS.gguf");
     wjoin(drafter, MAX_PATHW, g_models, L"dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf");
     wjoin(mmproj, MAX_PATHW, g_models, L"mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf");
-    if (!is_file(weights)) { fprintf(stderr, "xvi: missing %ls (run xvi.exe --fetch)\n", weights); LocalFree(argv); WSACleanup(); return 1; }
+    if (!is_file(weights)) { fprintf(stderr, "xvi: missing %ls (run xvi.exe --muse --fetch)\n", weights); LocalFree(argv); WSACleanup(); return 1; }
   }
   if (!is_file(g_serve) || !is_file(g_hsaco)) { fprintf(stderr, "xvi: missing %ls or %ls\n", g_serve, g_hsaco); LocalFree(argv); WSACleanup(); return 1; }
   if (is_file(mmproj)) have_mmproj = 1; else mmproj[0] = 0;

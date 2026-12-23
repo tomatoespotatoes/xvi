@@ -89,8 +89,10 @@ Muse Glimmer 1.5 30B (Magnitude Dev IQ3_XXS + Meta INT4-Q4_K drafter):
   models\mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf
   models\dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
 
-Run `xvi.exe --fetch` to download and SHA-256 verify the Magnitude IQ3_XXS weights, Meta INT4-Q4_K drafter and Q8 mmproj with curl.
-Place the Qwen files manually (they are not hosted by this repository).
+Run `xvi.exe --fetch` (or `--qwen --fetch` / `--muse --fetch`) to download and SHA-256 verify all files with curl.
+Qwen4 files come from ISTA-DASLab (shard 1), ukisai (shard 2 Engram IQ4_NL), AtomicChat (F16 vision mmproj) and
+RadixArk/Qwen4-35B-A3B-Dflash2 (drafter, converted to Q8_0 GGUF by xvi.exe and verified).
+Muse Glimmer 1.5 files come from magnitudedev (IQ3_XXS weights), meta-models (INT4-Q4_K drafter) and ISTA-DASLab (Q8 mmproj).
 Only Radeon RX 9070 / RX 9070 XT (16 GiB, gfx1201) are supported. Both models launch with
 Q8 KV, the full 270,336-token context (256K + verification room), vision, tool calling and
 DFlash enabled by default when the drafter is present. Qwen4 launcher defaults cap thinking at

@@ -1,5 +1,1 @@
 blank_issues_enabled: true
-contact_links:
-  - name: Roadmap
-    url: https://github.com/SaloQT/rdna4-amd-infer/issues/29
-    about: Planned work and what has shipped

@@ -4,7 +4,7 @@ Run `.\xvi.exe --qwen` (or `Launch-Qwen4.bat`, which calls `xvi.exe --qwen %*`) 
 
 ## Files and context
 
-Place the matching split GGUFs, vision projector and DFlash2 drafter under `models/`:
+Run `.\xvi.exe --qwen --fetch` once to download and SHA-256 verify every file into `models/` (shard 1 from ISTA-DASLab, shard 2 Engram IQ4_NL from ukisai, F16 vision mmproj from AtomicChat, and the DFlash2 drafter from RadixArk/Qwen4-35B-A3B-Dflash2 converted to Q8_0 GGUF by xvi.exe). The expected layout is:
 
 ```text
 models/
@@ -62,7 +62,7 @@ Measured on Windows 11, AMD RX 9070 XT 16 GiB, Ryzen 7 5700G, 32 GiB RAM, throug
 | Prose decode, 256 tokens, no draft | **~152 t/s** |
 | 256K Q8 recall | **264,670 tokens**, exact `LARCH-7815`; 4,913 t/s prefill, 71.8 t/s decode, 54 s wall |
 
-The code/prose prompts are the standard 256-token temperature-0 benchmark prompts from `scripts/bench_qwen4.py` (`code` = Python LRU cache, `prose` = ocean tides); the prefill row is a 16,384-token benchmark prompt run at the launcher defaults (chunk 4096, `IE_DSA_TOPK=128`). Ranges are run-to-run noise across repeated runs on the same machine (±3% prefill from GPU clock/temperature). DFlash wins code strongly; on prose its verification overhead is slightly slower than direct decode for some prompts, so `--no-draft` is the faster choice for prose-only workloads.
+The code/prose prompts are the standard 256-token temperature-0 benchmark prompts from `scripts/bench_qwen4.py` (`code` = Python LRU cache, `prose` = ocean tides); the prefill row is a 16,384-token benchmark prompt run at the launcher defaults (chunk 4096, `IE_DSA_TOPK=128`). Ranges are run-to-run noise across repeated runs on the same machine (about 3% prefill from GPU clock and temperature). DFlash wins code strongly; on prose its verification overhead is slightly slower than direct decode for some prompts, so `--no-draft` is the faster choice for prose-only workloads.
 
 Latest kernel-path work: a 128x64 double-buffered WMMA tile for the grouped expert GEMMs (`ie_gemm_rq_exp_*`), BF16-pair F32 GEMM (`ie_gemm_f32_bf16_g12`), 128-row Q8R GEMM (`ie_gemm_q8r_t128`), batched embeddings, gfx12 HC upmix/RN fusion (`T >= 256`), and exact Q4_K raw/Q8 paths for the MoE experts. The direct Qwen4 embedding and HC kernels keep token-for-token parity against the baseline greedy run.
 

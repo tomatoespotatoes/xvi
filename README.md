@@ -4,12 +4,7 @@
 
 ![RX 9070 XT](docs/assets/badge-gpu.svg) ![256K Q8 context](docs/assets/badge-context.svg) ![vision, tools, DFlash](docs/assets/badge-modes.svg) ![native C11, no Python](docs/assets/badge-runtime.svg)
 
-**xvi** is a native Windows inference engine for **Qwen4 35B A3B** and **Muse Glimmer 1.5 30B** on the Radeon RX 9070 / RX 9070 XT (16 GiB, `gfx1201`). One C11 launcher, one C11 server and hand-tuned `gfx1201` HIP kernels — no Python, no framework, no cloud.
-
-- **Full 256K context** (270,336-token Q8 KV) on both models, verified to recall exact facts near the start of a 264K-token prompt.
-- **Built-in chat UI + OpenAI-compatible API** at `http://127.0.0.1:8090` (`/v1/chat/completions`, streaming, tools).
-- **Vision** (image input via the matching `mmproj`), **tool calling**, and **DFlash speculative decoding** on by default.
-- Starts in the background from a double-click, and `--stop` unloads the model and frees VRAM.
+Native Windows inference engine for **Qwen4 35B A3B** and **Muse Glimmer 1.5 30B** on the Radeon RX 9070 / RX 9070 XT (16 GiB, `gfx1201`). One C11 launcher, one C11 server and hand-tuned `gfx1201` HIP kernels. No Python, no framework, no cloud.
 
 ## Performance
 
@@ -23,16 +18,24 @@ Measured on one RX 9070 XT 16 GiB, Windows 11, Ryzen 7 5700G, 32 GiB RAM, at lau
 | **Muse Glimmer 1.5 30B** | **~1,950 t/s** (1,945-1,966; 8.42 s) | **145-154 t/s** (DFlash) | **77-87 t/s** (DFlash) |
 
 - Decode without DFlash: Qwen **~152 t/s**, Muse **~50 t/s**.
-- 256K Q8 recall (264,670 / 266,198-token prompts): exact `LARCH-7815` on both models. Qwen prefill **4,913 t/s**, Muse same-path run previously **882 t/s** (~5 min prompt at full 256K).
-- Numbers are run-to-run ranges across repeated runs on the same machine; prefill varies ±3% with GPU temperature/clock.
-
-## Chat UI
-
-![xvi chat UI](docs/webui.png)
+- 256K Q8 recall (264,670 / 266,198-token prompts): exact `LARCH-7815` on both models. Qwen prefill **4,913 t/s**, Muse same-path run previously **882 t/s** (about 5 min prompt at full 256K).
+- Numbers are run-to-run ranges across repeated runs on the same machine; prefill varies about 3% with GPU temperature and clock.
+- Full 256K context (270,336-token Q8 KV) on both models, built-in chat UI and OpenAI-compatible API at `http://127.0.0.1:8090` (`/v1/chat/completions`, streaming, tools), vision via the matching `mmproj`, tool calling, and DFlash speculative decoding on by default.
+- Starts in the background from a double-click, and `--stop` unloads the model and frees VRAM.
 
 ## Quick start
 
-1. Get the model files into `models/`. `.\xvi.exe --fetch` downloads and SHA-256 verifies the Muse Glimmer files automatically; Qwen4 files must be placed manually:
+1. Download and verify the model files (one time, needs curl and about 55 GB free):
+
+```powershell
+.\xvi.exe --qwen --fetch    # Qwen4 35B A3B: 2 shards, mmproj, drafter
+.\xvi.exe --muse --fetch    # Muse Glimmer 1.5 30B: weights, drafter, mmproj
+.\xvi.exe --fetch           # both
+```
+
+`--fetch` downloads every file into `models/`, checks size and SHA-256, converts the Qwen4 drafter from RadixArk's safetensors to `models\dflash2\qwen4-dflash2-q8_0.gguf` and verifies the result. Existing valid files are skipped.
+
+Sources: Qwen4 shard 1 and the Muse files from [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF), Qwen4 shard 2 (Engram IQ4_NL) from [ukisai](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GGUF), Qwen4 vision mmproj from [AtomicChat](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-GGUF), Qwen4 drafter from [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), Muse weights from [magnitudedev](https://huggingface.co/magnitudedev/Muse-Glimmer-1.5-30B-GGUF) and Meta drafter from [meta-models](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF).
 
 ```text
 models/
@@ -46,12 +49,11 @@ models/
   dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
 ```
 
-2. Double-click one of the launchers, or from PowerShell:
+2. Launch:
 
 ```powershell
-.\xvi.exe --fetch         # download + verify Muse files (one time)
-.\xvi.exe --qwen          # Qwen4 35B A3B
-.\xvi.exe --muse          # Muse Glimmer 1.5 30B
+.\xvi.exe --qwen             # Qwen4 35B A3B
+.\xvi.exe --muse             # Muse Glimmer 1.5 30B
 ```
 
 The launcher starts the server in the background, waits for the model, and opens `http://127.0.0.1:8090`. The API is on the same port (`/v1`).
@@ -77,6 +79,10 @@ The launcher starts the server in the background, waits for the model, and opens
 
 All launchers forward extra arguments (e.g. `--port 8091 --ctx 16384 --restart`). Qwen4 defaults to a 16,384-token thinking budget with a 1.05 dry-loop penalty; pass `--reasoning-budget 0` or `--reasoning-budget N` per launch to override.
 
+## Chat UI
+
+![xvi chat UI](docs/webui.png)
+
 ## Under the hood
 
 ![How xvi runs a request](docs/assets/pipeline.svg)
@@ -91,11 +97,7 @@ All launchers forward extra arguments (e.g. `--port 8091 --ctx 16384 --restart`)
 - [Qwen4 guide](docs/qwen4-rdna4.md)
 - [Muse Glimmer 1.5 guide](docs/muse-rdna4.md)
 - [Server API](engine/SERVE.md)
-- [Kernel controls](docs/kernel-controls.md) — environment switches and rollback knobs
-- [Build from source](engine/build-win.sh) — needs Git Bash, MinGW gcc/g++, and the ROCm wheels in `.rocm-venv`
+- [Kernel controls](docs/kernel-controls.md): environment switches and rollback knobs
+- [Build from source](engine/build-win.sh): needs Git Bash, MinGW gcc/g++, and the ROCm wheels in `.rocm-venv`
 
 A standalone release bundle is built with `powershell -ExecutionPolicy Bypass -File scripts\make-release.ps1`.
-
-## Credit
-
-Base C11 runtime, verified core (`engine/core/ie_core.h`), base `gfx1201` kernels and `ie-serve` architecture come from Han Wang's [hanw/amd.c](https://github.com/hanw/amd.c). Upstream has no `LICENSE` file, so this repository does not apply a separate open-source license over that code; if upstream adds a license or asks for changes, this repo will follow.

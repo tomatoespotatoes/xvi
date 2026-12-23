@@ -37,6 +37,10 @@ $files = @(
     'docs\assets\pipeline.svg',
     'docs\assets\logo-mark.svg',
     'docs\assets\logo-wordmark.svg',
+    'docs\assets\badge-gpu.svg',
+    'docs\assets\badge-context.svg',
+    'docs\assets\badge-modes.svg',
+    'docs\assets\badge-runtime.svg',
     'engine\SERVE.md',
     'scripts\bench_qwen4.py',
     'scripts\check_xvi.py'

@@ -40,7 +40,7 @@ Launch-Qwen4.bat          # rafer-rdna4.exe --qwen %*  (Qwen4-35B-A3B, mmproj, D
 Launch-Glimmer-1.5.bat    # rafer-rdna4.exe --muse %*  (Muse Glimmer 1.5 30B, mmproj, DFlash2)
 ```
 
-From the repository root, `.\rafer-rdna4.exe --qwen` and `.\rafer-rdna4.exe --muse` switch the shared background server between the two supported models. Qwen4's [long-context profile](../docs/qwen4-rdna4.md) enables a 270,336-token context, Q8 KV, sparse attention, DFlash2 when its drafter exists, a 16,384-token reasoning cap and a 1.05 dry-loop penalty. Muse's [profile](../docs/muse-rdna4.md) uses the ISTA-DASLab GSQ-RCO IQ3_S target (highest quant in that repo), BF16 token embedding in pinned host RAM, raw Q3_K/IQ3_S kernels, Q8 KV, bit-identical raw prefill requantization and the repo's Q4_K DFlash2 drafter. Use `--no-draft` for ordinary decoding, `--nowebui` to skip the browser, or `--dry-run` to inspect the command. `rafer-rdna4.cmd` is only a thin compatibility shim.
+From the repository root, `.\rafer-rdna4.exe --qwen` and `.\rafer-rdna4.exe --muse` switch the shared background server between the two supported models. Qwen4's [long-context profile](../docs/qwen4-rdna4.md) enables a 270,336-token context, Q8 KV, sparse attention, DFlash2 when its drafter exists, a 16,384-token reasoning cap and a 1.05 dry-loop penalty. Muse's [profile](../docs/muse-rdna4.md) uses the Magnitude Dev IQ3_XXS target (uniform IQ3_XXS trunk, Q4_K exact embedding lookup, raw IQ3_XXS/Saluki kernels, fused Muse attention/norm graph, Q8 KV, preallocated 270,336-position KV) and the official Meta INT4-Q4_K DFlash2 drafter with Q8 vision mmproj. Use `--no-draft` for ordinary decoding, `--nowebui` to skip the browser, or `--dry-run` to inspect the command. `rafer-rdna4.cmd` is only a thin compatibility shim.
 
 Any model can also be started directly. This example runs Qwen4 with its mmproj and DFlash2 drafter on a 16 GB card:
 
@@ -105,7 +105,7 @@ The role in `messages` can be system, user, assistant or tool (developer is trea
 
 ### Quantized model formats
 
-The loader reads Qwen4's mixed IQ/MoE experts and Muse Glimmer 1.5's ISTA GSQ-RCO IQ3_S/Q3_K dense matrices through the quantized matmul paths (`src/model.c`, `src/hip.c`). Qwen4's split Engram shard stays memory-mapped on the host, and Muse's BF16 token embedding stays in pinned host memory (no expanded GPU copy). Muse Q3_K uses the raw kernel (two 16-weight scales per block, 4-byte loads, plus `_tr4/_tr8/_tr16` multi-token variants) while IQ3_S uses the exact raw IQ3_S kernel.
+The loader reads Qwen4's mixed IQ/MoE experts and Muse Glimmer 1.5's Magnitude IQ3_XXS dense matrices through the quantized matmul paths (`src/model.c`, `src/hip.c`). Qwen4's split Engram shard stays memory-mapped on the host, and Muse's Q4_K embeddings use exact on-GPU lookup (`ie_muse_embed_q4k`) with no expanded Q8 copy. Muse IQ3_XXS uses the exact raw single-token kernel and the generalized Saluki IQ3_XXS TR9 verify/prefill kernel (7-draft DFlash verifies 8 tokens per step); Q8_0 K/V projections use the Q8 GEMV paths.
 
 ### Multimodal vision (`--mmproj`)
 

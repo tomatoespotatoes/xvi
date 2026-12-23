@@ -323,7 +323,7 @@ enum { K_EMBED_Q4, K_EMBED_F32, K_RMSNORM, K_QUANT, K_GEMV_Q4, K_GEMV_Q8, K_GEMV
        K_QSA_Q_NORM_ROPE_I8, K_QSA_KPOOL_NORM_ROPE_I8,
        K_QSA_SCORE_T1_I8, K_QSA_SCORE_MT_I8,
        K_QSA_TOPK_P1_CUT1_U16, K_QSA_TOPK_GFIN_U16, K_QSA_UNION_U16,
-       K_ATTN_VER_F16_DSA, K_ATTN_DSA_TOK_V2, K_QSA_CACHE_Q8, K_QSA_STAGE_Q8, K_QSA_SPARSE_Q8, K_EMBED_BF16_QWEN4, K_MUSE_EMBED_Q2K, K_MUSE_ATTN_Q8, K_MUSE_ATTN_SPLIT, K_MUSE_ATTN_MERGE, K_MUSE_Q4_DRAFT,
+       K_ATTN_VER_F16_DSA, K_ATTN_DSA_TOK_V2, K_QSA_CACHE_Q8, K_QSA_STAGE_Q8, K_QSA_SPARSE_Q8, K_EMBED_BF16_QWEN4, K_MUSE_EMBED_Q2K, K_MUSE_ATTN_Q8, K_MUSE_ATTN_SPLIT, K_MUSE_ATTN_MERGE, K_MUSE_Q4_DRAFT, K_MUSE_EMBED_Q4K,
        K_QSA_QK_PROJ_BF16_WMMA, K_QSA_UNION_PF32_U32, K_ATTN_PF_F16_DSA,
        K_QSA_UNION_PF4_U8, K_ATTN_PF4X8_F16_DSA,
        K_HC_NORM, K_HC_POST, /* Qwen4 HC blocks fused at decode (qwen4_hc_fuse) */
@@ -564,7 +564,7 @@ static const char *kname[] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "ie_q
               "ie_qsa_q_norm_rope_i8", "ie_qsa_kpool_norm_rope_i8",
               "ie_qsa_score_t1_i8", "ie_qsa_score_mt_i8",
               "ie_qsa_topk_p1_cut1_u16", "ie_qsa_topk_gfin_u16", "ie_qsa_union_u16",
-              "ie_attn_ver_f16_dsa", "ie_attn_dsa_tok_v2", "ie_qsa_cache_q8", "ie_qsa_stage_q8", "ie_qsa_sparse_q8", "ie_embed_bf16_qwen4", "ie_muse_embed_q2k", "ie_muse_attn_q8", "ie_muse_attn_split", "ie_muse_attn_merge", "ie_muse_q4_draft",
+              "ie_attn_ver_f16_dsa", "ie_attn_dsa_tok_v2", "ie_qsa_cache_q8", "ie_qsa_stage_q8", "ie_qsa_sparse_q8", "ie_embed_bf16_qwen4", "ie_muse_embed_q2k", "ie_muse_attn_q8", "ie_muse_attn_split", "ie_muse_attn_merge", "ie_muse_q4_draft", "ie_muse_embed_q4k",
               "ie_qsa_qk_proj_bf16_wmma", "ie_qsa_union_pf32_u32", "ie_attn_pf_f16_dsa",
               "ie_qsa_union_pf4_u8", "ie_attn_pf4x8_f16_dsa",
                "ie_hc_norm", "ie_hc_post", "ie_hc_norm_t", "ie_embed_q8_t", "ie_embed_f32_t", "ie_hc_upmix_t", "ie_hc_norm_rn_t", "ie_hc_upmix_rn_t",
@@ -1443,6 +1443,11 @@ static void upload_mat(gpu_backend *b, const mat *w, void **w0, void **w1) {
   if (w->kind == MAT_RAWQ) { /* raw GGUF blocks: qs only */
     *w0 = NULL;
     *w1 = w->d1 ? w->d1 : upload(b, w->qs, (size_t)ie_rawq_bytes(w) * ne);
+    return;
+  }
+  if (w->kind == MAT_EMBED_Q4K) { /* exact GGUF Q4_K token table */
+    *w0 = NULL;
+    *w1 = w->d1 ? w->d1 : upload(b, w->qs, (size_t)w->rows * (w->cols / 256u) * 144u * ne);
     return;
   }
   if (w->kind != MAT_F32) {
@@ -2575,6 +2580,11 @@ static void gpu_sink(mat *w) {
     w->d1 = sdev_put(w->qs, (size_t)ie_rawq_bytes(w) * ne, w->host), w->qs = NULL;
     return;
   }
+  if (w->kind == MAT_EMBED_Q4K) { /* exact GGUF Q4_K token table: qs only */
+    if (!w->qs) return;
+    w->d1 = sdev_put(w->qs, (size_t)w->rows * (w->cols / 256u) * 144u * ne, w->host), w->qs = NULL;
+    return;
+  }
   if (w->kind == MAT_F32) {
     if (!w->f) return;
     w->d0 = sdev_put(w->f, (size_t)w->rows * w->cols * 4 * ne, w->host), w->f = NULL;
@@ -2919,6 +2929,7 @@ static int mk_put(int k, unsigned gx, unsigned gy, unsigned lds_bytes, void **ar
 static u32 mat_arrays(const mat *w, const void **p, size_t *n) {
   const size_t ne = w->n_exp > 1 ? w->n_exp : 1;
   if (w->kind == MAT_RAWQ) return p[0] = w->d1, n[0] = (size_t)ie_rawq_bytes(w) * ne, 1u;
+  if (w->kind == MAT_EMBED_Q4K) return p[0] = w->d1, n[0] = (size_t)w->rows * (w->cols / 256u) * 144u * ne, 1u;
   if (w->kind == MAT_F32) return p[0] = w->d0, n[0] = (size_t)w->rows * w->cols * 4 * ne, 1u;
   p[0] = w->d0, n[0] = (size_t)mat_qw_words(w->kind, w->rows, w->cols) * 4 * ne;
   p[1] = w->d1, n[1] = (size_t)mat_qs_n(w->kind, w->rows, w->cols) * 2 * ne;
@@ -3774,7 +3785,7 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       b->has_q20 = i == K_GEMV_RAW_Q2_0 ? ok : b->has_q20 && ok;
       continue;
     }
-    if (i == K_GEMV_RAW_Q3K || i == K_GEMV_RAW_IQ4XS || i == K_GEMV_RAW_Q3K_TR4 || i == K_GEMV_RAW_Q3K_TR8 || i == K_GEMV_RAW_Q3K_TR16) { /* optional: MIS only */
+    if (i == K_GEMV_RAW_Q3K || i == K_GEMV_RAW_IQ4XS || i == K_GEMV_RAW_Q3K_TR4 || i == K_GEMV_RAW_Q3K_TR8 || i == K_GEMV_RAW_Q3K_TR16) { /* optional: MIS fast path */
       if (H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) != 0) b->k[i] = NULL;
       continue;
     }
@@ -4789,6 +4800,8 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
   }
   if (m->tok.kind == MAT_RAWQ && (m->tok.sub != GGML_Q2_K || !b->k[K_MUSE_EMBED_Q2K]))
     ie_die("Muse: rebuild the GPU code object for Q2_K embeddings");
+  if (m->tok.kind == MAT_EMBED_Q4K && !b->k[K_MUSE_EMBED_Q4K])
+    ie_die("Muse: rebuild the GPU code object for Q4_K embeddings");
   if (m->tok.kind == MAT_EMBED_BF16 && !b->k[K_EMBED_BF16_QWEN4])
     ie_die("IE_QWEN4_EMBED_BF16 requires the RDNA4 Q8 code object");
   upload_mat(b, &m->tok, &b->tok0, &b->tok1);
@@ -6720,6 +6733,16 @@ static unsigned q8ts_tpw(void) {
   return (unsigned)v;
 }
 static unsigned gemv_groups(u32 rows);
+static unsigned muse_iq3_tr9_mode(void) {
+  static int env = -2;
+  { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; env = -2; } }
+  if (env < -1) {
+    const char *e = getenv("IE_MUSE_TR9_MODE");
+    env = (e && *e) ? atoi(e) : -1;
+    if (env < -1) env = -1;
+  }
+  return env < 0 ? 1u : (unsigned)env;
+}
 /* IE_RAW_GEMM_CHECK=1 (debug): after each raw GEMM, the same op by the TR kernels into a scratch buffer, and
  * the worst relative difference max |gemm - tr| / max |tr| over all ops so far is printed whenever it grows
  * (=2: every op). The outputs include bias and residual. */
@@ -7514,6 +7537,11 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
           void *nul = NULL;
           void *args[] = {&A, &t1, &cols, &tok, &nul, &os};
           launch(b, K_MUSE_EMBED_Q2K, cols / 256u, args);
+        } else if (tm->kind == MAT_EMBED_Q4K) {
+          u32 cols = tm->cols, os = 0;
+          void *nul = NULL;
+          void *args[] = {&A, &t1, &cols, &tok, &nul, &os};
+          launch(b, K_MUSE_EMBED_Q4K, cols / 256u, args);
         } else if (tm->kind == MAT_EMBED_BF16) {
           u32 cols = tm->cols, os = 0;
           void *nul = NULL;
@@ -8854,12 +8882,10 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
               else if (b->k[K_SALUKI_IQ3S_TR8_R2] && type == GGML_IQ3_S && TT == 8u &&
                        rows == 17408u && nb == 160u && !bias && !Rt)
                 launch(b, K_SALUKI_IQ3S_TR8_R2, rows / 16u, ta);
-              else if (b->k[K_SALUKI_IQ3XXS_TR9_PIPE1] && type == GGML_IQ3_XXS && TT == 8u &&
-                       rows == 17408u && nb == 160u)
-                launch(b, K_SALUKI_IQ3XXS_TR9_PIPE1, rows / 32u, ta);
-              else if (b->k[K_SALUKI_IQ3XXS_TR9] && type == GGML_IQ3_XXS && TT == 8u &&
-                       rows == 17408u && nb == 160u)
-                launch(b, K_SALUKI_IQ3XXS_TR9, rows / 32u, ta);
+              else if (type == GGML_IQ3_XXS && TT == 8u && !NW && (rows & 31u) == 0u && (nb & 7u) == 0u &&
+                       ((muse_iq3_tr9_mode() == 0u && b->k[K_SALUKI_IQ3XXS_TR9_PIPE1]) ||
+                        (muse_iq3_tr9_mode() == 1u && b->k[K_SALUKI_IQ3XXS_TR9])))
+                launch(b, muse_iq3_tr9_mode() == 0u ? K_SALUKI_IQ3XXS_TR9_PIPE1 : K_SALUKI_IQ3XXS_TR9, rows / 32u, ta);
               else launch(b, raw_kernel_tr8(type), tr8_groups(rows, TT, type), ta);
             }
             else if (TT >= 10u && TT <= 16u && b->has_tr16 && tr16_on() && !mk.rec) launch(b, raw_kernel_tr16(type), tr16_groups(rows), ta);
@@ -10158,7 +10184,7 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
          * tokens. The generic long128 kernel still wins on mid-length
          * global layers with just one query. */
         const u32 mlen = g->kv_len[kvi];
-        const int muse_fa = b->muse_fa && !Q && !b->d[i].w1 &&
+        const int muse_fa = b->muse_fa && !b->d[i].w1 &&
                             (mlen >= g->n_ctx || !(mlen & (mlen - 1u))) &&
                             (T > 1u || o->win || pos >= 131072u || pos < 1024u || !b->attn_long);
         if (muse_fa) {
@@ -10170,13 +10196,18 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
           u32 ns = (keys <= 2048u ? 40u : keys < 16384u ? 64u : 80u) / tiles;
           if (ns > cap) ns = cap;
           if (ns > (keys + 15u) / 16u) ns = (keys + 15u) / 16u;
+          const int m_gt = o->gt >= 0 && !b->kvrot;
+          void *MGT = m_gt ? b->arena + g->bufs[o->gt].off + o->gtoff : NULL;
+          void *MOut = (o->dead_b && Q && !mk.rec && deadb_on()) ? NULL : B;
+          u32 mgs = o->gstride, mgst = m_gt ? g->bufs[o->gt].stride : 0u;
+          u32 moqs = o->qo >= 0 ? g->bufs[o->qo].stride : 0u, mnb = nhd * hd / 32u;
           if (ns > 1u && T < 192u) {
             void *sa[] = {&A, &kc, &vc, &C, &pos, &qs, &T, &win, &mask, &ns};
             launch(b, K_MUSE_ATTN_SPLIT, 2u * tiles * ns, sa);
-            void *ma[] = {&C, &B, &os, &ns};
+            void *ma[] = {&C, &MOut, &os, &ns, &MGT, &Q, &moqs, &mgst, &mgs, &mnb};
             launch(b, K_MUSE_ATTN_MERGE, T * nhd, ma);
           } else {
-            void *ma[] = {&A, &kc, &vc, &B, &pos, &qs, &os, &T, &win, &mask};
+            void *ma[] = {&A, &kc, &vc, &MOut, &pos, &qs, &os, &T, &win, &mask, &MGT, &Q, &moqs, &mgst, &mgs, &mnb};
             launch(b, K_MUSE_ATTN_Q8, 2u * tiles, ma);
           }
           break;
@@ -16789,12 +16820,13 @@ static void run_ops(gpu_backend *b, uint32_t i0, uint32_t i1, const u32 *toks, u
     }
     const int emb_ink = b->k[K_INK_EMBED_Q8_BATCH_R2] && mk_ok_k(K_INK_EMBED_Q8_BATCH_R2);
     if (k == OP_EMBED && T > 1u &&
-        (!b->base.ext_rows || b->m->arch == ARCH_INKLING2 || b->m->arch == ARCH_QWEN4 || b->m->arch == ARCH_QWEN35) &&
+        (!b->base.ext_rows || b->m->arch == ARCH_INKLING2 || b->m->arch == ARCH_QWEN4 || b->m->arch == ARCH_QWEN35 ||
+         b->m->arch == ARCH_MUSE) &&
         (emb_ink || (b->k[K_EMBED_Q8_T] && b->ink_toks_dev && !mk.rec)) && !gdump_on()) {
       const op *oe = &g->ops[i];
       const mat *tm = oe->w ? oe->w : &b->m->tok;
       if ((tm->kind == MAT_Q8 && (!emb_ink || oe->escale <= 0.0f || oe->escale == 1.0f) && tm->nb > 0u) ||
-          ((tm->kind == MAT_EMBED_BF16 || tm->kind == MAT_RAWQ || tm->kind == MAT_F32) && !mk.rec &&
+          ((tm->kind == MAT_EMBED_BF16 || tm->kind == MAT_EMBED_Q4K || tm->kind == MAT_RAWQ || tm->kind == MAT_F32) && !mk.rec &&
            b->ink_toks_dev && !nobatch && (tm->kind != MAT_F32 || b->k[K_EMBED_F32_T]))) {
         if (T > b->ink_toks_cap) {
           if (b->ink_toks_dev) H.Free(b->ink_toks_dev);
@@ -16819,6 +16851,10 @@ static void run_ops(gpu_backend *b, uint32_t i0, uint32_t i1, const u32 *toks, u
           u32 cols = tm->cols, unused = 0;
           void *ea[] = {&out, &t1, &cols, &unused, &b->ink_toks_dev, &os};
           launch_t(b, K_MUSE_EMBED_Q2K, cols / 256u, T, ea);
+        } else if (tm->kind == MAT_EMBED_Q4K) {
+          u32 cols = tm->cols, unused = 0;
+          void *ea[] = {&out, &t1, &cols, &unused, &b->ink_toks_dev, &os};
+          launch_t(b, K_MUSE_EMBED_Q4K, cols / 256u, T, ea);
         } else if (tm->kind == MAT_EMBED_BF16) {
           u32 cols = tm->cols, unused = 0;
           float sc = oe->escale > 0.0f ? oe->escale : 1.0f;
@@ -20667,12 +20703,14 @@ static int op_kernel(const gpu_backend *b, const op *o) {
     case OP_EMBED: {
       const mat *tm = o->w ? o->w : &m->tok;
       if (tm->kind == MAT_RAWQ) return K_MUSE_EMBED_Q2K;
+      if (tm->kind == MAT_EMBED_Q4K) return K_MUSE_EMBED_Q4K;
       if (tm->kind == MAT_EMBED_BF16) return K_EMBED_BF16_QWEN4;
       return tm->kind == MAT_Q4 ? K_EMBED_Q4 : tm->kind == MAT_Q8 ? K_EMBED_Q8 : K_EMBED_F32;
     }
     case OP_QKN_ROPE_KV: return K_QKN_ROPE_KV;
     case OP_GDN: return K_GDN;
     case OP_RMSNORM: return K_RMSNORM;
+    case OP_RMSNORM_ADD: return K_RMSNORM_ADD_MT;
     case OP_QUANT: return K_QUANT;
     case OP_HADQ: return K_HADQ;
     case OP_GEMV_Q4: return K_GEMV_Q4;

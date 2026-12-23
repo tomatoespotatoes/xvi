@@ -893,6 +893,17 @@ static void load_mat_src(mat *w, uint32_t ttype, const uint8_t *data, const char
     repack_q8(w, q8);
     free(q8);
     *bytes += (uint64_t)rows * w->nb * 34;
+  } else if (ttype == GGML_Q4_K && emb == 3 && cols % 256u == 0u && ie_q4k_sizes_ok(rows, cols / 32u) &&
+             !getenv("IE_EMBED_Q4K_Q8")) {
+    /* Exact GGUF Q4_K token embedding lookup: keep the original 144-byte
+     * blocks (no Q8 requant, 43% less memory than the Q8 copy). */
+    w->kind = MAT_EMBED_Q4K;
+    w->nb = cols / 32u;
+    const uint64_t n = (uint64_t)rows * (cols / 256u) * 144u;
+    if (n > 0xFFFFFFFFull) ie_die("%s: Q4_K embedding too large (%llu bytes)", name, (unsigned long long)n);
+    w->qs = ie_alloc((size_t)n);
+    memcpy(w->qs, data, (size_t)n);
+    *bytes += n;
   } else if (ttype == GGML_Q4_K && kq && !getenv("IE_Q4K_RAW")) {
     w->kind = MAT_Q4K;
     w->nb = cols / 32;
@@ -2218,6 +2229,13 @@ void model_load_lora(model *m, gguf_file *g, const gguf_file *adapter) {
       !(getenv("IE_MUSE_EMBED") && getenv("IE_MUSE_EMBED")[0] == '0')) {
     /* Exact GPU lookup from the original GGUF, no 1.43 GB Q8 copy. */
     load_mat_src(&m->tok, te->type, te->data, "token_embd.weight", m->vocab, m->dim, &wb, 1, 0);
+    tref_add("token_embd.weight", &m->tok, NULL, te, m->vocab, m->dim, 1, 1, q4_as_q8);
+  } else if (muse && ie_mat_sink && te->type == GGML_Q4_K && te->ne[0] == m->dim && m->dim % 256u == 0 &&
+      te->ne[2] == 1 && te->ne[3] == 1 && gguf_tensor_find(g, "output.weight") &&
+      !(getenv("IE_MUSE_EMBED") && getenv("IE_MUSE_EMBED")[0] == '0') && !getenv("IE_EMBED_Q4K_Q8")) {
+    /* Exact GPU lookup from the original Q4_K blocks: saves ~672 MB VRAM
+     * versus the Q8_0 requant copy and avoids its rounding loss. */
+    load_mat_src(&m->tok, te->type, te->data, "token_embd.weight", m->vocab, m->dim, &wb, 1, 3);
     tref_add("token_embd.weight", &m->tok, NULL, te, m->vocab, m->dim, 1, 1, q4_as_q8);
   } else if (q4 && ie_mat_sink && ebf && atoi(ebf) && !emb_had && te->type == GGML_BF16 &&
       gguf_tensor_find(g, "output.weight") && te->ne[0] == m->dim && te->ne[2] == 1u && te->ne[3] == 1u) {
@@ -4678,7 +4696,15 @@ static int perinorm_block(gb *B, const model *m, const layer *L, uint32_t n_ctx,
   const uint32_t sc_cpu = m->n_head * n_ctx, sc_gpu = ie_att_part_floats(m, n_ctx);
   int sc = new_buf_shared(g, "scores", (sc_cpu > sc_gpu ? sc_cpu : sc_gpu) * 4);
   o = emit(B, OP_ATTN, qsrc, att, sc), o->n = qd, o->kvi = L->kvi, o->win = L->swin;
-  o = emit(B, OP_GATE, att, gt, -1), o->n = qd; /* att *= sigmoid(g) */
+  const int muse_fuse_gate = m->arch == ARCH_MUSE &&
+      !(getenv("IE_MUSE_ATTN_FUSE") && getenv("IE_MUSE_ATTN_FUSE")[0] == '0') &&
+      !(getenv("IE_MUSE_FA") && getenv("IE_MUSE_FA")[0] == '0');
+  if (muse_fuse_gate) {
+    o->gt = gt, o->gtoff = 0u, o->gstride = m->hd;
+    use_last(B, gt);
+  } else {
+    o = emit(B, OP_GATE, att, gt, -1), o->n = qd; /* att *= sigmoid(g) */
+  }
   int aq = fuse_quant(B, qd, "attn_q8");
   int aout = matvec(B, &L->wo, att, aq, "attn_out", NULL, -1);
   /* x += post_attention_norm(y) */

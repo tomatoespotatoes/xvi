@@ -614,7 +614,8 @@ static int verify_file(const wchar_t *path, uint64_t want_size, const char *want
   return ok;
 }
 
-static void fetch_one(const wchar_t *dir, const char *name_a, const wchar_t *name_w, uint64_t size, const char *sha) {
+static void fetch_one(const wchar_t *dir, const char *name_a, const wchar_t *name_w, uint64_t size, const char *sha,
+                      const wchar_t *url) {
   wchar_t finalpath[MAX_PATHW], part[MAX_PATHW];
   wjoin(finalpath, MAX_PATHW, dir, name_w);
   if (is_file(finalpath)) {
@@ -638,10 +639,6 @@ static void fetch_one(const wchar_t *dir, const char *name_a, const wchar_t *nam
   wb_puts(&b, L"\"curl.exe\" --fail --location --proto =https --retry 4 --progress-bar --continue-at - --output ");
   wb_arg(&b, part);
   wb_putc(&b, L' ');
-  wchar_t url[MAX_PATHW];
-  _snwprintf(url, MAX_PATHW,
-             L"https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/resolve/main/%hs",
-             name_a);
   wb_arg(&b, url);
   DWORD pid = 0;
   if (!spawn_capture(curl, b.p, g_root, NULL, 0, 1, -1, &pid)) { free(b.p); fprintf(stderr, "Could not run curl.exe.\n"); exit(1); }
@@ -662,17 +659,21 @@ static void do_fetch(void) {
   puts("Muse Glimmer 1.5: downloading/verifying files under models\\");
   wchar_t dir[MAX_PATHW];
   wcopy(dir, MAX_PATHW, g_models);
-  fetch_one(dir, "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf",
-            L"Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf", 13442362880ULL,
-            "646f88d3fc5837a5d1c2a5e698c26669c800ca3a693ad069301708849ea984a5");
+  fetch_one(dir, "Muse-Glimmer-1.5-30B-IQ3_XXS.gguf",
+            L"Muse-Glimmer-1.5-30B-IQ3_XXS.gguf", 11285113248ULL,
+            "f2e16f3fdda411b990fb04526c3515382f00a2fe6e30a0e3bfeeebdb2afc8f98",
+            L"https://huggingface.co/magnitudedev/Muse-Glimmer-1.5-30B-GGUF/resolve/main/IQ3_XXS/Muse-Glimmer-1.5-30B-IQ3_XXS.gguf");
   if (g_opt.draft != 0) {
-    fetch_one(dir, "dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf", L"dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf",
-              1645665280ULL, "c3e5501f312c505bd77debe4094e45a192aa7b06ec0d7e3a7a3ce0492b15d076");
+    fetch_one(dir, "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+              L"dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", 1883980192ULL,
+              "f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2",
+              L"https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/resolve/main/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf");
   }
   fetch_one(dir, "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
             L"mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf", 2055298080ULL,
-            "8934867026bc5c3a34ae42a2fc56b122c30c4e3e8c6724c3ec5ab598371dc107");
-  puts("Muse weights, drafter and vision mmproj verified. Qwen4 split GGUFs, drafter and mmproj must be placed in models\\ separately.");
+            "8934867026bc5c3a34ae42a2fc56b122c30c4e3e8c6724c3ec5ab598371dc107",
+            L"https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/resolve/main/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf");
+  puts("Muse IQ3_XXS weights, Meta INT4-Q4_K drafter and Q8 vision mmproj verified. Qwen4 split GGUFs, drafter and mmproj must be placed in models\\ separately.");
 }
 
 /* ---- ROCm environment ---------------------------------------------------- */
@@ -1043,8 +1044,8 @@ int main(void) {
     if (!is_file(weights)) { fprintf(stderr, "rafer-rdna4: missing %ls\n", weights); LocalFree(argv); WSACleanup(); return 1; }
     if (!is_file(second)) { fprintf(stderr, "rafer-rdna4: missing matching Engram shard %ls\n", second); LocalFree(argv); WSACleanup(); return 1; }
   } else {
-    wjoin(weights, MAX_PATHW, g_models, L"Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf");
-    wjoin(drafter, MAX_PATHW, g_models, L"dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf");
+    wjoin(weights, MAX_PATHW, g_models, L"Muse-Glimmer-1.5-30B-IQ3_XXS.gguf");
+    wjoin(drafter, MAX_PATHW, g_models, L"dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf");
     wjoin(mmproj, MAX_PATHW, g_models, L"mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf");
     if (!is_file(weights)) { fprintf(stderr, "rafer-rdna4: missing %ls (run rafer-rdna4.exe --fetch)\n", weights); LocalFree(argv); WSACleanup(); return 1; }
   }

@@ -3,24 +3,18 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="color-scheme" content="light dark">
+<meta name="color-scheme" content="dark">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; form-action 'none'; base-uri 'none'">
 <link rel="icon" href="data:,">
 <title>rafer-rdna4</title>
 <style>
 :root {
-  color-scheme: light;
-  --paper: #f8f8f5; --panel: #fff; --ink: #202320; --sub: #61665e; --faint: #747971;
-  --line: #dedfd9; --low: #eeefe9; --accent: #e95529; --accent-ink: #b83b12;
-  --green: #248059; --alert: #b83232; --shade: #15190809;
-  --measure: min(800px, calc(100vw - 48px));
-  font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
-}
-:root.dark {
   color-scheme: dark;
-  --paper: #181a19; --panel: #222523; --ink: #f0f2ec; --sub: #b7bdb5; --faint: #a3aaa2;
-  --line: #383c38; --low: #2a2e2a; --accent: #ff7545; --accent-ink: #ff9168;
-  --green: #78c59b; --alert: #ff8989; --shade: #0002;
+  --paper: #000; --panel: #0a0a0a; --panel2: #111; --ink: #f5f5f5; --sub: #a3a3a3; --faint: #6b6b6b;
+  --line: #1f1f1f; --low: #141414; --accent: #f5f5f5; --accent-ink: #fff;
+  --green: #6ee7a8; --alert: #ff6b6b; --shade: #0008;
+  --measure: min(840px, calc(100vw - 40px));
+  font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
 }
 * { box-sizing: border-box }
 body { margin: 0; color: var(--ink); background: var(--paper); height: 100vh; height: 100dvh;
@@ -28,153 +22,161 @@ body { margin: 0; color: var(--ink); background: var(--paper); height: 100vh; he
 button, input, select, textarea { font: inherit; color: inherit }
 button, select { cursor: pointer; border: 0; background: none; padding: 0 }
 button { display: inline-flex; align-items: center; justify-content: center; gap: 8px;
-  font-size: 14px; font-weight: 500; border-radius: 9px; transition: background 140ms ease, color 140ms ease }
+  font-size: 14px; font-weight: 500; border-radius: 9px; transition: background 140ms ease, color 140ms ease, border-color 140ms ease }
 button:hover, summary:hover { background: var(--low) }
-:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px }
-button:disabled { opacity: .48; cursor: default }
+:focus-visible { outline: 2px solid #5b8def; outline-offset: 2px }
+button:disabled { opacity: .42; cursor: default }
 [hidden] { display: none!important }
-svg { width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-width: 1.7;
+svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.7;
   stroke-linecap: round; stroke-linejoin: round; flex: none }
 #symbols { position: absolute; width: 0; height: 0 }
 .bar, .brand, summary, .tools, .choice, .stats, .tips, .files, .proposals, .device, .replyHead {
   display: flex; align-items: center
 }
-.bar { position: relative; z-index: 5; min-height: 71px; padding: 0 clamp(16px, 3.5vw, 60px);
-  gap: 13px; border-bottom: 1px solid var(--line); background: var(--paper) }
-.brand { font-weight: 650; font-size: 19px; letter-spacing: -.7px; gap: 10px; white-space: nowrap }
-.brand svg { width: 30px; height: 30px }
-.mark { fill: var(--accent); stroke: none }
-.divider { height: 22px; width: 1px; margin-left: 7px; background: var(--line) }
+.bar { position: relative; z-index: 5; min-height: 60px; padding: 0 clamp(14px, 3vw, 42px);
+  gap: 12px; border-bottom: 1px solid var(--line); background: var(--paper) }
+.brand { font-weight: 620; font-size: 17px; letter-spacing: -.3px; gap: 9px; white-space: nowrap }
+.brand svg { width: 26px; height: 26px }
+.mark { fill: var(--ink); stroke: none }
+.divider { height: 20px; width: 1px; margin-left: 4px; background: var(--line) }
 .spacer { flex: 1 }
-summary { gap: 8px; font-size: 14px; font-weight: 550; padding: 9px 11px; border-radius: 8px;
-  cursor: pointer; list-style: none; white-space: nowrap }
+summary { gap: 7px; font-size: 13px; font-weight: 520; padding: 7px 9px; border-radius: 8px;
+  cursor: pointer; list-style: none; white-space: nowrap; color: var(--sub) }
 summary::-webkit-details-marker { display: none }
-summary svg { width: 15px; height: 15px }
+summary svg { width: 14px; height: 14px }
 details { position: relative }
-.popover { position: absolute; left: 0; top: calc(100% + 8px); min-width: 292px; background: var(--panel);
-  border: 1px solid var(--line); border-radius: 16px; padding: 18px; box-shadow: 0 7px 28px var(--shade) }
+.popover { position: absolute; left: 0; top: calc(100% + 8px); min-width: 292px; background: var(--panel2);
+  border: 1px solid var(--line); border-radius: 12px; padding: 16px; box-shadow: 0 10px 32px var(--shade) }
 .popover strong, .popover span, .popover button { font-size: 13px }
-.popover strong { display: block; overflow-wrap: anywhere }
-.popover span { display: block; margin: 7px 0 12px; color: var(--sub) }
-.popover button { padding: 8px; margin-left: -8px; color: var(--accent-ink) }
-.device { gap: 7px; font-size: 13px; font-weight: 500; color: var(--sub); margin-right: 3px }
-.light { width: 7px; height: 7px; border-radius: 50%; background: var(--faint) }
-.online .light { background: var(--green) }
-#new { padding: 9px 13px; background: var(--panel); border: 1px solid var(--line); box-shadow: 0 1px 3px var(--shade) }
-#new:hover { border-color: var(--faint) }
-.square { width: 36px; height: 36px; color: var(--sub) }
+.popover strong { display: block; overflow-wrap: anywhere; color: var(--ink) }
+.popover span { display: block; margin: 6px 0 12px; color: var(--sub) }
+.popover button { padding: 7px 8px; margin-left: -8px; color: var(--accent-ink) }
+.device { gap: 7px; font-size: 12px; font-weight: 500; color: var(--faint); margin-right: 4px }
+.light { width: 6px; height: 6px; border-radius: 50%; background: var(--faint) }
+.online .light { background: var(--green); box-shadow: 0 0 6px var(--green) }
+#new { padding: 8px 12px; background: transparent; border: 1px solid var(--line); color: var(--sub) }
+#new:hover { border-color: #3a3a3a; color: var(--ink); background: var(--low) }
+.square { width: 34px; height: 34px; color: var(--sub) }
 main { display: flex; flex: 1; min-height: 0; flex-direction: column }
 #feed { flex: 1; overflow-y: auto; overscroll-behavior: contain; scroll-behavior: auto; scrollbar-gutter: stable both-edges }
 #thread, .dock { width: var(--measure); margin: 0 auto }
-#thread { padding: 36px 0 10px; font-size: 16px; line-height: 1.65 }
-.user { margin: 0 0 33px auto; width: fit-content; max-width: 88%; padding: 12px 18px;
-  background: var(--low); border-radius: 19px 19px 5px 19px; white-space: pre-wrap;
+#thread { padding: 32px 0 10px; font-size: 15.5px; line-height: 1.65 }
+.user { margin: 0 0 30px auto; width: fit-content; max-width: 86%; padding: 11px 16px;
+  background: var(--low); border: 1px solid var(--line); border-radius: 15px 15px 4px 15px; white-space: pre-wrap;
   overflow-wrap: anywhere; max-height: 44vh; overflow: auto }
-.reply { margin-bottom: 36px; overflow-wrap: anywhere }
-.replyHead { font-size: 14px; font-weight: 650; gap: 9px; margin-bottom: 12px }
-.replyHead .mark { width: 20px; height: 20px }
+.reply { margin-bottom: 32px; overflow-wrap: anywhere }
+.replyHead { font-size: 13px; font-weight: 600; gap: 8px; margin-bottom: 10px; color: var(--sub) }
+.replyHead .mark { width: 18px; height: 18px }
 .replyText { min-width: 0; white-space: pre-wrap }
-.replyText h2, .replyText h3 { line-height: 1.3; font-size: 1.2em; margin: .9em 0 .4em }
-.replyText h3 { font-size: 1.07em }
+.replyText h2, .replyText h3 { line-height: 1.3; font-size: 1.18em; margin: .9em 0 .4em }
+.replyText h3 { font-size: 1.05em }
 .replyText :first-child { margin-top: 0 }
-.replyText ul, .replyText ol { margin: 6px 0; padding-left: 25px }
+.replyText ul, .replyText ol { margin: 6px 0; padding-left: 24px }
 .replyText li { margin: 3px 0 }
-.status { color: var(--faint); font-size: 14px }
+.status { color: var(--faint); font-size: 13px }
 .busy .status { animation: breathe 1.6s ease-in-out infinite }
-@keyframes breathe { 50% { opacity: .45 } }
+@keyframes breathe { 50% { opacity: .4 } }
 @media (prefers-reduced-motion: reduce) { .busy .status { animation: none } }
+.thinking { margin: -2px 0 14px; padding: 0 0 0 13px; border-left: 2px solid #2a2a2a }
+.thinking summary { display: inline-flex; gap: 6px; padding: 3px 6px; margin-left: -6px; font-size: 12px;
+  font-weight: 550; color: var(--faint); background: none }
+.thinking summary::before { content: "▸"; font-size: 11px; line-height: 1.4; transition: transform 120ms ease }
+.thinking[open] summary::before { transform: rotate(90deg) }
+.thinking summary:hover { background: var(--low); color: var(--sub) }
+.thinkText { margin: 6px 0 0; white-space: pre-wrap; color: #8f8f96; font-size: 13px; line-height: 1.6;
+  max-height: 360px; overflow: auto; padding-right: 6px }
 code, pre { font-family: "Cascadia Code", Consolas, monospace; font-size: .9em }
-code { background: var(--low); padding: .1em .35em; border-radius: 5px }
-pre { max-width: 100%; padding: 17px; overflow-x: auto; margin: 0; line-height: 1.55; tab-size: 4 }
+code { background: var(--low); padding: .1em .35em; border-radius: 4px; color: #d4d4d8 }
+pre { max-width: 100%; padding: 15px; overflow-x: auto; margin: 0; line-height: 1.55; tab-size: 4; color: #d4d4d8 }
 .snippet { margin: 14px 0; background: var(--panel); border: 1px solid var(--line);
-  border-radius: 14px; overflow: hidden; white-space: normal }
-.snippet div { display: flex; align-items: center; justify-content: space-between; padding: 6px 12px 6px 17px;
-  border-bottom: 1px solid var(--line); color: var(--sub); font-size: 13px }
-.snippet button, .stats button { font-size: 12px; padding: 5px 7px }
-.stats { margin-top: 16px; gap: 6px 15px; font-size: 12px; color: var(--faint); flex-wrap: wrap;
+  border-radius: 10px; overflow: hidden; white-space: normal }
+.snippet div { display: flex; align-items: center; justify-content: space-between; padding: 5px 10px 5px 15px;
+  border-bottom: 1px solid var(--line); color: var(--faint); font-size: 12px }
+.snippet button, .stats button { font-size: 12px; padding: 4px 6px; color: var(--sub) }
+.stats { margin-top: 14px; gap: 5px 14px; font-size: 11.5px; color: var(--faint); flex-wrap: wrap;
   font-variant-numeric: tabular-nums }
 .stats b { color: var(--sub); font-weight: 600 }
-.stats button { margin-left: -5px; gap: 6px }
-.stats svg, .files svg { width: 15px; height: 15px }
-.dock { padding: 10px 0 max(17px, env(safe-area-inset-bottom)); position: relative }
+.stats button { margin-left: -5px; gap: 5px }
+.stats svg, .files svg { width: 14px; height: 14px }
+.dock { padding: 10px 0 max(16px, env(safe-area-inset-bottom)); position: relative }
 #intro, .proposals { display: none }
 .empty { justify-content: center; overflow-y: auto }
 .empty #feed { display: none }
-.empty #intro { display: block; text-align: center; margin: auto 0 31px }
-.empty .dock { margin-bottom: auto; padding-top: 0; padding-bottom: min(9vh, 83px) }
-#intro h1 { margin: 0; font-size: clamp(34px, 4.5vw, 49px); font-weight: 530;
-  font-family: "Segoe UI Variable Display", "Segoe UI", sans-serif; letter-spacing: -.053em; line-height: 1.2 }
-#wave { width: 144px; height: 72px; margin: 0 auto 21px; color: var(--accent); stroke-width: 3.4 }
-#composer { background: var(--panel); border: 1px solid var(--line); border-radius: 23px;
-  box-shadow: 0 2px 5px var(--shade), 0 10px 30px var(--shade); overflow: hidden }
-#composer:focus-within { border-color: color-mix(in srgb, var(--faint) 60%, var(--line)) }
-textarea { background: transparent; width: 100%; font-size: 17px; line-height: 1.55; padding: 19px 22px 0;
-  display: block; resize: none; outline: none!important; border: none; min-height: 68px; max-height: min(34vh, 285px) }
-.empty textarea { min-height: 91px }
-textarea::placeholder { color: var(--faint); opacity: .88 }
-.tools { padding: 7px 13px 13px; gap: 6px }
-.choice { position: relative; gap: 6px; color: var(--sub); font-size: 14px; padding: 0 10px;
-  height: 34px; border-radius: 8px }
+.empty #intro { display: block; text-align: center; margin: auto 0 28px }
+.empty .dock { margin-bottom: auto; padding-top: 0; padding-bottom: min(9vh, 80px) }
+#intro h1 { margin: 0; font-size: clamp(30px, 4vw, 42px); font-weight: 520;
+  letter-spacing: -.045em; line-height: 1.2; color: var(--ink) }
+#intro p { margin: 10px 0 0; color: var(--faint); font-size: 14px }
+#composer { background: var(--panel); border: 1px solid var(--line); border-radius: 16px;
+  box-shadow: 0 10px 36px var(--shade); overflow: hidden }
+#composer:focus-within { border-color: #353535 }
+textarea { background: transparent; width: 100%; font-size: 16px; line-height: 1.55; padding: 16px 18px 0;
+  display: block; resize: none; outline: none!important; border: none; min-height: 60px; max-height: min(34vh, 280px) }
+.empty textarea { min-height: 82px }
+textarea::placeholder { color: #555; opacity: .9 }
+.tools { padding: 6px 10px 10px; gap: 4px }
+.choice { position: relative; gap: 5px; color: var(--sub); font-size: 13px; padding: 0 9px;
+  height: 32px; border-radius: 8px }
 .choice:hover { background: var(--low) }
-.choice svg { width: 16px; height: 16px; pointer-events: none }
-.choice select { font-weight: 500; appearance: none; padding: 0 21px 0 3px; height: 100%; color: var(--sub) }
-.choice option { color: var(--ink); background: var(--panel) }
-.choice svg:last-child { position: absolute; right: 10px; width: 14px }
-#send { height: 39px; width: 39px; border-radius: 50%; background: var(--ink); color: var(--paper) }
+.choice svg { width: 15px; height: 15px; pointer-events: none }
+.choice select { font-weight: 500; appearance: none; padding: 0 20px 0 2px; height: 100%; color: var(--sub); font-size: 13px }
+.choice option { color: var(--ink); background: var(--panel2) }
+.choice svg:last-child { position: absolute; right: 9px; width: 13px }
+#send { height: 36px; width: 36px; border-radius: 50%; background: var(--ink); color: var(--paper) }
 #send:disabled { background: var(--low); color: var(--faint); opacity: 1 }
-#send:hover:enabled { background: var(--accent); color: white }
-#send svg { width: 22px; height: 22px; stroke-width: 2.1 }
-.tips { justify-content: space-between; color: var(--faint); font-size: 12px; padding: 12px 9px 0; gap: 12px }
+#send:hover:enabled { background: #d4d4d8; color: #000 }
+#send svg { width: 20px; height: 20px; stroke-width: 2.1 }
+.tips { justify-content: space-between; color: #575757; font-size: 11.5px; padding: 10px 8px 0; gap: 12px }
 #meter { font-variant-numeric: tabular-nums }
-.empty .tips { justify-content: center; padding-top: 20px }
+.empty .tips { justify-content: center; padding-top: 18px }
 .empty #keys { display: none }
-.empty .proposals { display: flex; justify-content: center; flex-wrap: wrap; gap: 9px; margin: 24px 0 0 }
-.proposals button { border: 1px solid var(--line); border-radius: 999px; padding: 9px 15px; color: var(--sub);
-  font-size: 13px; background: transparent }
-.proposals button:hover { background: var(--panel); border-color: var(--faint) }
-.proposals svg { width: 16px; height: 16px }
-.files { flex-wrap: wrap; gap: 5px; padding: 14px 18px 0 }
+.empty .proposals { display: flex; justify-content: center; flex-wrap: wrap; gap: 8px; margin: 22px 0 0 }
+.proposals button { border: 1px solid var(--line); border-radius: 999px; padding: 8px 14px; color: var(--sub);
+  font-size: 12.5px; background: transparent }
+.proposals button:hover { background: var(--panel2); border-color: #333; color: var(--ink) }
+.proposals svg { width: 15px; height: 15px }
+.files { flex-wrap: wrap; gap: 5px; padding: 12px 15px 0 }
 .files:empty { display: none }
-.files button { max-width: 100%; color: var(--sub); padding: 6px 10px; background: var(--low); font-size: 13px }
+.files button { max-width: 100%; color: var(--sub); padding: 5px 9px; background: var(--low); font-size: 12px;
+  border: 1px solid var(--line) }
 .files span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
-#notice { margin: 10px; color: var(--alert); font-size: 14px; overflow-wrap: anywhere }
+#notice { margin: 10px; color: var(--alert); font-size: 13px; overflow-wrap: anywhere }
 #notice:empty { display: none }
 @media (max-width: 660px) {
-  :root { --measure: calc(100vw - 30px) }
-  .bar { min-height: 58px; gap: 6px; padding: 0 13px }
+  :root { --measure: calc(100vw - 24px) }
+  .bar { min-height: 54px; gap: 6px; padding: 0 12px }
   .brand span, .divider, .device, #new span, #keys { display: none }
-  .brand svg { width: 26px; height: 26px }
-  summary { font-size: 13px; padding: 7px; gap: 4px }
-  .popover { position: fixed; left: 14px; top: 55px; width: min(312px, 90vw) }
-  #new { width: 34px; height: 34px; padding: 0 }
-  #intro h1 { font-size: 32px }
-  .empty #intro { margin-bottom: 24px; padding-top: 28px }
-  .empty .proposals { gap: 7px; margin-top: 17px }
-  .proposals button { font-size: 12px; padding: 8px 12px }
+  .brand svg { width: 24px; height: 24px }
+  summary { font-size: 12px; padding: 6px; gap: 4px }
+  .popover { position: fixed; left: 12px; top: 50px; width: min(312px, 90vw) }
+  #new { width: 32px; height: 32px; padding: 0 }
+  #intro h1 { font-size: 29px }
+  .empty #intro { margin-bottom: 22px; padding-top: 26px }
+  .empty .proposals { gap: 6px; margin-top: 15px }
+  .proposals button { font-size: 12px; padding: 7px 11px }
   #feed { scrollbar-gutter: auto }
-  #thread { padding: 25px 4px 0 }
+  #thread { padding: 22px 4px 0 }
   .tips { justify-content: center }
-  textarea { font-size: 16px; padding-left: 16px }
-  .stats { gap: 2px 10px }
-  .empty .dock { padding-bottom: 33px }
+  textarea { font-size: 16px; padding-left: 14px }
+  .stats { gap: 2px 9px }
+  .empty .dock { padding-bottom: 32px }
+  .thinkText { max-height: 280px }
 }
 @media (max-height: 530px) {
-  #wave, .empty .proposals { display: none }
-  .empty #intro { margin: auto 0 14px }
-  .empty #intro h1 { font-size: 26px }
+  .empty .proposals { display: none }
+  .empty #intro { margin: auto 0 12px }
+  .empty #intro h1 { font-size: 24px }
   .empty .dock { padding-bottom: 12px }
 }
 </style>
 </head>
 <body>
 <svg id="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-  <symbol id="mark" viewBox="0 0 32 32"><rect width="32" height="32" rx="9"/><path fill="#fff" d="M6 23 12 9h4l-6 14zm7 0 6-14h7l-1.6 3.8h-3L17 23z"/></symbol>
+  <symbol id="mark" viewBox="0 0 32 32"><rect width="32" height="32" rx="9"/><path fill="#000" d="M6 23 12 9h4l-6 14zm7 0 6-14h7l-1.6 3.8h-3L17 23z"/></symbol>
   <symbol id="plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
   <symbol id="arrow" viewBox="0 0 24 24"><path d="M12 19V5m-7 7 7-7 7 7"/></symbol>
   <symbol id="stop" viewBox="0 0 24 24"><rect fill="currentColor" x="6" y="6" width="12" height="12" rx="2"/></symbol>
   <symbol id="chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
-  <symbol id="moon" viewBox="0 0 24 24"><path d="M20.5 14.5A9 9 0 0 1 9.5 3.5a9 9 0 1 0 11 11Z"/></symbol>
-  <symbol id="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4 19 5"/></symbol>
   <symbol id="clip" viewBox="0 0 24 24"><path d="m21 10-9.5 9.5a6 6 0 0 1-8.5-8.5l8-8a4 4 0 0 1 5.7 5.7L8.5 17a2 2 0 0 1-2.8-2.8l7.5-7.5"/></symbol>
   <symbol id="tune" viewBox="0 0 24 24"><path d="M3 7h4m5 0h9M3 17h9m5 0h4"/><circle cx="9.5" cy="7" r="2.5"/><circle cx="14.5" cy="17" r="2.5"/></symbol>
   <symbol id="code" viewBox="0 0 24 24"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></symbol>
@@ -195,15 +197,12 @@ textarea::placeholder { color: var(--faint); opacity: .88 }
   </details>
   <span class="spacer"></span>
   <span class="device" id="device"><span class="light"></span><span id="connection">Connecting</span></span>
-  <button class="square" id="theme" type="button" title="Toggle light and dark mode" aria-label="Toggle light and dark mode"><svg><use href="#moon"/></svg></button>
   <button id="new" type="button" title="New chat" aria-label="New chat"><svg><use href="#plus"/></svg><span>New chat</span></button>
 </header>
 <main class="empty" id="main">
   <section id="intro">
-    <svg id="wave" viewBox="0 0 144 72" aria-hidden="true">
-      <path d="M6 39v-5m6 9V30m6 15V27m6 14V31m6 17V24m6 25V21m6 21V30m6 23V17m6 43V11m6 43V17m6 26V24m6 28V17m6 45V9m6 49V13m6 30V24m6 23V21m6 34V17m6 32V22m6 18V30m6 17V25m6 18V29m6 11V32m6 6v-4" transform="skewX(-10) translate(6)"/>
-    </svg>
     <h1>What can I help with?</h1>
+    <p>Local · private · 256K context</p>
   </section>
   <section id="feed" aria-label="Conversation"><div id="thread"></div></section>
   <div class="dock">
@@ -217,8 +216,9 @@ textarea::placeholder { color: var(--faint); opacity: .88 }
         <label class="choice"><svg><use href="#tune"/></svg>
           <select id="effort" aria-label="Reasoning">
             <option value="off">Direct</option>
-            <option value="low">Think • Low</option>
-            <option value="high">Think • High</option>
+            <option value="low">Think · Low</option>
+            <option value="medium">Think · Medium</option>
+            <option value="high">Think · High</option>
           </select>
           <svg><use href="#chevron"/></svg>
         </label>
@@ -240,7 +240,15 @@ const $ = id => document.getElementById(id);
 const input = $('prompt'), send = $('send'), feed = $('feed'), thread = $('thread');
 const historyRows = [], attachments = [];
 let model, active, generation = 0;
-const fmt = n => Number(n).toLocaleString();
+const fmt = n => Number(n).toLocaleString('en-US');
+// 2-significant-digit (%g precision 2) rounding for displayed rates.
+const g2 = n => {
+  const x = Number(n);
+  if (!Number.isFinite(x)) return '—';
+  if (x === 0) return '0';
+  const r = Number(x.toPrecision(2));
+  return r.toLocaleString('en-US', {maximumFractionDigits: 2});
+};
 const el = (type, cls, text) => {
   const node = document.createElement(type);
   if (cls) node.className = cls;
@@ -255,16 +263,6 @@ function icon(id, cls = '') {
   svg.append(ref);
   return svg;
 }
-function setTheme(dark) {
-  document.documentElement.classList.toggle('dark', dark);
-  $('theme').replaceChildren(icon(dark ? 'sun' : 'moon'));
-}
-try { setTheme(localStorage.getItem('rafer-color') === 'dark'); } catch {}
-$('theme').onclick = () => {
-  const dark = !document.documentElement.classList.contains('dark');
-  setTheme(dark);
-  try { localStorage.setItem('rafer-color', dark ? 'dark' : 'light'); } catch {}
-};
 document.addEventListener('click', event => {
   if (!$('details').contains(event.target)) $('details').open = false;
 });
@@ -440,9 +438,10 @@ function statsLine(reply, usage, text) {
     const cached = usage.prompt_tokens_details?.cached_tokens || 0;
     for (const [label, key] of [['Prefill', 'prompt_token/s'], ['Decode', 'response_token/s']]) {
       const value = el('span');
-      value.append(label + ' ', el('b', '', fmt(usage[key]) + ' t/s'));
+      value.append(label + ' ', el('b', '', g2(usage[key]) + ' t/s'));
       stats.append(value);
     }
+    if (usage.mtp_tokens_per_step) stats.append(el('span', '', 'MTP ' + g2(usage.mtp_tokens_per_step)));
     stats.append(el('span','', fmt(usage.prompt_tokens) + ' in · ' + fmt(usage.completion_tokens) + ' out' +
       (cached ? ' · ' + fmt(cached) + ' cached' : '')));
     showUsage(usage.total_tokens);
@@ -468,14 +467,19 @@ async function submit() {
   const question = el('div', 'user', filenames + prompt);
   const reply = el('article', 'reply'), head = el('div','replyHead');
   head.append(icon('mark','mark'), $('model').textContent);
+  const thinkingBox = el('details','thinking');
+  thinkingBox.open = true;
+  thinkingBox.hidden = true;
+  const thinkingText = el('div','thinkText');
+  thinkingBox.append(el('summary','','Thinking'), thinkingText);
   const output = el('div','replyText'), status = el('div','status','Reading prompt…');
   status.setAttribute('role','status');
-  reply.append(head, output, status);
+  reply.append(head, thinkingBox, output, status);
   thread.append(question, reply);
   input.value = '';
   busy(true);
   toBottom();
-  let answer = '', usage, reason, stopped = false, errorMessage = '';
+  let thinking = '', answer = '', usage, reason, stopped = false, errorMessage = '';
   try {
     const response = await fetch('/v1/chat/completions', {
       signal:controller.signal, method:'POST', headers:{'Content-Type':'application/json'},
@@ -493,23 +497,34 @@ async function submit() {
       if (chunk.prefill) {
         const p = chunk.prefill;
         status.textContent = 'Reading ' + fmt(p.processed) + ' / ' + fmt(p.total) +
-          ' tokens · ' + fmt(p.tokens_per_second) + ' t/s';
+          ' · ' + g2(p.tokens_per_second) + ' t/s';
         showUsage(p.processed);
       }
       usage = chunk.usage || usage;
       const choice = chunk.choices?.[0];
       if (choice?.finish_reason) reason = choice.finish_reason;
-      if (choice?.delta?.reasoning_content && !answer) status.textContent = 'Thinking…';
+      const thought = choice?.delta?.reasoning_content;
+      if (thought) {
+        const follow = nearEnd();
+        thinking += thought;
+        thinkingBox.hidden = false;
+        thinkingText.textContent = thinking;
+        if (!answer) status.textContent = 'Thinking…';
+        if (follow) toBottom();
+      }
       const delta = choice?.delta?.content;
       if (delta) {
         const follow = nearEnd();
         answer += delta;
         status.textContent = '';
-        output.append(delta);
+        output.textContent = answer;
         if (follow) toBottom();
       }
     }
-    if (!answer.trim()) throw new Error('No answer was returned. Try Direct mode or shorten the prompt.');
+    if (!answer.trim() && !(stopped && thinking.trim())) {
+      if (thinking.trim()) throw new Error('The model only produced thinking; try Direct mode or raise the token limit.');
+      throw new Error('No answer was returned. Try Direct mode or shorten the prompt.');
+    }
   } catch (error) {
     if (ticket !== generation) return;
     if (controller.signal.aborted) stopped = true;
@@ -518,8 +533,8 @@ async function submit() {
     if (ticket === generation) {
       const follow = nearEnd();
       active = null;
-      if (answer.trim()) {
-        historyRows.push(rows.at(-1), {role:'assistant', content:answer});
+      if (answer.trim() || (stopped && thinking.trim())) {
+        if (answer.trim()) historyRows.push(rows.at(-1), {role:'assistant', content:answer});
         renderText(output, answer);
         status.textContent = stopped ? 'Stopped' : reason === 'length' ? 'Output limit reached' : '';
         statsLine(reply, usage, answer);

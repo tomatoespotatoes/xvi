@@ -66,12 +66,12 @@ Qwen4 35B A3B:
   models\mmproj-Qwen4-35B-A3B-F16.gguf
   models\dflash2\qwen4-dflash2-q8_0.gguf
 
-Muse Glimmer 1.5 30B (ISTA-DASLab GSQ-RCO IQ3_S, highest quant in that repo):
-  models\Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf
+Muse Glimmer 1.5 30B (Magnitude Dev IQ3_XXS + Meta INT4-Q4_K drafter):
+  models\Muse-Glimmer-1.5-30B-IQ3_XXS.gguf
   models\mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf
-  models\dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf
+  models\dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
 
-Run `rafer-rdna4.exe --fetch` to download and SHA-256 verify the Muse weights, Q8 mmproj and Q4_K drafter with curl.
+Run `rafer-rdna4.exe --fetch` to download and SHA-256 verify the Magnitude IQ3_XXS weights, Meta INT4-Q4_K drafter and Q8 mmproj with curl.
 Place the Qwen files manually (they are not hosted by this repository).
 Only Radeon RX 9070 / RX 9070 XT (16 GiB, gfx1201) are supported. Both models launch with
 Q8 KV, the full 270,336-token context (256K + verification room), vision, tool calling and

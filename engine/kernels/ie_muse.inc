@@ -15,6 +15,32 @@ KERNEL ie_muse_embed_q2k(G float *out, const G u8 *table, u32 cols, u32 tok,
   ((G float *)((G u8 *)out + (unsigned long)t * os))[i] = d * (float)q - m;
 }
 
+/* Exact lookup from the original GGUF Q4_K blocks (144 bytes / 256 weights).
+ * Grid (cols / 256, T): one workgroup expands one super-block per token. */
+KERNEL ie_muse_embed_q4k(G float *out, const G u8 *table, u32 cols, u32 tok,
+                         const G u32 *tokens, u32 os) {
+  const u32 t = tokid(), row = tokens ? tokens[t] : tok, lane_id = tid();
+  const u32 i = wgid() * 256u + lane_id;
+  if (i >= cols) return;
+  const u32 sb = wgid(), nsb = cols >> 8u;
+  const G u8 *blk = table + ((unsigned long)row * nsb + sb) * 144u;
+  const float d = (float)((const G f16 *)blk)[0];
+  const float dmin = (float)((const G f16 *)blk)[1];
+  const G u8 *sc = blk + 4u;
+  const u32 s = lane_id >> 5u, l = lane_id & 31u, g = s >> 1u, odd = s & 1u;
+  u32 scv, mnv;
+  if (s < 4u) {
+    scv = sc[s] & 63u;
+    mnv = sc[s + 4u] & 63u;
+  } else {
+    scv = (sc[s + 4u] & 15u) | ((sc[s - 4u] >> 6u) << 4u);
+    mnv = (sc[s + 4u] >> 4u) | ((sc[s] >> 6u) << 4u);
+  }
+  const u32 qv = (blk[16u + 32u * g + l] >> (odd * 4u)) & 15u;
+  ((G float *)((G u8 *)out + (unsigned long)t * os))[i] =
+      (d * (float)scv) * (float)qv - dmin * (float)mnv;
+}
+
 #if defined(__GFX12__) && defined(IE_KV_Q8)
 /* Each wave processes all 16 query heads of one token for a single KV
  * head. A 16 by 16 WMMA tile holds K Q^T (keys x heads). V^T P then
@@ -38,8 +64,15 @@ static inline muse_slot muse_load(const G u8 *kc, const G u8 *vc, u32 kb, u32 kh
 /* Grid: 2 * ceil(T/8). mask = ring length - 1, or UINT32_MAX for
  * linear storage. All rows share a tile staged into alternating LDS banks. */
 #define MUSE_PART 132u
+static inline __attribute__((always_inline)) u32 muse_shfl_xor_u32(u32 v, u32 m) {
+  return (u32)__builtin_amdgcn_ds_bpermute((int)((lane() ^ m) * 4u), (int)v);
+}
+static inline __attribute__((always_inline)) float muse_sig(float x) {
+  return 1.0f / (1.0f + __builtin_expf(-x));
+}
 static inline __attribute__((always_inline)) void muse_attn(const G float *q, const G u8 *kc, const G u8 *vc, G float *out,
-                       u32 pos, u32 qs, u32 os, u32 T, u32 win, u32 mask, u32 ns, int split) {
+                       u32 pos, u32 qs, u32 os, u32 T, u32 win, u32 mask, u32 ns, int split,
+                       const G float *gate, G u8 *oq, u32 oqs, u32 gst, u32 gstride, u32 nbq) {
   const u32 kh = wgid() & 1u, t0 = ((wgid() >> 1u) / ns) * 8u, t = t0 + (tid() >> 5u);
   const u32 rl = lane() & 15u, hl = lane() >> 4u, h = kh * 16u + rl;
   const u32 tq = t < T ? t : T - 1u, tp = pos + tq;
@@ -110,14 +143,67 @@ static inline __attribute__((always_inline)) void muse_attn(const G float *q, co
   }
   if (t < T) {
     sum += I2F(xrow_i(F2I(sum)));
-    const float inv = split ? 1.0f : 1.0f / sum;
-    G float *dst = split ? out + ((t * 32u + h) * ns + sid) * MUSE_PART
-                         : (G float *)((G u8 *)out + (unsigned long)t * os) + h * 128u;
-    if (split && !hl) dst[128] = mx, dst[129] = sum;
+    if (split) {
+      const float inv = 1.0f;
+      G float *dst = out + ((t * 32u + h) * ns + sid) * MUSE_PART;
+      if (!hl) dst[128] = mx, dst[129] = sum;
 #pragma unroll
-    for (u32 j = 0; j < 8u; ++j) {
-      const v8f y = o[j] * inv;
-      for (u32 i = 0; i < 8u; ++i) dst[16u * j + hl * 8u + i] = y[i];
+      for (u32 j = 0; j < 8u; ++j) {
+        const v8f y = o[j] * inv;
+        for (u32 i = 0; i < 8u; ++i) dst[16u * j + hl * 8u + i] = y[i];
+      }
+    } else {
+      const float inv = 1.0f / sum;
+      G float *dst = out ? (G float *)((G u8 *)out + (unsigned long)t * os) + h * 128u : (G float *)0;
+      const G float *gx = gate ? (const G float *)((const G u8 *)gate + (unsigned long)t * gst) + (unsigned long)h * gstride : gate;
+      G u8 *qt = oq ? oq + (unsigned long)t * oqs : oq;
+#pragma unroll
+      for (u32 j = 0; j < 8u; ++j) {
+        for (u32 i = 0; i < 8u; ++i) {
+          float yv = o[j][i] * inv;
+          const u32 ch = 16u * j + hl * 8u + i;
+          if (gx) yv = yv * muse_sig(gx[ch]);
+          o[j][i] = yv;
+          if (dst) dst[ch] = yv;
+        }
+      }
+      if (qt) {
+        const u32 nb = nbq;
+        G float *qa = (G float *)(qt + 32u * nb);
+        G u32 *qs = (G u32 *)(qt + 36u * nb);
+#pragma unroll
+        for (u32 kb = 0; kb < 4u; ++kb) {
+          const u32 j0 = 2u * kb, j1 = j0 + 1u, blk = h * 4u + kb;
+          float am = 0.0f;
+#pragma unroll
+          for (u32 i = 0; i < 8u; ++i)
+            am = __builtin_fmaxf(am, __builtin_fmaxf(__builtin_fabsf(o[j0][i]),
+                                                     __builtin_fabsf(o[j1][i])));
+          am = __builtin_fmaxf(am, shfl_xor_f(am, 16u));
+          const float d = am / 127.0f;
+          u32 ssum = 0u;
+#pragma unroll
+          for (u32 seg = 0; seg < 2u; ++seg) {
+            const u32 j = seg ? j1 : j0;
+            u32 w0 = 0u, w1 = 0u;
+#pragma unroll
+            for (u32 i = 0; i < 8u; ++i) {
+              const float v = o[j][i];
+              const int qi = d != 0.0f ? (int)__builtin_roundf(v / d) : 0;
+              ssum += (u32)qi;
+              const u32 byte = (u32)(u8)(i8)qi;
+              if (i < 4u) w0 |= byte << (8u * i);
+              else w1 |= byte << (8u * (i - 4u));
+            }
+            G u8 *qp = qt + blk * 32u + 16u * seg + hl * 8u;
+            *(G u32 *)qp = w0;
+            *(G u32 *)(qp + 4u) = w1;
+          }
+          ssum += muse_shfl_xor_u32(ssum, 16u);
+          if (hl == 0u) qa[blk] = d;
+          if (hl == 1u) qs[blk] = ssum;
+        }
+      }
     }
   }
 }
@@ -125,13 +211,14 @@ static inline __attribute__((always_inline)) void muse_attn(const G float *q, co
 /* A partial row is 128 weighted values followed by log2 maximum and
  * probability sum. Two padding floats keep the vector loads aligned. */
 KERNEL ie_muse_attn_q8(const G float *q, const G u8 *kc, const G u8 *vc, G float *out,
-                       u32 pos, u32 qs, u32 os, u32 T, u32 win, u32 mask) {
-  muse_attn(q, kc, vc, out, pos, qs, os, T, win, mask, 1u, 0);
+                       u32 pos, u32 qs, u32 os, u32 T, u32 win, u32 mask,
+                       const G float *gate, G u8 *oq, u32 oqs, u32 gst, u32 gstride, u32 nbq) {
+  muse_attn(q, kc, vc, out, pos, qs, os, T, win, mask, 1u, 0, gate, oq, oqs, gst, gstride, nbq);
 }
 
 KERNEL ie_muse_attn_split(const G float *q, const G u8 *kc, const G u8 *vc, G float *part,
                           u32 pos, u32 qs, u32 T, u32 win, u32 mask, u32 ns) {
-  muse_attn(q, kc, vc, part, pos, qs, 0u, T, win, mask, ns, 1);
+  muse_attn(q, kc, vc, part, pos, qs, 0u, T, win, mask, ns, 1, 0, 0, 0, 0, 0, 0);
 }
 
 static LDS f32x4 muse_partial[8][32];
@@ -139,8 +226,10 @@ static LDS float muse_norm[128];
 static LDS float muse_den[8];
 
 /* One workgroup per token and head. One lane per four output channels,
- * eight strided reductions over the splits. */
-KERNEL ie_muse_attn_merge(const G float *part, G float *out, u32 os, u32 ns) {
+ * eight strided reductions over the splits. Optional fused attention gate
+ * and Q8 copy for the following wo GEMV. */
+KERNEL ie_muse_attn_merge(const G float *part, G float *out, u32 os, u32 ns,
+                          const G float *gate, G u8 *oq, u32 oqs, u32 gst, u32 gstride, u32 nbq) {
   const u32 l = lane(), w = tid() >> 5, h = wgid() & 31u, t = wgid() >> 5;
   const G float *p = part + wgid() * ns * MUSE_PART;
   float m = -__builtin_inff(), a[4], b[4];
@@ -175,8 +264,41 @@ KERNEL ie_muse_attn_merge(const G float *part, G float *out, u32 os, u32 ns) {
   if (!w) {
 #pragma unroll
     for (u32 i = 1; i < 8u; ++i) sum += muse_partial[i][l];
-    G f32x4 *dst = (G f32x4 *)((G u8 *)out + (unsigned long)t * os);
-    dst[h * 32u + l] = sum * muse_den[0];
+    const float inv = muse_den[0];
+    f32x4 y = sum * inv;
+    const G float *gx = gate ? (const G float *)((const G u8 *)gate + (unsigned long)t * gst) + (unsigned long)h * gstride : gate;
+    if (gx) {
+      const G f32x4 *gv = (const G f32x4 *)gx;
+      const f32x4 g4 = gv[l];
+      y.x *= muse_sig(g4.x), y.y *= muse_sig(g4.y), y.z *= muse_sig(g4.z), y.w *= muse_sig(g4.w);
+    }
+    G u8 *qt = oq ? oq + (unsigned long)t * oqs : oq;
+    if (qt) {
+      const u32 nb = nbq, blk = h * 4u + (l >> 3u);
+      G float *qa = (G float *)(qt + 32u * nb);
+      G u32 *qs = (G u32 *)(qt + 36u * nb);
+      const u32 ii = l & 7u;
+      float am = __builtin_fmaxf(__builtin_fmaxf(__builtin_fabsf(y.x), __builtin_fabsf(y.y)),
+                                 __builtin_fmaxf(__builtin_fabsf(y.z), __builtin_fabsf(y.w)));
+      am = __builtin_fmaxf(am, I2F(__builtin_amdgcn_ds_swizzle(F2I(am), 0x041F)));
+      am = __builtin_fmaxf(am, I2F(__builtin_amdgcn_ds_swizzle(F2I(am), 0x081F)));
+      am = __builtin_fmaxf(am, I2F(__builtin_amdgcn_ds_swizzle(F2I(am), 0x101F)));
+      const float d = am / 127.0f;
+      const int q0 = d != 0.0f ? (int)__builtin_roundf(y.x / d) : 0;
+      const int q1 = d != 0.0f ? (int)__builtin_roundf(y.y / d) : 0;
+      const int q2 = d != 0.0f ? (int)__builtin_roundf(y.z / d) : 0;
+      const int q3 = d != 0.0f ? (int)__builtin_roundf(y.w / d) : 0;
+      *(G u32 *)(qt + blk * 32u + 4u * ii) =
+          (u32)(u8)(i8)q0 | ((u32)(u8)(i8)q1 << 8) | ((u32)(u8)(i8)q2 << 16) | ((u32)(u8)(i8)q3 << 24);
+      u32 s = (u32)(q0 + q1 + q2 + q3);
+      s += (u32)__builtin_amdgcn_ds_swizzle((int)s, 0x041F);
+      s += (u32)__builtin_amdgcn_ds_swizzle((int)s, 0x081F);
+      s += (u32)__builtin_amdgcn_ds_swizzle((int)s, 0x101F);
+      if (ii == 0u) qa[blk] = d;
+      if (ii == 1u) qs[blk] = s;
+    }
+    G f32x4 *dst = out ? (G f32x4 *)((G u8 *)out + (unsigned long)t * os) : (G f32x4 *)0;
+    if (dst) dst[h * 32u + l] = y;
   }
 }
 #undef MUSE_PART

@@ -22704,7 +22704,7 @@ static inline __attribute__((always_inline)) void hc_norm_rn_f4_body(
 }
 
 
-#if defined(__GFX11__)
+#if defined(__GFX11__) || defined(__GFX12__) /* Patch 12A, also built for gfx12 (the half-precision HC path) */
 /* === Patch 12A: Half-precision (BF16 / FP16) 4-stream HC norm (4x128b NT MLP, 1 lbarrier, -10.5 GB DRAM!) === */
 typedef f16 h12_h4 __attribute__((ext_vector_type(4)));
 typedef u32 h12_u2 __attribute__((ext_vector_type(2)));

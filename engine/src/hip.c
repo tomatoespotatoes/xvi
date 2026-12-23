@@ -526,6 +526,7 @@ enum { K_EMBED_Q4, K_EMBED_F32, K_RMSNORM, K_QUANT, K_GEMV_Q4, K_GEMV_Q8, K_GEMV
 #undef IE_RSI_KERNEL
        K_GEMV_RAW_Q3K, K_GEMV_RAW_IQ4XS, K_GEMV_RAW_Q3K_TR4, K_GEMV_RAW_Q3K_TR8, K_GEMV_RAW_Q3K_TR16,
        K_GEMM_F32_BF16_G12, K_GEMM_KX_IQ4XS, K_GEMM_Q8R_T128,
+       K_GDN_SEQ_F16_GNORM,
        K_N };
 static const char *kname[] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "ie_quant_q8", "ie_gemv_q4q8", "ie_gemv_q8q8",
                                  "ie_gemv_f32", "ie_bias",      "ie_add",     "ie_swiglu",   "ie_rope",
@@ -747,7 +748,7 @@ static const char *kname[] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "ie_q
 #include "../kernels/rsi_registry.inc"
 #undef IE_RSI_KERNEL
                , "ie_gemv_raw_q3k", "ie_gemv_raw_iq4xs", "ie_gemv_raw_q3k_tr4", "ie_gemv_raw_q3k_tr8", "ie_gemv_raw_q3k_tr16", "ie_gemm_f32_bf16_g12",
-               "ie_gemm_kx_iq4xs", "ie_gemm_q8r_t128"
+               "ie_gemm_kx_iq4xs", "ie_gemm_q8r_t128", "ie_gdn_seq_f16_gnorm"
 };
 _Static_assert(sizeof(kname) / sizeof(kname[0]) == (size_t)K_N, "enum K_* / kname[] length mismatch");
 static const uint8_t ink_bit[K_INK_END - K_INK_REL_ATTN_PF] = {
@@ -3814,7 +3815,7 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       if (H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) != 0) b->k[i] = NULL;
       continue;
     }
-    if (i == K_GEMM_F32_BF16_G12 || i == K_GEMM_KX_IQ4XS || i == K_GEMM_Q8R_T128) {
+    if (i == K_GEMM_F32_BF16_G12 || i == K_GEMM_KX_IQ4XS || i == K_GEMM_Q8R_T128 || i == K_GDN_SEQ_F16_GNORM) {
       if (H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) != 0) b->k[i] = NULL;
       continue;
     }
@@ -10101,7 +10102,12 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
             static int gdn_bf16s = -1;
             { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; gdn_bf16s = -1; } }
             if (gdn_bf16s < 0) { const char *e = getenv("IE_GDN_BF16"); gdn_bf16s = (e && *e) ? atoi(e) : 3; }
-            const int gdn_seq_k = saluki_gdn_seq ? K_SALUKI_GDN_SEQ_WMMA_GNORM : ((gdn_bf16s & 2) && b->k[K_GDN_SEQ_BF16]) ? K_GDN_SEQ_BF16 : K_GDN_SEQ_WMMA_GNORM;
+            static int gdn_seq16 = -1;
+            { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; gdn_seq16 = -1; } }
+            if (gdn_seq16 < 0) gdn_seq16 = !(getenv("IE_GDN_SEQ_F16") && getenv("IE_GDN_SEQ_F16")[0] == '0');
+            const int gdn_seq_k = saluki_gdn_seq ? K_SALUKI_GDN_SEQ_WMMA_GNORM
+                                  : ((gdn_bf16s & 2) && b->k[K_GDN_SEQ_BF16]) ? K_GDN_SEQ_BF16
+                                  : ((gdn_seq16 && b->k[K_GDN_SEQ_F16_GNORM]) ? K_GDN_SEQ_F16_GNORM : K_GDN_SEQ_WMMA_GNORM);
             if (gchk != 1) {
               void *Bout = (o->dead_b && Q && deadb_on()) ? NULL : B;
               void *p3[] = {&b->cq_qk, &b->cq_u, &b->cq_w, &b->cq_m, &b->cq_g, &A, &nw, &Bout, &Q, &cd, &gdn_eps, &is, &os, &qs, &st, &slot, &ns_arg, &pos, &T, &nk, &nv};

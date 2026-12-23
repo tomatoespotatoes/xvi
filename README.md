@@ -19,7 +19,7 @@ Measured on one RX 9070 XT 16 GiB, Windows 11, Ryzen 7 5700G, 32 GiB RAM, at lau
 
 | Model | Prefill (16K prompt) | Decode, code (256 tok) | Decode, prose (256 tok) |
 |---|---:|---:|---:|
-| **Qwen4 35B A3B** | **~6,000 t/s** (5,951-6,298; 2.72 s) | **245-258 t/s** (DFlash) | **113-139 t/s** (DFlash) |
+| **Qwen4 35B A3B** | **~6,500 t/s** (6,393-6,808 across 6 warm runs; median 6,517 t/s, 2.51 s) | **245-258 t/s** (DFlash) | **113-139 t/s** (DFlash) |
 | **Muse Glimmer 1.5 30B** | **~1,950 t/s** (1,945-1,966; 8.42 s) | **145-154 t/s** (DFlash) | **77-87 t/s** (DFlash) |
 
 - Decode without DFlash: Qwen **~152 t/s**, Muse **~50 t/s**.

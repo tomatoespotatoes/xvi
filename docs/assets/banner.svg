@@ -19,7 +19,7 @@
   <rect width="1200" height="400" fill="url(#bg)"/>
   <rect width="1200" height="400" fill="url(#grid)" opacity=".55"/>
   <circle cx="980" cy="80" r="340" fill="url(#glow)"/>
-  <g transform="translate(64 70) scale(0.86)">
+  <g transform="translate(64 46) scale(0.86)">
     <g fill="#B593FF">
       <rect x="41" y="54" width="36" height="36" rx="5"/>
       <rect x="87" y="54" width="36" height="36" rx="5"/>
@@ -39,8 +39,8 @@
     </g>
     <rect x="195" y="28" width="36" height="36" rx="5" fill="#7C2CF5"/>
   </g>
-  <text x="310" y="170" font-family="Space Grotesk, Segoe UI, Arial, sans-serif" font-weight="700" font-size="112" fill="#F1EAFF" letter-spacing="-4">xvi</text>
-  <text x="318" y="212" font-family="Space Grotesk, Segoe UI, Arial, sans-serif" font-weight="500" font-size="21" fill="#B9A8E0">native inference engine, RX 9070 XT, gfx1201</text>
+  <text x="310" y="146" font-family="Space Grotesk, Segoe UI, Arial, sans-serif" font-weight="700" font-size="112" fill="#F1EAFF" letter-spacing="-4">xvi</text>
+  <text x="318" y="188" font-family="Space Grotesk, Segoe UI, Arial, sans-serif" font-weight="500" font-size="21" fill="#B9A8E0">native inference engine, RX 9070 XT, gfx1201</text>
   <rect x="64" y="258" width="1072" height="1" fill="#35235A"/>
   <g font-family="Space Grotesk, Segoe UI, Arial, sans-serif">
     <rect x="64" y="274" width="250" height="110" rx="16" fill="#1F1238" stroke="#3A2763"/>

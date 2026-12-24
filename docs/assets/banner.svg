@@ -40,20 +40,28 @@
     <rect x="195" y="28" width="36" height="36" rx="5" fill="#7C2CF5"/>
   </g>
   <text x="310" y="170" font-family="Space Grotesk, Segoe UI, Arial, sans-serif" font-weight="700" font-size="112" fill="#F1EAFF" letter-spacing="-4">xvi</text>
-  <text x="318" y="212" font-family="Space Grotesk, Segoe UI, Arial, sans-serif" font-weight="500" font-size="21" fill="#B9A8E0">native inference engine, RX 9070 / RX 9070 XT, gfx1201</text>
-  <rect x="64" y="272" width="1072" height="1" fill="#35235A"/>
+  <text x="318" y="212" font-family="Space Grotesk, Segoe UI, Arial, sans-serif" font-weight="500" font-size="21" fill="#B9A8E0">native inference engine, RX 9070 XT, gfx1201</text>
+  <rect x="64" y="258" width="1072" height="1" fill="#35235A"/>
   <g font-family="Space Grotesk, Segoe UI, Arial, sans-serif">
-    <rect x="64" y="298" width="250" height="70" rx="16" fill="#1F1238" stroke="#3A2763"/>
-    <text x="84" y="327" font-size="13" font-weight="500" fill="#B9A8E0">Qwen4 15.3K prefill</text>
-    <text x="84" y="355" font-size="25" font-weight="700" fill="#F1EAFF">~6,240 t/s</text>
-    <rect x="328" y="298" width="250" height="70" rx="16" fill="#1F1238" stroke="#3A2763"/>
-    <text x="348" y="327" font-size="13" font-weight="500" fill="#B9A8E0">Qwen4 code decode</text>
-    <text x="348" y="355" font-size="25" font-weight="700" fill="#F1EAFF">234-246 t/s</text>
-    <rect x="592" y="298" width="250" height="70" rx="16" fill="#1F1238" stroke="#3A2763"/>
-    <text x="612" y="327" font-size="13" font-weight="500" fill="#B9A8E0">Muse 15.5K prefill</text>
-    <text x="612" y="355" font-size="25" font-weight="700" fill="#F1EAFF">~1,645 t/s</text>
-    <rect x="856" y="298" width="280" height="70" rx="16" fill="#1F1238" stroke="#3A2763"/>
-    <text x="876" y="327" font-size="13" font-weight="500" fill="#B9A8E0">context, vision, tools</text>
-    <text x="876" y="355" font-size="25" font-weight="700" fill="url(#acc)">256K Q8</text>
+    <rect x="64" y="274" width="250" height="110" rx="16" fill="#1F1238" stroke="#3A2763"/>
+    <text x="84" y="300" font-size="14" font-weight="700" fill="#F1EAFF">Qwen4 35B A3B</text>
+    <text x="84" y="328" font-size="11" fill="#B9A8E0">Prefill</text>
+    <text x="294" y="328" font-size="18" font-weight="700" fill="#F1EAFF" text-anchor="end">~6,240 t/s</text>
+    <text x="84" y="356" font-size="11" fill="#B9A8E0">Decode</text>
+    <text x="294" y="356" font-size="18" font-weight="700" fill="#F1EAFF" text-anchor="end">234-246 t/s</text>
+    <rect x="328" y="274" width="250" height="110" rx="16" fill="#1F1238" stroke="#3A2763"/>
+    <text x="348" y="300" font-size="14" font-weight="700" fill="#F1EAFF">Muse Glimmer 1.5 30B</text>
+    <text x="348" y="328" font-size="11" fill="#B9A8E0">Prefill</text>
+    <text x="558" y="328" font-size="18" font-weight="700" fill="#F1EAFF" text-anchor="end">~1,645 t/s</text>
+    <text x="348" y="356" font-size="11" fill="#B9A8E0">Decode</text>
+    <text x="558" y="356" font-size="18" font-weight="700" fill="#F1EAFF" text-anchor="end">131-144 t/s</text>
+    <rect x="592" y="274" width="250" height="110" rx="16" fill="#1F1238" stroke="#3A2763"/>
+    <text x="612" y="300" font-size="11" fill="#B9A8E0">GPU</text>
+    <text x="612" y="336" font-size="22" font-weight="700" fill="#F1EAFF">RX 9070 XT</text>
+    <text x="612" y="362" font-size="11" fill="#B9A8E0">16 GiB · gfx1201</text>
+    <rect x="856" y="274" width="280" height="110" rx="16" fill="#1F1238" stroke="#3A2763"/>
+    <text x="876" y="300" font-size="11" fill="#B9A8E0">context</text>
+    <text x="876" y="340" font-size="30" font-weight="700" fill="url(#acc)">256K</text>
+    <text x="876" y="366" font-size="11" fill="#B9A8E0">vision · tools</text>
   </g>
 </svg>

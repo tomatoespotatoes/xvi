@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B on the Radeon RX 9070 XT
 
-Run `.\xvi.exe --qwen` (or `Launch-Qwen4.bat`, which calls `xvi.exe --qwen %*`) to start the managed background server and open the local chat page. The server listens on **http://127.0.0.1:8090/v1** with model id **qwen4-35b-a3b** and no API key on loopback. Use `--nowebui` to skip opening the browser, `--status` to inspect the active server, and `--stop` to release VRAM.
+Run `.\xvi.exe --qwen` (or `Launch-Qwen4.bat`, which sets the advertised config and calls `xvi.exe --qwen --ctx 270336 --chunk 4096 --draft on %*`) to start the managed background server and open the local chat page. The server listens on **http://127.0.0.1:8090/v1** with model id **qwen4-35b-a3b** and no API key on loopback. Use `--nowebui` to skip opening the browser, `--status` to inspect the active server, and `--stop` to release VRAM.
 
 ## Files and context
 
@@ -58,6 +58,7 @@ Measured on Windows 11, AMD RX 9070 XT 16 GiB, Ryzen 7 5700G, 32 GiB RAM, throug
 | Prefill, 15,304-token benchmark prompt (chunk 4096, DSA top-128) | **6,141-6,323 t/s** warm (2.42-2.55 s); first request after idle **5,031-5,042 t/s** (3.03-3.10 s) |
 | Code decode, 256 tokens, temp 0, DFlash | **234-246 t/s** warm; first request after idle **133 t/s** |
 | Prose decode, 256 tokens, temp 0, DFlash | **128-131 t/s** warm; first request after idle **112 t/s** |
+| Latest launch-bat benchmark (warm) | **6,176-6,290 t/s** prefill (median 6,282); **243.9-245.6 t/s** code; **136.7-138.9 t/s** prose |
 | Code decode, 256 tokens, no draft | **~152 t/s** |
 | Prose decode, 256 tokens, no draft | **~152 t/s** |
 | 256K Q8 recall | **264,670 tokens**, exact `LARCH-7815`; **5,045-5,243 t/s** prefill, **73-92 t/s** decode, **50.7-52.6 s** wall |

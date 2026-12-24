@@ -1,6 +1,6 @@
 # Muse Glimmer 1.5 30B on xvi
 
-Run `.\xvi.exe --muse` (or `.\xvi.exe` and pick `2`) to start the managed local server and open [local chat](http://127.0.0.1:8090/). Add `--nowebui` to skip opening the browser. The OpenAI-compatible API is at `http://127.0.0.1:8090/v1` without an API key.
+Run `.\xvi.exe --muse` (or `.\xvi.exe` and pick `2`) to start the managed local server and open [local chat](http://127.0.0.1:8090/). `Launch-Glimmer-1.5.bat` sets the advertised config and calls `xvi.exe --muse --ctx 270336 --chunk 1024 --draft on %*`. Add `--nowebui` to skip opening the browser. The OpenAI-compatible API is at `http://127.0.0.1:8090/v1` without an API key.
 
 ## Model files
 
@@ -115,6 +115,7 @@ Measured on Windows 11, AMD RX 9070 XT 16 GiB, Ryzen 7 5700G, 32 GiB RAM, throug
 | Prefill, 15,469-token benchmark prompt at chunk 1024 | **1,619-1,703 t/s** warm (9.15-9.63 s; median 1,645 t/s); earlier cool-GPU **1,945-1,966 t/s** (8.35-8.42 s) |
 | Code decode, 256 tokens, temp 0, DFlash | **131.4-144.4 t/s** warm (median 138 t/s, `mtp 4.65-5.02`, default Meta INT4-Q4_K); earlier cool-GPU **145.9-153.9 t/s** |
 | Prose decode, 256 tokens, temp 0, DFlash | **72.4-76.0 t/s** warm (median 74 t/s, `mtp 2.51-2.59`); earlier cool-GPU **84.5-86.9 t/s** |
+| Latest launch-bat benchmark (warm) | **1,659-1,702 t/s** prefill (median 1,671); **144.6-145.8 t/s** code; **75.0-76.4 t/s** prose |
 | Decode at 15.5K context, 32 tokens, temp 0, DFlash | **26-29 t/s** (`mtp 2.29`, ~80-88 ms/step; the 13 global layers' attention dominates) |
 | Code decode, 256 tokens, no draft | **50.4 t/s** (earlier measurement) |
 | Prose decode, 256 tokens, no draft | **50.3 t/s** (earlier measurement) |

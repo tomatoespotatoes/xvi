@@ -4,7 +4,8 @@ This checkout keeps two model families: **Qwen4 35B A3B** and **Muse Glimmer 1.5
 
 ## Shared
 
-- `IE_KV_Q8=1` — Q8_0 keys and values; the launchers set this and point `--hsaco` at `engine/build/ie_kernels_q8.hsaco`.
+- `IE_KV_Q8=1` — Q8_0 keys and values (Qwen4 launcher default; `--hsaco engine/build/ie_kernels_q8.hsaco`).
+- `IE_KV_Q4=1` — 4-bit keys and values (Muse Glimmer 1.5 launcher default; `IE_KV_Q8=0`, `--hsaco engine/build/ie_kernels_q4.hsaco`). Q4 saves 822 MB VRAM on Muse and raises 15.5K decode from 26.5-29 t/s to 45.9 t/s; `IE_KV_Q8=1` or `IE_KV_Q4=0` forces the lossless Q8 cache.
 - `IE_SALUKI_KERNELS=/abs/path/engine/build/ie_saluki_kernels.hsaco` — raw IQ/K prefill and verify kernels; `0` disables them. Muse Glimmer 1.5 enables this by default in the launcher; Qwen4 35B A3B leaves it unset because the Qwen raw expert path is faster without Saluki prefill kernels.
 - `IE_RAW_GEMM_I256=0|1` — selects the raw prefill GEMM layout. Unset means **on for Muse Glimmer 1.5** and **off for Qwen4**. Muse uses `ie_requant_sb` (exact per-256 activation requantization) with `ie_gemm_ri_*`; `IE_RQ_SWIGLU=1` is kept opt-in and can be very slow on some prompts (default `0`).
 - `IE_PROFILE=2` — prints per-kernel GPU timings after a run; `IE_TRACE=<csv>` writes a trace.
@@ -22,10 +23,10 @@ This checkout keeps two model families: **Qwen4 35B A3B** and **Muse Glimmer 1.5
 
 ## Muse Glimmer 1.5 30B
 
-- `Muse-Glimmer-1.5-30B-IQ3_XXS.gguf` profile (Magnitude Dev, uniform IQ3_XXS trunk 3.06 bpw, Q8_0 K/V, Q4_K embeddings/head), Q8 KV, 1024-token chunks, `mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` and `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (Meta INT4-Q4_K DFlash2, default).
+- `Muse-Glimmer-1.5-30B-IQ3_XXS.gguf` profile (Magnitude Dev, uniform IQ3_XXS trunk 3.06 bpw, Q4_K embeddings/head), **Q4 KV** (160 bytes/position/layer; Q8 was 272), 1024-token chunks, `mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` and `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (Meta INT4-Q4_K DFlash2, default).
 - Raw IQ3_XXS single-token decode and generalized Saluki IQ3_XXS TR9 verify kernels handle all Muse shapes. `IE_MUSE_TR9_MODE=1` (default) selects `ie_saluki_iq3xxs_tr9`; `IE_MUSE_TR9_MODE=0` selects the slower `ie_saluki_iq3xxs_tr9_pipe1` variant. The Muse launcher sets `IE_DFLASH_N=7` so DFlash verifies 8 tokens per step on this path; 15 drafts verify 16 tokens on the slower raw-tr16 path.
 - Exact Q4_K token embedding lookup (`MAT_EMBED_Q4K`, kernel `ie_muse_embed_q4k`) reads the original Q4_K blocks and avoids the Q8_0 requant copy (~672 MB VRAM saved). `IE_EMBED_Q4K_Q8=1` or `IE_MUSE_EMBED=0` falls back.
-- Muse fused attention applies the sigmoid gate and Q8 output quantization inside the split/merge or single-pass Q8-KV attention kernels. The single-pass kernel issues all eight K and V LDS loads before the WMMA chain to hide LDS latency (262K attention 356.9 -> 336.5 ms/chunk; direct 262K prefill 1,186 -> 1,210 t/s). For decode/verify (`T <= 8`) the split count defaults to 8 (`IE_MUSE_ATTN_NS` overrides it); the old 40/64/80 split counts are still used for prefill. The lower decode split count cuts the 15.5K-context verify step from about 93 ms to about 80-88 ms (26-29 t/s, `mtp 2.29`) and also improves short-context decode. `IE_MUSE_ATTN_FUSE=0` or `IE_MUSE_FA=0` restores the separate `OP_GATE`/quant graph; `IE_MUSE_NORM_ADD=0` restores separate post-attention/post-FFN RMSNorm and residual add kernels.
+- Muse fused attention applies the sigmoid gate and Q8 output quantization inside the split/merge or single-pass attention kernels. The Muse FA kernels (`ie_muse_attn_split`, `ie_muse_attn_q8`, `ie_muse_attn_merge`) read both Q8 and Q4 KV records; the Q4 path reads the 80-byte record (64 nibble bytes + 16 bytes of fp16 `(d, m)` pairs per head) and dequantizes with `fmaf(q, d, m)`. The single-pass kernel issues all eight K and V LDS loads before the WMMA chain to hide LDS latency (262K Q8 attention 356.9 -> 336.5 ms/chunk; direct 262K prefill 1,186 -> 1,210 t/s). For decode/verify (`T <= 8`) the split count defaults to 8 (`IE_MUSE_ATTN_NS` overrides it); the old 40/64/80 split counts are still used for prefill. With Q4 KV the 15.5K-context verify step is 588 ms for 27 tokens (45.9 t/s, `mtp 2.80`) versus 26.5-29 t/s with Q8; 62K decode is 17.0 t/s and 124K decode is 10.8 t/s. `IE_MUSE_ATTN_FUSE=0` or `IE_MUSE_FA=0` restores the separate `OP_GATE`/quant graph; `IE_MUSE_NORM_ADD=0` restores separate post-attention/post-FFN RMSNorm and residual add kernels.
 - Raw prefill runs Saluki IQ2/IQ3 kernels via `ie_requant_sb` + `ie_gemm_ri_*` (`IE_RAW_GEMM_I256` defaults on for `ARCH_MUSE`). The greedy token stream is identical to the baseline run.
 - Muse vision kernels live in `engine/kernels/ie_muse.inc` and `engine/kernels/ie_vision_muse.inc` (window-permuted 2D RoPE, exact erf GELU, channel-outer pixel shuffle and 3-layer projector). `engine/tests/muse_vision_test.c` checks GPU vs CPU parity, and `engine/tests/muse_pattern_test.c` checks the image-pattern outputs.
 
@@ -49,6 +50,7 @@ This checkout keeps two model families: **Qwen4 35B A3B** and **Muse Glimmer 1.5
 - Qwen `IE_Q8W_P21=3` (skipping the 32x64 Q8W kernel for T<=64): no change (T=64 72.3 vs 72.0 ms); the short-prompt gain came from the MoE threshold above.
 - `ie_gemm_ri_iq3xxs` 80-token and 96-token tile variants (amortize the weight decode over more tokens): both lose occupancy and are slower. The 96-token variant needs 256 VGPRs with 14 spills and 52,992 B LDS; the 80-token variant fits in 255 VGPRs with 0 spills but 44,160 B LDS. Measured 16K Muse prefill with `IE_PROFILE=2` earlier in the session: baseline raw GEMM op 438-455 ms/chunk (1,825-1,912 t/s total), 80-token 473-484 ms/chunk (1,770-1,828 t/s), 96-token 476-491 ms/chunk (1,766-1,828 t/s); the GPU later throttled to 1,619-1,703 t/s warm. The 64-token tile stays.
 - `ie_requant_sb` flat 1D grid + reciprocal multiply: the GPU trace (`IE_TRACE_GPU=1`) shows `ie_gemm_ri_iq3xxs` is ~84% of Muse 16K prefill and the requant kernel is negligible; the change did not improve prefill, so the exact division and 2D grid were restored to keep the activation quantization bit-identical.
+- Qwen4 async GDN-state snapshot staging: staging the 124 MB state, conv ring, PLE ring, DFlash KV and hidden row in a VRAM buffer and overlapping the D2H copy with the next prefill chunk did not improve the short prompt-cache tail in a clean run (480 vs 496 ms) and added complexity; reverted. The tail cost is the 124 MB state snapshot itself; the full prefill remains 5-6k.
 
 ## Direct benchmark commands
 
@@ -56,17 +58,20 @@ PowerShell, from `rdna4-amd-infer`:
 
 ```powershell
 . .\scripts\env-rocm.ps1 6>$null
-$env:IE_KV_Q8 = '1'
+$env:IE_KV_Q4 = '1'
+$env:IE_KV_Q8 = '0'
 $env:IE_SALUKI_KERNELS = (Resolve-Path 'engine\build\ie_saluki_kernels.hsaco').Path
-$env:IE_QWEN4_EMBED_BF16 = '1'
 .\engine\build\ie-run.exe models\Muse-Glimmer-1.5-30B-IQ3_XXS.gguf `
-  --backend gpu --hsaco engine\build\ie_kernels_q8.hsaco --tokens-file logs\tok1024.ids `
+  --backend gpu --hsaco engine\build\ie_kernels_q4.hsaco --tokens-file logs\tok1024.ids `
   --n 129 --draft 0 --chunk 1024
 
 Remove-Item Env:IE_SALUKI_KERNELS -ErrorAction SilentlyContinue
+$env:IE_KV_Q4 = $null
+$env:IE_KV_Q8 = '1'
+$env:IE_QWEN4_EMBED_BF16 = '1'
 .\engine\build\ie-run.exe models\Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf `
   --backend gpu --hsaco engine\build\ie_kernels_q8.hsaco --tokens-file logs\tok1024.ids `
   --n 129 --draft 0 --chunk 1024
 ```
 
-Latest server-measured results through the native launcher at 270,336 Q8 context: Muse prefill (15,469-token benchmark prompt, chunk 1024) **1,619-1,703 t/s** warm (9.15-9.63 s; median 1,645 t/s; earlier cool-GPU 1,945-1,966 t/s, 8.35-8.42 s), code decode **131.4-144.4 t/s**, prose decode **72.4-76.0 t/s**; Qwen4 prefill (15,304-token prompt, chunk 4096, DSA top-128) **6,141-6,323 t/s** across 4 warm runs (median **6,240 t/s**, 2.42-2.55 s; earlier cool-GPU 6,393-6,808 t/s), code decode **234-246 t/s**, prose decode **128-131 t/s**, and 256K Q8 recall **5,045-5,243 t/s** / **73-92 t/s** with exact `LARCH-7815` (Muse 256K recall **844-908 t/s** / **3.5-3.7 t/s** across warm runs; direct `ie-run` 262,144-token prefill **1,210 t/s** with hoisted attention loads versus 1,186 t/s baseline). DFlash on for all decode numbers; ranges are run-to-run noise plus GPU clock/thermal state across repeated runs. Add `$env:IE_PROFILE = '1'` to print kernel timings, or `--mmproj <file> --image <png>` to exercise vision input.
+Latest server-measured results through the native launcher at 270,336 context: Muse Q4 prefill (15,469-token benchmark prompt, chunk 1024) **1,751 t/s** with DFlash (Q8 was 1,619-1,703 t/s), **1,833-1,913 t/s** without the drafter at 32K; code decode **131.4-144.4 t/s**, prose decode **72.4-76.0 t/s** (short-context), 15.5K decode **45.9 t/s** with Q4 KV vs 26.5-29 t/s Q8, 62K **17.0 t/s**, 124K **10.8 t/s**; Qwen4 prefill (15,304-token prompt, chunk 4096, DSA top-128) **6,141-6,323 t/s** across 4 warm runs (median **6,240 t/s**, 2.42-2.55 s; earlier cool-GPU 6,393-6,808 t/s), code decode **234-246 t/s**, prose decode **128-131 t/s**, and 256K Q8 recall **5,045-5,243 t/s** / **73-92 t/s** with exact `LARCH-7815` (Muse 256K Q8 recall **844-908 t/s** / **3.5-3.7 t/s**; 256K Q4 recall not yet re-measured). Qwen4 follow-up with 15,168 cached tokens + 1,515-token tail reports **2,569-3,064 t/s** (496-590 ms) and decode **106-132 t/s**; that is the prompt-cache tail rate, not a full-prompt slowdown. DFlash on for all decode numbers unless noted; ranges are run-to-run noise plus GPU clock/thermal/VRAM state across repeated runs. Add `$env:IE_PROFILE = '1'` to print kernel timings, or `--mmproj <file> --image <png>` to exercise vision input.

@@ -4178,7 +4178,7 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
     hipFunction_t f;
     b->kvq8 = H.ModuleGetFunction(&f, b->mod, "ie_kv_q8") == 0;
     b->kvq4 = H.ModuleGetFunction(&f, b->mod, "ie_kv_q4") == 0;
-    b->muse_fa = m->arch == ARCH_MUSE && b->kvq8 && b->k[K_MUSE_ATTN_Q8] &&
+    b->muse_fa = m->arch == ARCH_MUSE && (b->kvq8 || b->kvq4) && b->k[K_MUSE_ATTN_Q8] &&
                  b->k[K_MUSE_ATTN_SPLIT] && b->k[K_MUSE_ATTN_MERGE] &&
                  m->n_head == 32u && m->n_kv == 2u && m->hd == 128u &&
                  !(getenv("IE_MUSE_FA") && getenv("IE_MUSE_FA")[0] == '0');
@@ -4213,8 +4213,8 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
     const char *mki_env = m->arch == ARCH_INKLING2 ? getenv("IE_MK_INKLING") : NULL;
     const int mk_req = mki_env ? (mki_env[0] == '1') : (mk_env && mk_env[0] == '1');
     if (b->kvq4) { /* hd / 2 bytes of nibbles and hd / 32 pairs of fp16 (d, m) per head: value = fmaf(q, d, m) */
-      if ((m->arch != ARCH_QWEN35 && m->arch != ARCH_QWEN4 && m->arch != ARCH_INKLING2 && !m->qk_norm) || m->hd % 32u || m->hd > 256u) /* qwen35, qwen4, qwen3, inkling2 */
-        ie_die("IE_KV_Q4=1: the 4-bit KV cache is for the qwen35 and qwen3 architectures with head size a multiple of 32 up to 256 (this model: arch %d, head size %u)",
+      if ((m->arch != ARCH_QWEN35 && m->arch != ARCH_QWEN4 && m->arch != ARCH_INKLING2 && m->arch != ARCH_MUSE && !m->qk_norm) || m->hd % 32u || m->hd > 256u) /* qwen35, qwen4, qwen3, inkling2, muse */
+        ie_die("IE_KV_Q4=1: the 4-bit KV cache is for the qwen35, qwen4, qwen3, inkling2 and muse architectures with head size a multiple of 32 up to 256 (this model: arch %d, head size %u)",
                (int)m->arch, (unsigned)m->hd);
       if (mk_req) ie_die("IE_KV_Q4=1 does not work with the megakernel (IE_MK=1 / IE_MK_INKLING=1): its attention reads an fp16 cache");
       fprintf(stderr, "gpu: KV cache 4 bit (%zu bytes per position and layer, q8_0: %zu, fp16: %zu)\n", b->kvrowb,
@@ -5476,8 +5476,11 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
   }
   {
     size_t fr = 0, tot = 0; /* what is left for the run: a context that fills the card makes the driver move buffers to system memory */
-    if (H.MemGetInfo(&fr, &tot) == 0)
+    if (H.MemGetInfo(&fr, &tot) == 0) {
       fprintf(stderr, "gpu: VRAM free after loading: %.0f MB of %.0f MB; %u device allocations\n", fr / 1e6, tot / 1e6, n_dalloc);
+      if (fr < 1024e6)
+        fprintf(stderr, "gpu: warning: only %.0f MB VRAM free; close other GPU apps (browser, Discord, Spotify) or the GPU will page to system RAM and prefill/decode will slow down\n", fr / 1e6);
+    }
   }
   model_weights_uploaded(m);
   if (b->ink_sp_sync && !b->ink_sp_poisoned) {

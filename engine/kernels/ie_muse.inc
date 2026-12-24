@@ -41,7 +41,7 @@ KERNEL ie_muse_embed_q4k(G float *out, const G u8 *table, u32 cols, u32 tok,
       (d * (float)scv) * (float)qv - dmin * (float)mnv;
 }
 
-#if defined(__GFX12__) && defined(IE_KV_Q8)
+#if defined(__GFX12__) && (defined(IE_KV_Q8) || defined(IE_KV_Q4))
 /* Each wave processes all 16 query heads of one token for a single KV
  * head. A 16 by 16 WMMA tile holds K Q^T (keys x heads). V^T P then
  * accumulates output channels x heads in the same column layout. This
@@ -53,6 +53,31 @@ static LDS f16 muse_k[2][16][136] __attribute__((aligned(16)));
  * This spreads both the stores and WMMA vector loads across LDS banks. */
 static LDS f16 muse_v[2][8][392] __attribute__((aligned(16)));
 
+#ifdef IE_KV_Q4
+typedef struct { u32 k, v, kdm, vdm; } muse_slot;
+static inline muse_slot muse_load(const G u8 *kc, const G u8 *vc, u32 kb, u32 kh, u32 row,
+                                  u32 col, u32 kend, u32 mask) {
+  const u32 p = kb + row < kend ? kb + row : kend - 1u;
+  const u32 off = ((p & mask) * 2u + kh) * 80u;
+  const u32 b = col >> 1u, dm = 64u + 4u * (col >> 5u);
+  return (muse_slot){ *(const G u32 *)(kc + off + b), *(const G u32 *)(vc + off + b),
+                      *(const G u32 *)(kc + off + dm), *(const G u32 *)(vc + off + dm) };
+}
+static inline __attribute__((always_inline)) h8 muse_deq8_q4(u32 w, u32 dm) {
+  const f16 dh = __builtin_bit_cast(f16, (u16)dm);
+  const f16 mh = __builtin_bit_cast(f16, (u16)(dm >> 16));
+  const float d = (float)dh, m = (float)mh;
+  h8 r;
+#pragma unroll
+  for (u32 i = 0; i < 8u; ++i) {
+    const u32 q = (w >> (4u * i)) & 15u;
+    r[i] = (f16)__builtin_fmaf((float)q, d, m);
+  }
+  return r;
+}
+#define MUSE_DEQ_K(s) muse_deq8_q4((s).k, (s).kdm)
+#define MUSE_DEQ_V(s) muse_deq8_q4((s).v, (s).vdm)
+#else
 typedef struct { pl_u2 k, v; u16 ks, vs; } muse_slot;
 static inline muse_slot muse_load(const G u8 *kc, const G u8 *vc, u32 kb, u32 kh, u32 row,
                                   u32 col, u32 kend, u32 mask) {
@@ -61,6 +86,9 @@ static inline muse_slot muse_load(const G u8 *kc, const G u8 *vc, u32 kb, u32 kh
   return (muse_slot){ *(const G pl_u2 *)(kc + off + col), *(const G pl_u2 *)(vc + off + col),
                      ((const G u16 *)(kc + off + 128u))[col >> 5u], ((const G u16 *)(vc + off + 128u))[col >> 5u] };
 }
+#define MUSE_DEQ_K(s) pl_deq8((s).k.x, (s).k.y, (s).ks)
+#define MUSE_DEQ_V(s) pl_deq8((s).v.x, (s).v.y, (s).vs)
+#endif
 /* Grid: 2 * ceil(T/8). mask = ring length - 1, or UINT32_MAX for
  * linear storage. All rows share a tile staged into alternating LDS banks. */
 #define MUSE_PART 132u
@@ -154,8 +182,8 @@ static inline __attribute__((always_inline)) void muse_attn(const G float *q, co
   for (u32 kb = begin; kb < end; kb += 16u, bank ^= 1u) {
     const muse_slot now = next_kv;
     next_kv = muse_load(kc, vc, kb + 16u, kh, row, col, kend, mask);
-    const h8 k = pl_deq8(now.k.x, now.k.y, now.ks);
-    const h8 v = pl_deq8(now.v.x, now.v.y, now.vs);
+    const h8 k = MUSE_DEQ_K(now);
+    const h8 v = MUSE_DEQ_V(now);
     *(LDSP h8 *)&muse_k[bank][row][col] = k;
 #pragma unroll
     for (u32 j = 0; j < 8u; ++j) muse_v[bank][j][(col >> 3u) * 24u + row] = v[j];
@@ -336,7 +364,7 @@ KERNEL ie_muse_attn_merge(const G float *part, G float *out, u32 os, u32 ns,
 #undef MUSE_PART
 #endif
 
-#if defined(__GFX12__) && defined(IE_KV_Q8)
+#if defined(__GFX12__)
 /* Q4_0 DFlash2 projections. Read the 32-element block once for a whole
  * draft and share the eight activations across four output rows.
  * Activation sums in Q8 let dot4 work directly on unsigned nibbles. */

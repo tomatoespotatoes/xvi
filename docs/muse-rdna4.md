@@ -45,20 +45,21 @@ The Q4_0 drafter is faster on code, but the user-visible target is best prose pl
 **Our target is 3.06 bpw IQ3_XXS, not 3.5 bpw.** The [Honkware EXL3 3.5 bpw repo](https://huggingface.co/Honkware/Muse-Glimmer-1.5-30B-exl3-3.5bpw) is a different format and size class; it was inspected and rejected for this native GGUF engine:
 
 - It is **16.5 GB of EXL3/ExLlamaV3 `.safetensors`**, not GGUF. The native engine and its `gfx1201` kernels do not implement the EXL3 format; running it would require an entirely separate ExLlamaV3 backend.
-- Its 16.5 GB of weights cannot coexist with the 256K Q8 KV cache (~2 GB) and a drafter inside 16 GiB VRAM.
+- Its 16.5 GB of weights cannot coexist with the 256K KV cache (~1.2 GB Q4 / ~2 GB Q8) and a drafter inside 16 GiB VRAM.
 - The repo bundles no GGUF `mmproj` and no GGUF DFlash drafter; its drafters are separate EXL3 assistant repos.
 - Its quality evidence is KL/perplexity against BF16, not a head-to-head comparison against Magnitude IQ3_XXS. Magnitude's IQ3_XXS is native GGUF and the model card confirms compatibility with the official Meta DFlash-2 drafter and ViT-G/14 `mmproj`.
 
 ## Context and memory
 
-The launcher default is **270,336 total tokens** with **Q8_0 KV on all 52 layers** (full 256K window plus verification room). With the Meta INT4-Q4_K DFlash drafter and Q8 `mmproj` loaded, the server reports:
+The launcher default is **270,336 total tokens** with **4-bit KV on all 52 layers** (full 256K window plus verification room). The 4-bit cache is 160 bytes per position and layer (64 nibble bytes + 16 bytes of fp16 `(d, m)` pairs per head) versus 272 bytes for Q8_0 and 512 bytes for fp16. With the Meta INT4-Q4_K DFlash drafter and Q8 `mmproj` loaded, the server reports:
 
-- `536 arrays (13.38 GB)` streamed at load
-- `KV cache 1998716936 bytes` preallocated in full (`IE_KV_GROW=0` is the Muse launcher default)
-- `VRAM free after loading: 844 MB of 17096 MB`
+- `347 arrays uploaded`, `arena 404066304 bytes`, `KV cache 1175715848 bytes` (Q4; Q8 was 1998716936 bytes)
+- `VRAM free after loading: 2810 MB of 17096 MB` with DFlash; `5061 MB` without the drafter (`--draft off`)
 - `vision: loaded ... mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf (muse-glimmer-1.5, 50 blk, dim 1536 -> 6656, GPU WMMA zero-persistent-VRAM)`
 
-The exact Q4_K embedding lookup avoids the 1.43 GB Q8_0 requantized copy and saves about 672 MB VRAM versus that copy, leaving ~844 MB free after the full context allocation. Preallocating the full contiguous Q8 KV also avoids the severe long-prompt prefill slowdown that VMM-grown KV (`IE_KV_GROW=1`) hits above about 224K prompt tokens; `IE_KV_GROW=1` remains available as an override for experiments.
+Q4 KV saves **822 MB VRAM** versus Q8 and is the default. Set `IE_KV_Q8=1` (or `IE_KV_Q4=0`) to force the lossless Q8 cache; the launcher then selects `ie_kernels_q8.hsaco`. The exact Q4_K embedding lookup avoids the 1.43 GB Q8_0 requantized copy and saves about 672 MB VRAM versus that copy. Preallocating the full contiguous KV (`IE_KV_GROW=0` is the Muse launcher default) avoids the severe long-prompt prefill slowdown that VMM-grown KV (`IE_KV_GROW=1`) hits above about 224K prompt tokens; `IE_KV_GROW=1` remains available as an override for experiments.
+
+**VRAM and other GPU apps:** the Muse Q4 + DFlash server uses about 13.3 GB of the 16 GB card; without the drafter it uses about 11.0 GB. DWM, browsers, Discord, Spotify and similar apps can use 2-4 GB. When total VRAM exceeds the card, the GPU pages to system RAM and prefill can collapse (we measured 119 t/s with 3.8 GB used by other apps). Close GPU-heavy apps before launching. If you need to run with other apps open, `--draft off` frees about 2.4 GB and still gives ~48 t/s direct decode at 15.5K context.
 
 ## Launcher defaults and options
 
@@ -73,9 +74,9 @@ The exact Q4_K embedding lookup avoids the 1.43 GB Q8_0 requantized copy and sav
 .\xvi.exe --stop               # release VRAM
 ```
 
-Defaults: Q8 KV, `--ctx 270336`, `--chunk 1024`, `--draft 7` with DFlash and the launcher environment `IE_KV_GROW=0`, `IE_DFLASH_N=7`, `IE_DFLASH_TREE=0`, `IE_DFLASH_HEAD=raw`, `IE_DFLASH_PMIN=0.3`, `IE_DRAFT_VOCAB=32768`, `IE_DF_KV_F16=1`, `IE_MUSE_ATTN_NS=8` (decode/verify split count), `IE_SALUKI_KERNELS=engine\build\ie_saluki_kernels.hsaco`. `--port`, `--ctx`, `--chunk`, `--restart`, `--dry-run` and extra `ie-serve.exe` arguments are passed through. Logs go to `logs\xvi-<port>.log`.
+Defaults: Q4 KV (`IE_KV_Q4=1`, `IE_KV_Q8=0`, `ie_kernels_q4.hsaco`), `--ctx 270336`, `--chunk 1024`, `--draft 7` with DFlash and the launcher environment `IE_KV_GROW=0`, `IE_DFLASH_N=7`, `IE_DFLASH_TREE=0`, `IE_DFLASH_HEAD=raw`, `IE_DFLASH_PMIN=0.3`, `IE_DRAFT_VOCAB=32768`, `IE_DF_KV_F16=1`, `IE_MUSE_ATTN_NS=8` (decode/verify split count), `IE_SALUKI_KERNELS=engine\build\ie_saluki_kernels.hsaco`. Set `IE_KV_Q8=1` to force Q8 KV. `--port`, `--ctx`, `--chunk`, `--restart`, `--dry-run` and extra `ie-serve.exe` arguments are passed through. Logs go to `logs\xvi-<port>.log`.
 
-For direct `ie-serve.exe` runs, set `IE_KV_Q8=1`, `IE_SALUKI_KERNELS=engine\build\ie_saluki_kernels.hsaco`, and the same DFlash environment variables above for equivalent speed.
+For direct `ie-serve.exe` runs, use `--hsaco engine\build\ie_kernels_q4.hsaco` with `IE_KV_Q4=1 IE_KV_Q8=0` (or `--hsaco engine\build\ie_kernels_q8.hsaco` with `IE_KV_Q8=1`), `IE_SALUKI_KERNELS=engine\build\ie_saluki_kernels.hsaco`, and the same DFlash environment variables above for equivalent speed.
 
 ## Chat, vision and tools
 
@@ -104,24 +105,24 @@ $r.usage
 - Exact **Q4_K token embedding** kernel (`ie_muse_embed_q4k`, batched for verify/prefill) reads the original 144-byte Q4_K blocks directly instead of building a Q8_0 requant copy, saving ~672 MB VRAM.
 - **Fused Muse attention:** attention splits/merge kernels apply the sigmoid attention gate and quantize the output to Q8 in the same launch as the attention reduction, removing separate `OP_GATE` and `OP_QUANT` launches. The single-pass Q8-KV kernel now issues all eight K and V LDS loads before the WMMA chain, hiding LDS latency: 262K attention fell from 356.9 to 336.5 ms/chunk and the direct 262,144-token prefill rose from 1,186 to 1,210 t/s. The dead-f32-output NULL guard was fixed for the fused gate path.
 - **Fused RMSNorm/residual graph:** `RMSNORM_ADD` multithreaded kernels combine post-attention and post-FFN RMSNorm plus residual add, cutting per-layer launch count.
-- **Q8 KV 256K prefill:** full 270,336-position Q8 KV preallocated at load (`IE_KV_GROW=0`), exact per-256 raw activation requantization with Saluki raw GEMM kernels for large prompt chunks.
+- **Q4 KV 256K prefill and Muse FA Q4:** the 4-bit KV cache is supported on all 52 Muse layers, and the Muse fused-attention split/merge kernels (`ie_muse_attn_split`, `ie_muse_attn_q8`, `ie_muse_attn_merge`) now read the 80-byte Q4 record (64 nibble bytes + 16 bytes of fp16 `(d, m)` pairs per head) as well as Q8. Q4 KV saves 822 MB VRAM and raises 15.5K decode from 26.5-29 t/s (Q8) to 45.9 t/s; 62K decode is 17.0 t/s and 124K decode is 10.8 t/s. The full 270,336-position Q4 KV is preallocated at load (`IE_KV_GROW=0`), with exact per-256 raw activation requantization and Saluki raw GEMM kernels for large prompt chunks.
 
 ## Latest measured performance
 
-Measured on Windows 11, AMD RX 9070 XT 16 GiB, Ryzen 7 5700G, 32 GiB RAM, through the final binaries at the defaults above (270,336 Q8 context, Meta INT4-Q4_K DFlash, Q8 mmproj, chunk 1024):
+Measured on Windows 11, AMD RX 9070 XT 16 GiB, Ryzen 7 5700G, 32 GiB RAM, through the final binaries at the defaults above (270,336 Q4 context, Meta INT4-Q4_K DFlash, Q8 mmproj, chunk 1024):
 
 | Benchmark | Result |
 |---|---:|
-| Prefill, 15,469-token benchmark prompt at chunk 1024 | **1,619-1,703 t/s** warm (9.15-9.63 s; median 1,645 t/s); earlier cool-GPU **1,945-1,966 t/s** (8.35-8.42 s) |
-| Code decode, 256 tokens, temp 0, DFlash | **131.4-144.4 t/s** warm (median 138 t/s, `mtp 4.65-5.02`, default Meta INT4-Q4_K); earlier cool-GPU **145.9-153.9 t/s** |
-| Prose decode, 256 tokens, temp 0, DFlash | **72.4-76.0 t/s** warm (median 74 t/s, `mtp 2.51-2.59`); earlier cool-GPU **84.5-86.9 t/s** |
-| Latest launch-bat benchmark (warm) | **1,659-1,702 t/s** prefill (median 1,671); **144.6-145.8 t/s** code; **75.0-76.4 t/s** prose |
-| Decode at 15.5K context, 32 tokens, temp 0, DFlash | **26-29 t/s** (`mtp 2.29`, ~80-88 ms/step; the 13 global layers' attention dominates) |
-| Code decode, 256 tokens, no draft | **50.4 t/s** (earlier measurement) |
-| Prose decode, 256 tokens, no draft | **50.3 t/s** (earlier measurement) |
-| 256K Q8 recall | **266,198 tokens**, exact `LARCH-7815`; **844-908 t/s** average prefill, **294.6-316.9 s** wall, **3.5-3.7 t/s** decode across warm runs (latest thermally throttled run 844 t/s, 316.9 s); direct `ie-run` 262,144-token prefill **1,210 t/s** (216.7 s) with the hoisted attention loads versus **1,186 t/s** (221.1 s) baseline |
+| Prefill, 15,469-token benchmark prompt at chunk 1024 | **1,751 t/s** with Q4 KV and DFlash (Q8 KV was 1,619-1,703 t/s); **1,833-1,913 t/s** without the drafter at 32K context |
+| Code decode, 256 tokens, temp 0, DFlash | **131.4-144.4 t/s** warm (short-context; default Meta INT4-Q4_K); earlier cool-GPU **145.9-153.9 t/s** |
+| Prose decode, 256 tokens, temp 0, DFlash | **72.4-76.0 t/s** warm (short-context; earlier cool-GPU **84.5-86.9 t/s**) |
+| Decode at 15.5K context, 32 tokens, temp 0, DFlash | **45.9 t/s** with Q4 KV (`mtp 2.80`, 588 ms for 27 tokens) vs **26.5-29 t/s** with Q8 KV |
+| Decode at 62K / 124K context, Q4 KV, DFlash | **17.0 t/s** at 62K (1,581 t/s prefill); **10.8 t/s** at 124K (1,417 t/s prefill) |
+| Code/prose decode, 256 tokens, no draft | **47.9-48.6 t/s** at 15.5K context with Q4 KV (32K context, no drafter) |
+| 256K recall | Q8: **266,198 tokens**, exact `LARCH-7815`; **844-908 t/s** prefill, **3.5-3.7 t/s** decode. Q4: 124K measured at 1,417 t/s / 10.8 t/s; 256K Q4 recall not yet re-measured |
+| Q4 KV quality (599-token natural text) | mean KL **0.0329**, median 0.0144, p90 0.0726, p99 0.2297, max 1.80; same top token **90.64%**; PPL **3.2986** vs **3.3079** Q8 |
 
-The code/prose prompts are the standard 256-token temperature-0 benchmark prompts (`code` = Python LRU cache, `prose` = ocean tides) and are short-context (about 180 prompt tokens). Prefill is the shared `logs/bench16k_prompt.txt` prompt, which tokenizes to 15,469 tokens with the Muse tokenizer (15,304 with Qwen4), at the launcher's chunk size 1024. The latest warm runs were measured after sustained benchmarking, when the GPU was thermally throttled; earlier cool-GPU runs in this session measured 1,945-1,966 t/s prefill, 145.9-153.9 t/s code and 84.5-86.9 t/s prose. The latest final-build warm runs measured 1,619-1,703 t/s prefill, 131.4-144.4 t/s code and 72.4-76.0 t/s prose. At 15.5K context the 13 global layers attend to all keys and decode falls to 26-29 t/s; the decode/verify attention split count now defaults to 8 (`IE_MUSE_ATTN_NS` overrides it), which is faster than the old 40/64/80 split counts at both short and long context. The server warms up the GPU before it reports ready (short and prose-like prompts plus four full-chunk prefill runs, each with DFlash decode; about 6-8 s), so the first request after startup runs at the warm rates above. The web UI's **API & Stats** tab shows the copyable API base URL and model ID, live prefill/decode speed, TTFT, the last request, averages and recent requests from `GET /stats`.
+The code/prose prompts are the standard 256-token temperature-0 benchmark prompts (`code` = Python LRU cache, `prose` = ocean tides) and are short-context (about 180 prompt tokens). Prefill is the shared `logs/bench16k_prompt.txt` prompt, which tokenizes to 15,469 tokens with the Muse tokenizer (15,304 with Qwen4), at the launcher's chunk size 1024. The Q4 KV numbers were measured with the Muse FA Q4 kernel; the 15.5K decode gain (45.9 vs 26.5-29 t/s) comes from the Q4 K/V load path and the fused split/merge kernels. The 62K and 124K runs used the same Q4 path; the 256K Q4 recall run is still pending. The server warms up the GPU before it reports ready (short and prose-like prompts plus four full-chunk prefill runs, each with DFlash decode; about 6-8 s), so the first request after startup runs at the warm rates above. The web UI's **API & Stats** tab shows the copyable API base URL and model ID, live prefill/decode speed, TTFT, the last request, averages and recent requests from `GET /stats`.
 
 ## Reproduce
 

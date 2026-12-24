@@ -15,7 +15,7 @@ models/
     qwen4-dflash2-q8_0.gguf
 ```
 
-The launcher default is **270,336 total tokens** with **Q8 KV** (full 256K window plus verification room), chunk 4096, QSA sparse long-context attention with top-128 (`IE_DSA_TOPK=128`), F16 vision projector and DFlash2 drafting. The 10.73 GiB IQ4_NL Engram/PLE table stays memory-mapped on the host. The server reports `892 arrays (12.42 GB)` and `VRAM free after loading: ~3,772 MB of 17096 MB` with the real launcher profile.
+The launcher default is **270,336 total tokens** with **Q8 KV** (full 256K window plus verification room), chunk 4096, QSA sparse long-context attention with top-128 (`IE_DSA_TOPK=128`), F16 vision projector and DFlash2 drafting. The 10.73 GiB IQ4_NL Engram/PLE table stays memory-mapped on the host. The server reports `892 arrays (12.42 GB)` and `VRAM free after loading: ~2.4-3.8 GB of 17096 MB` depending on how much VRAM other GPU apps are using.
 
 The server enables `--draft 7` with `models\dflash2\qwen4-dflash2-q8_0.gguf`, uses the launcher env (`IE_DRAFT_VOCAB=65536`, `IE_DFLASH_HEAD=q8`, `IE_TREE_B=7`, `IE_TREE_VC=...`, `IE_TREE_TD=1.95`, `IE_QWEN4_KV_HOST=10`, `IE_QWEN4_KV_SPARSE_FROM=2048`, `IE_SLAB_MB=32`, `IE_DSA=1`, `IE_DSA_TOPK=128`) and leaves Saluki off for Qwen. Prompts up to 26,624 tokens stay resident in the VRAM staging slab (`IE_QWEN4_KV_HOT` path); longer prompts switch transparently to pinned-RAM KV with block staging, preserving full 256K Q8 recall.
 
@@ -65,6 +65,12 @@ Measured on Windows 11, AMD RX 9070 XT 16 GiB, Ryzen 7 5700G, 32 GiB RAM, throug
 
 The code/prose prompts are the standard 256-token temperature-0 benchmark prompts from `scripts/bench_qwen4.py` (`code` = Python LRU cache, `prose` = ocean tides); the prefill row is the shared `logs/bench16k_prompt.txt` prompt, which tokenizes to 15,304 tokens with the Qwen4 tokenizer (15,469 with Muse), run at the launcher defaults (chunk 4096, `IE_DSA_TOPK=128`). Ranges are run-to-run noise across repeated runs on the same machine (about 3% prefill from GPU clock and temperature); earlier cool-GPU runs in this session measured 6,393-6,808 t/s prefill, 245-258 t/s code and 113-139 t/s prose, while the latest warm runs above are lower after sustained benchmarking. DFlash wins code strongly; on prose its verification overhead is slightly slower than direct decode for some prompts, so `--no-draft` is the faster choice for prose-only workloads.
 
+### Why follow-up messages show ~2.7k prefill
+
+The ~2.7k t/s prefill reported on a follow-up message is the **prompt-cache tail rate**, not a full-prompt slowdown. A 15.3K prompt prefills at **5,194-6,162 t/s** (2.4-3.0 s). A follow-up that shares **15,168 cached tokens** and has a **1,515-token uncached tail** reports **2,569-3,064 t/s** (496-590 ms) and decode **106-132 t/s**. The tail is small, and each checkpoint snapshots the 124 MB GDN state (`linear state 124323848 bytes`) plus the conv ring, PLE ring, DFlash KV and hidden row; the snapshot copies dominate the short tail. Full prefill remains 5-6k, and the cached prefix is not recomputed. The same prompt-cache tail effect is why a short follow-up can show a lower prefill rate than the initial prompt.
+
+**VRAM and other GPU apps:** Qwen4 uses about **14.6 GB** of the 16 GB card (`VRAM free after loading: 2458 MB of 17096 MB` in the current launcher profile). DWM, browsers, Discord, Spotify and similar apps can use 2-4 GB. When total VRAM exceeds the card, the GPU pages to system RAM and prefill can collapse (we measured **119 t/s** with 3.8 GB used by other apps). Close GPU-heavy apps before launching Qwen4; the IQ2_S weights alone are 12.4 GB, so there is little headroom for other VRAM users.
+
 The server warms up the GPU before it reports ready (short and prose-like prompts plus four full-chunk prefill runs, each with DFlash decode; about 4 s), but the first request after a longer idle still pays a clock-ramp cost (5,031-5,042 t/s prefill, 133 t/s code, 112 t/s prose in the latest run); subsequent requests run at the warm rates above. Short prompts (32-95 tokens) use the expert GEMM path (`IE_QWEN4_MOE_MIN=32`), cutting 32-80-token prefill by 19-41% (64 tokens 72.0 -> 46.0 ms). The web UI's **API & Stats** tab shows the copyable API base URL and model ID, live prefill/decode speed, TTFT, the last request, averages and recent requests from `GET /stats`. The chat page sends no fixed `max_tokens`; the 16,384-token reasoning cap closes the thinking block and continues into the answer.
 
 Latest kernel-path work: a 128x64 double-buffered WMMA tile for the grouped expert GEMMs (`ie_gemm_rq_exp_*`), BF16-pair F32 GEMM (`ie_gemm_f32_bf16_g12`), 128-row Q8R GEMM (`ie_gemm_q8r_t128`), batched embeddings, gfx12 HC upmix/RN fusion (`T >= 256`), and exact Q4_K raw/Q8 paths for the MoE experts. The direct Qwen4 embedding and HC kernels keep token-for-token parity against the baseline greedy run.
@@ -85,7 +91,7 @@ gfx12 kernel rounds (validated bit-identical on captured launches, PPL within ru
 
 - The GPU reads input embeddings in the original BF16 representation from pinned host memory. Expert projection kernels dispatch by GGUF type and batch size.
 - Ten full-attention layers keep the full Q8 history in about 2.7 GiB of pinned host RAM and stage active blocks on the GPU. Prompts up to 26,624 tokens stay in the VRAM-resident short-context KV staging slab first. Qwen's sparse index uses the optimized top-128 setting (`IE_DSA_TOPK=128`, 32 complete blocks per query) by default; the active speculative path is handled separately.
-- The server keeps recurrent-state checkpoints in memory so a follow-up that edits only the end of a long document can reuse the prefix. Restarting clears the cache.
+- The server keeps recurrent-state checkpoints in memory so a follow-up that edits only the end of a long document can reuse the prefix. Each checkpoint copies the 124 MB GDN state (plus the conv ring, PLE ring, DFlash KV and hidden row) between VRAM and host RAM; that snapshot cost is what makes a short prompt-cache tail report ~2.6-3.1k t/s instead of the full-prompt 5-6k. Restarting clears the cache.
 
 ## Reproduce
 

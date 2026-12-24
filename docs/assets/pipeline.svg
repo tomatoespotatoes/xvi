@@ -17,7 +17,7 @@
     <rect x="48" y="130" width="250" height="120" rx="18" fill="#1F1238" stroke="#3A2763" stroke-width="2"/>
     <text x="72" y="168" font-size="20" font-weight="700" fill="#F1EAFF">xvi launcher</text>
     <text x="72" y="196" font-size="13.5" fill="#B9A8E0">picks Qwen4 or Muse Glimmer,</text>
-    <text x="72" y="216" font-size="13.5" fill="#B9A8E0">sets the 256K Q8 profile,</text>
+    <text x="72" y="216" font-size="13.5" fill="#B9A8E0">sets the 256K profile,</text>
     <text x="72" y="236" font-size="13.5" fill="#B9A8E0">starts the server, opens UI</text>
 
     <rect x="345" y="130" width="270" height="120" rx="18" fill="#1F1238" stroke="#3A2763" stroke-width="2"/>
@@ -28,7 +28,7 @@
 
     <rect x="662" y="130" width="230" height="120" rx="18" fill="#1F1238" stroke="#3A2763" stroke-width="2"/>
     <text x="686" y="168" font-size="20" font-weight="700" fill="#F1EAFF">KV cache</text>
-    <text x="686" y="196" font-size="13.5" fill="#B9A8E0">270,336 tokens, Q8,</text>
+    <text x="686" y="196" font-size="13.5" fill="#B9A8E0">270,336 tokens, Q8/Q4,</text>
     <text x="686" y="216" font-size="13.5" fill="#B9A8E0">DSA sparse attention,</text>
     <text x="686" y="236" font-size="13.5" fill="#B9A8E0">checkpoints + DFlash</text>
 
@@ -53,7 +53,7 @@
 
     <rect x="292" y="345" width="240" height="58" rx="14" fill="#1F1238" stroke="#3A2763"/>
     <text x="312" y="371" font-size="14" font-weight="600" fill="#F1EAFF">Prefill (chunked GEMM)</text>
-    <text x="312" y="390" font-size="12" fill="#B9A8E0">~6,240 t/s Qwen, ~1,645 Muse</text>
+    <text x="312" y="390" font-size="12" fill="#B9A8E0">~6,240 t/s Qwen, ~1,750 Muse</text>
     <path d="M532 374 H576" stroke="#4A3578" stroke-width="2"/>
 
     <rect x="576" y="345" width="240" height="58" rx="14" fill="#1F1238" stroke="#3A2763"/>

@@ -16,14 +16,14 @@
   <rect width="1200" height="1178" fill="url(#bg)"/>
   <g font-family="Space Grotesk, Segoe UI, Arial, sans-serif">
     <text x="48" y="54" font-size="28" font-weight="700" fill="#F1EAFF">Measured on one RX 9070 XT 16 GiB</text>
-    <text x="48" y="82" font-size="14" fill="#B9A8E0">Windows 11, Ryzen 7 5700G, 32 GiB RAM, launcher defaults (256K Q8, mmproj, DFlash on), tokens/s</text>
-    <text x="48" y="104" font-size="13" fill="#B9A8E0">Purple: xvi. Red: other engines on the same GPU, same quant class (Qwen4 IQ2_S, Muse IQ3_XXS / 3.0 bpw), as reported; prompts and settings differ — see README.</text>
+    <text x="48" y="82" font-size="14" fill="#B9A8E0">Windows 11, Ryzen 7 5700G, 32 GiB RAM, launcher defaults (256K: Qwen Q8 KV, Muse Q4 KV; mmproj, DFlash on), tokens/s</text>
+    <text x="48" y="104" font-size="13" fill="#B9A8E0">Purple: xvi. Red: other engines on the same GPU, same quant class (Qwen4 IQ2_S, Muse IQ3_XXS / 3.0 bpw). Muse 15.5K uses Q4 KV (decode 45.9 t/s).</text>
     <rect x="48" y="120" width="18" height="12" rx="4" fill="url(#acc)"/>
     <text x="72" y="131" font-size="12.5" fill="#F1EAFF">xvi</text>
     <rect x="120" y="120" width="18" height="12" rx="4" fill="url(#cmp)"/>
     <text x="144" y="131" font-size="12.5" fill="#F1EAFF">other engine (same quant class)</text>
     <text x="48" y="164" font-size="15" font-weight="600" fill="#F1EAFF">Prefill (tokens/s)</text>
-    <text x="48" y="194" font-size="13.5" font-weight="600" fill="#F1EAFF">Qwen4 35B A3B · IQ2_S</text>
+    <text x="48" y="194" font-size="13.5" font-weight="600" fill="#F1EAFF">Qwen4 35B A3B · IQ2_S · Q8 KV</text>
     <rect x="300" y="204" width="760" height="18" rx="6" fill="#1F1238" stroke="#3A2763"/>
     <rect x="300" y="204" width="686.5" height="18" rx="6" fill="url(#acc)"/>
     <text x="994.5" y="217" font-size="12.5" font-weight="600" fill="#F1EAFF" text-anchor="start">6,141-6,323  xvi (15.3K)</text>
@@ -36,10 +36,10 @@
     <rect x="300" y="270" width="760" height="18" rx="6" fill="#1F1238" stroke="#3A2763"/>
     <rect x="300" y="270" width="151.7" height="18" rx="6" fill="url(#cmp)"/>
     <text x="459.7" y="283" font-size="12.5" font-weight="600" fill="#FFB3BE" text-anchor="start">1,397.4  LM Studio IQ2_S (PP)</text>
-    <text x="48" y="316" font-size="13.5" font-weight="600" fill="#F1EAFF">Muse Glimmer 1.5 30B · IQ3_XXS 3.06 bpw</text>
+    <text x="48" y="316" font-size="13.5" font-weight="600" fill="#F1EAFF">Muse Glimmer 1.5 30B · IQ3_XXS 3.06 bpw · Q4 KV</text>
     <rect x="300" y="326" width="760" height="18" rx="6" fill="#1F1238" stroke="#3A2763"/>
-    <rect x="300" y="326" width="517.7" height="18" rx="6" fill="url(#acc)"/>
-    <text x="825.7" y="339" font-size="12.5" font-weight="600" fill="#F1EAFF" text-anchor="start">1,619-1,703  xvi (15.5K)</text>
+    <rect x="300" y="326" width="545.7" height="18" rx="6" fill="url(#acc)"/>
+    <text x="853.7" y="339" font-size="12.5" font-weight="600" fill="#F1EAFF" text-anchor="start">1,751  xvi Q4 (15.5K)</text>
     <rect x="300" y="348" width="760" height="18" rx="6" fill="#1F1238" stroke="#3A2763"/>
     <rect x="300" y="348" width="648.4" height="18" rx="6" fill="url(#cmp)"/>
     <text x="940.4" y="361" font-size="12.5" font-weight="600" fill="#FFE3E7" text-anchor="end">2,133  TabbyAPI EXL3 3.0bpw (32K)</text>

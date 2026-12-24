@@ -6,9 +6,10 @@
  * detached with logs in logs/, waits for /v1/models, and opens the web UI.
  *
  * Supported hardware is fixed: Radeon RX 9070 / RX 9070 XT (16 GiB, gfx1201).
- * Both models therefore always launch with Q8 KV, the 270,336-token (256K + spec
- * room) context, vision mmproj auto-detected and DFlash enabled by default
- * whenever the matching drafter is present (--no-draft opts out).
+ * Qwen4 launches with Q8 KV; Muse Glimmer 1.5 launches with Q4 KV (IE_KV_Q8=1
+ * falls back to Q8). Both use the 270,336-token (256K + spec room) context,
+ * vision mmproj auto-detected and DFlash enabled by default whenever the
+ * matching drafter is present (--no-draft opts out).
  */
 #define WIN32_LEAN_AND_MEAN
 #define _WIN32_WINNT 0x0A00
@@ -28,7 +29,7 @@
 #define BCRYPT_SHA256_ALGORITHM L"SHA256"
 #endif
 
-#define XVI_VERSION "1.1.2"
+#define XVI_VERSION "1.2.0"
 #define DEFAULT_PORT 8090
 #define DEFAULT_CTX 270336
 #define QWEN_CHUNK 4096
@@ -57,6 +58,7 @@ typedef struct {
   int ctx;
   int chunk;
   int draft;
+  int kv; /* 0: Q8, 1: Q4 */
   int valid;
 } server_state;
 
@@ -68,6 +70,7 @@ static wchar_t g_models[MAX_PATHW];
 static wchar_t g_logs[MAX_PATHW];
 static wchar_t g_serve[MAX_PATHW];
 static wchar_t g_hsaco[MAX_PATHW];
+static int g_kv_q4;
 static wchar_t g_saluki[MAX_PATHW];
 static wchar_t g_webui[MAX_PATHW];
 static wchar_t g_envbin[MAX_PATHW];
@@ -157,6 +160,13 @@ static int env_has(const wchar_t *name) {
   return 1;
 }
 
+static int env_on(const wchar_t *name) {
+  wchar_t v[16];
+  DWORD n = GetEnvironmentVariableW(name, v, 16);
+  if (!n || n >= 16) return 0;
+  return v[0] == L'1' || v[0] == L't' || v[0] == L'T' || v[0] == L'y' || v[0] == L'Y';
+}
+
 static void env_default(const wchar_t *name, const wchar_t *value) {
   if (!env_has(name)) SetEnvironmentVariableW(name, value);
 }
@@ -210,7 +220,7 @@ static void print_usage(void) {
   puts("  --version            Show version.");
   puts("");
   puts("Unrecognized arguments beginning with -- are passed through to ie-serve.exe.");
-  puts("Always uses Q8 KV, 270,336-token context by default, and auto-loads the matching mmproj.");
+  puts("Qwen4 uses Q8 KV and Muse Glimmer 1.5 uses Q4 KV (IE_KV_Q8=1 forces Q8); 270,336-token context by default; auto-loads the matching mmproj.");
   puts("Qwen4 launcher defaults: reasoning cap 16,384 tokens and loop penalty 1.05");
   puts("(override with --reasoning-budget N and --dry-multiplier M).");
   puts("Vision and tool calling work on both models. Logs: logs\\xvi-<port>.log");
@@ -249,7 +259,8 @@ static void print_state_status(const server_state *st, const char *http_body, DW
   printf("Chat  http://127.0.0.1:%d/    API  http://127.0.0.1:%d/v1", g_opt.port, g_opt.port);
   if (pid) printf("    PID %lu", (unsigned long)pid);
   putchar('\n');
-  printf("Chunk %u  |  Q8 KV  |  256K profile\n", chunk);
+  const int kv4 = st && st->valid ? st->kv : (strstr(id, "qwen") ? 0 : 1);
+  printf("Chunk %u  |  %s KV  |  %s\n", chunk, kv4 ? "Q4" : "Q8", ctx >= 270336u ? "256K profile" : "custom context");
 }
 
 /* ---- HTTP loopback client ------------------------------------------------ */
@@ -363,6 +374,7 @@ static int read_state(int port, server_state *st) {
     else if (!strncmp(line, "ctx=", 4)) st->ctx = atoi(line + 4);
     else if (!strncmp(line, "chunk=", 6)) st->chunk = atoi(line + 6);
     else if (!strncmp(line, "draft=", 6)) st->draft = atoi(line + 6);
+    else if (!strncmp(line, "kv=", 3)) st->kv = atoi(line + 3);
     line = nl ? nl + 1 : NULL;
   }
   st->valid = st->pid != 0;
@@ -374,8 +386,8 @@ static void write_state(const server_state *st) {
   wchar_t path[MAX_PATHW];
   state_path(st->port, path, MAX_PATHW);
   char buf[512];
-  int n = snprintf(buf, sizeof buf, "pid=%lu\nmodel=%s\nport=%d\nctx=%d\nchunk=%d\ndraft=%d\n",
-                   (unsigned long)st->pid, st->model == 0 ? "qwen" : "muse", st->port, st->ctx, st->chunk, st->draft);
+  int n = snprintf(buf, sizeof buf, "pid=%lu\nmodel=%s\nport=%d\nctx=%d\nchunk=%d\ndraft=%d\nkv=%d\n",
+                   (unsigned long)st->pid, st->model == 0 ? "qwen" : "muse", st->port, st->ctx, st->chunk, st->draft, st->kv);
   HANDLE h = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
   if (h == INVALID_HANDLE_VALUE) return;
   DWORD wr = 0;
@@ -1218,9 +1230,32 @@ static void build_server_cmd(int model, wchar_t *weights, wchar_t *drafter, int 
 }
 
 static void apply_model_env(int model, int use_draft, int have_mmproj) {
-  env_force(L"IE_KV_Q4", NULL);
   env_force(L"IE_KV_ROT", NULL);
-  env_force(L"IE_KV_Q8", L"1");
+  g_kv_q4 = 0;
+  if (model == 0) {
+    env_force(L"IE_KV_Q4", NULL);
+    env_force(L"IE_KV_Q8", L"1");
+  } else {
+    const int q8 = env_on(L"IE_KV_Q8");
+    const int q4_off = env_has(L"IE_KV_Q4") && !env_on(L"IE_KV_Q4");
+    if (q8 || q4_off) {
+      env_force(L"IE_KV_Q4", NULL);
+      env_force(L"IE_KV_Q8", L"1");
+    } else {
+      wchar_t q4h[MAX_PATHW];
+      wjoin(q4h, MAX_PATHW, g_build, L"ie_kernels_q4.hsaco");
+      if (is_file(q4h)) {
+        env_force(L"IE_KV_Q4", L"1");
+        env_force(L"IE_KV_Q8", L"0");
+        wcopy(g_hsaco, MAX_PATHW, q4h);
+        g_kv_q4 = 1;
+      } else {
+        fprintf(stderr, "xvi: warning: %ls missing; falling back to Q8 KV.\n", q4h);
+        env_force(L"IE_KV_Q4", NULL);
+        env_force(L"IE_KV_Q8", L"1");
+      }
+    }
+  }
   env_force(L"IE_WEBUI", g_webui);
   if (have_mmproj) env_default(L"IE_IMAGE_MAX_TOKENS", L"4096");
   env_default(L"IE_TOK_SEG_CACHE", L"1");
@@ -1274,7 +1309,7 @@ static void apply_model_env(int model, int use_draft, int have_mmproj) {
 
 static int ask_model(void) {
   for (;;) {
-    printf("\nSelect model:\n  1) Qwen4 35B A3B  (256K Q8, vision, tools)\n  2) Muse Glimmer 1.5 30B  (256K Q8, vision, tools)\nChoice [1/2]: ");
+    printf("\nSelect model:\n  1) Qwen4 35B A3B  (256K Q8 KV, vision, tools)\n  2) Muse Glimmer 1.5 30B  (256K Q4 KV, vision, tools)\nChoice [1/2]: ");
     fflush(stdout);
     char line[64];
     if (!fgets(line, sizeof line, stdin)) { puts(""); return -1; }
@@ -1429,7 +1464,6 @@ int main(void) {
     wjoin(mmproj, MAX_PATHW, g_models, L"mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf");
     if (!is_file(weights)) { fprintf(stderr, "xvi: missing %ls (run xvi.exe --muse --fetch)\n", weights); LocalFree(argv); WSACleanup(); return 1; }
   }
-  if (!is_file(g_serve) || !is_file(g_hsaco)) { fprintf(stderr, "xvi: missing %ls or %ls\n", g_serve, g_hsaco); LocalFree(argv); WSACleanup(); return 1; }
   if (is_file(mmproj)) have_mmproj = 1; else mmproj[0] = 0;
   int has_draft = is_file(drafter);
   int use_draft;
@@ -1447,6 +1481,7 @@ int main(void) {
     fprintf(stderr, "xvi: warning: drafter %ls not found; running direct decode.\n", drafter);
   }
   apply_model_env(g_opt.model, use_draft, have_mmproj);
+  if (!is_file(g_serve) || !is_file(g_hsaco)) { fprintf(stderr, "xvi: missing %ls or %ls\n", g_serve, g_hsaco); LocalFree(argv); WSACleanup(); return 1; }
   wchar_t stdout_path[MAX_PATHW], stderr_path[MAX_PATHW], name[64];
   _snwprintf(name, 64, L"xvi-%d.out", g_opt.port);
   wjoin(stdout_path, MAX_PATHW, g_logs, name);
@@ -1497,8 +1532,8 @@ int main(void) {
   }
   wbuf cmd; wb_init(&cmd);
   build_server_cmd(g_opt.model, weights, drafter, use_draft, mmproj, have_mmproj, &cmd);
-  printf("Loading %s  |  Q8 KV  |  %d context  |  chunk %d  |  DFlash2 %s%s\n",
-         g_opt.model == 0 ? "qwen4-35b-a3b" : "muse-glimmer-1.5-30b",
+  printf("Loading %s  |  %s KV  |  %d context  |  chunk %d  |  DFlash2 %s%s\n",
+         g_opt.model == 0 ? "qwen4-35b-a3b" : "muse-glimmer-1.5-30b", g_kv_q4 ? "Q4" : "Q8",
          g_opt.ctx, chunk, use_draft ? "on" : "off", have_mmproj ? "  |  vision" : "");
   fflush(stdout);
   wchar_t app[MAX_PATHW];
@@ -1564,6 +1599,7 @@ int main(void) {
   st.ctx = g_opt.ctx;
   st.chunk = chunk;
   st.draft = use_draft;
+  st.kv = g_kv_q4;
   st.valid = 1;
   write_state(&st);
   char body[8192];

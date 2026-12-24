@@ -4,5 +4,5 @@
   <rect x="0" y="0" width="74" height="32" rx="8" fill="#23143F"/>
   <rect x="66" y="0" width="8" height="32" fill="#23143F"/>
   <text x="14" y="21" font-family="Space Grotesk, Segoe UI, Arial, sans-serif" font-size="13" font-weight="600" fill="#B9A8E0">context</text>
-  <text x="86" y="21" font-family="Space Grotesk, Segoe UI, Arial, sans-serif" font-size="13" font-weight="700" fill="#F1EAFF">256K Q8</text>
+  <text x="86" y="21" font-family="Space Grotesk, Segoe UI, Arial, sans-serif" font-size="13" font-weight="700" fill="#F1EAFF">256K</text>
 </svg>

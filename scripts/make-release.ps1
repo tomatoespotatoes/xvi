@@ -1,5 +1,5 @@
 param(
-    [string]$Version = '1.1.2'
+    [string]$Version = '1.2.0'
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -22,6 +22,7 @@ $files = @(
     'engine\build\ie-serve.exe',
     'engine\build\ie-run.exe',
     'engine\build\ie_kernels_q8.hsaco',
+    'engine\build\ie_kernels_q4.hsaco',
     'engine\build\ie_saluki_kernels.hsaco',
     'engine\build\ie_vision_kernels.hsaco',
     'engine\web\index.html',
@@ -34,8 +35,10 @@ $files = @(
     'docs\assets\banner.svg',
     'docs\assets\banner.png',
     'docs\assets\benchmarks.svg',
+    'docs\assets\benchmarks.png',
     'docs\assets\stats-ui.png',
     'docs\assets\pipeline.svg',
+    'docs\assets\pipeline.png',
     'docs\assets\logo-mark.svg',
     'docs\assets\logo-wordmark.svg',
     'docs\assets\badge-gpu.svg',
@@ -74,8 +77,8 @@ foreach ($r in $runtime) {
     Copy-Item -LiteralPath (Join-Path $core $r) -Destination (Join-Path $stage "runtime\$r") -Force
 }
 
-@'
-xvi v1.1.2 release layout
+@"
+xvi v$Version release layout
 
 Required model files (put them under models/):
 
@@ -94,14 +97,15 @@ Run `xvi.exe --fetch` (or `--qwen --fetch` / `--muse --fetch`) to download and S
 Qwen4 files come from ISTA-DASLab (shard 1), ukisai (shard 2 Engram IQ4_NL), AtomicChat (F16 vision mmproj) and
 RadixArk/Qwen4-35B-A3B-Dflash2 (drafter, converted to Q8_0 GGUF by xvi.exe and verified).
 Muse Glimmer 1.5 files come from magnitudedev (IQ3_XXS weights), meta-models (INT4-Q4_K drafter) and ISTA-DASLab (Q8 mmproj).
-Only Radeon RX 9070 / RX 9070 XT (16 GiB, gfx1201) are supported. Both models launch with
-Q8 KV, the full 270,336-token context (256K + verification room), vision, tool calling and
-DFlash enabled by default when the drafter is present. Qwen4 launcher defaults cap thinking at
+Only Radeon RX 9070 / RX 9070 XT (16 GiB, gfx1201) are supported. Qwen4 launches with Q8 KV;
+Muse Glimmer 1.5 launches with Q4 KV (set IE_KV_Q8=1 to force Q8). Both use the full
+270,336-token context (256K + verification room), vision, tool calling and DFlash enabled by
+default when the drafter is present. Qwen4 launcher defaults cap thinking at
 16,384 tokens and enable a 1.05 dry-loop penalty (--reasoning-budget 16384 --dry-multiplier 1.05).
 The launch .bat files hide the console by default; use the -showcmd variants (or --show-console) to keep a
 live console window with the loading/prefill progress bars, and the -nocmd variants (or --no-console) to force
 the hidden console. Use --no-draft to disable drafting, --nowebui to skip opening the browser, or --help for all options.
-'@ | Set-Content -LiteralPath (Join-Path $stage 'models\README.txt') -Encoding ASCII
+"@ | Set-Content -LiteralPath (Join-Path $stage 'models\README.txt') -Encoding ASCII
 
 Compress-Archive -LiteralPath $stage -DestinationPath $zip -CompressionLevel Optimal
 $hash = Get-FileHash -LiteralPath $zip -Algorithm SHA256

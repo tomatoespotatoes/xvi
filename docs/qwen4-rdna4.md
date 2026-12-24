@@ -55,14 +55,16 @@ Measured on Windows 11, AMD RX 9070 XT 16 GiB, Ryzen 7 5700G, 32 GiB RAM, throug
 
 | Benchmark | Result |
 |---|---:|
-| Prefill, 16,384-token prompt (chunk 4096, DSA top-128) | **6,393-6,808 t/s** across 6 warm runs, median **6,517 t/s** (2.51 s) |
-| Code decode, 256 tokens, temp 0, DFlash | **245-258 t/s** (`mtp 5.82-6.06`) |
-| Prose decode, 256 tokens, temp 0, DFlash | **113-139 t/s** (`mtp 2.44`) |
+| Prefill, 15,304-token benchmark prompt (chunk 4096, DSA top-128) | **6,141-6,323 t/s** warm (2.42-2.55 s); first request after idle **5,031-5,042 t/s** (3.03-3.10 s) |
+| Code decode, 256 tokens, temp 0, DFlash | **234-246 t/s** warm; first request after idle **133 t/s** |
+| Prose decode, 256 tokens, temp 0, DFlash | **128-131 t/s** warm; first request after idle **112 t/s** |
 | Code decode, 256 tokens, no draft | **~152 t/s** |
 | Prose decode, 256 tokens, no draft | **~152 t/s** |
-| 256K Q8 recall | **264,670 tokens**, exact `LARCH-7815`; 4,913 t/s prefill, 71.8 t/s decode, 54 s wall |
+| 256K Q8 recall | **264,670 tokens**, exact `LARCH-7815`; **5,045-5,243 t/s** prefill, **73-92 t/s** decode, **50.7-52.6 s** wall |
 
-The code/prose prompts are the standard 256-token temperature-0 benchmark prompts from `scripts/bench_qwen4.py` (`code` = Python LRU cache, `prose` = ocean tides); the prefill row is a 16,384-token benchmark prompt run at the launcher defaults (chunk 4096, `IE_DSA_TOPK=128`). Ranges are run-to-run noise across repeated runs on the same machine (about 3% prefill from GPU clock and temperature). DFlash wins code strongly; on prose its verification overhead is slightly slower than direct decode for some prompts, so `--no-draft` is the faster choice for prose-only workloads.
+The code/prose prompts are the standard 256-token temperature-0 benchmark prompts from `scripts/bench_qwen4.py` (`code` = Python LRU cache, `prose` = ocean tides); the prefill row is the shared `logs/bench16k_prompt.txt` prompt, which tokenizes to 15,304 tokens with the Qwen4 tokenizer (15,469 with Muse), run at the launcher defaults (chunk 4096, `IE_DSA_TOPK=128`). Ranges are run-to-run noise across repeated runs on the same machine (about 3% prefill from GPU clock and temperature); earlier cool-GPU runs in this session measured 6,393-6,808 t/s prefill, 245-258 t/s code and 113-139 t/s prose, while the latest warm runs above are lower after sustained benchmarking. DFlash wins code strongly; on prose its verification overhead is slightly slower than direct decode for some prompts, so `--no-draft` is the faster choice for prose-only workloads.
+
+The server warms up the GPU before it reports ready (short and prose-like prompts plus four full-chunk prefill runs, each with DFlash decode; about 4 s), but the first request after a longer idle still pays a clock-ramp cost (5,031-5,042 t/s prefill, 133 t/s code, 112 t/s prose in the latest run); subsequent requests run at the warm rates above. Short prompts (32-95 tokens) use the expert GEMM path (`IE_QWEN4_MOE_MIN=32`), cutting 32-80-token prefill by 19-41% (64 tokens 72.0 -> 46.0 ms). The web UI's **API & Stats** tab shows the copyable API base URL and model ID, live prefill/decode speed, TTFT, the last request, averages and recent requests from `GET /stats`. The chat page sends no fixed `max_tokens`; the 16,384-token reasoning cap closes the thinking block and continues into the answer.
 
 Latest kernel-path work: a 128x64 double-buffered WMMA tile for the grouped expert GEMMs (`ie_gemm_rq_exp_*`), BF16-pair F32 GEMM (`ie_gemm_f32_bf16_g12`), 128-row Q8R GEMM (`ie_gemm_q8r_t128`), batched embeddings, gfx12 HC upmix/RN fusion (`T >= 256`), and exact Q4_K raw/Q8 paths for the MoE experts. The direct Qwen4 embedding and HC kernels keep token-for-token parity against the baseline greedy run.
 
@@ -70,7 +72,7 @@ gfx12 kernel rounds (validated bit-identical on captured launches, PPL within ru
 
 - **DSA sparse attention (`ie_attn_dsa_tok_v2`)**: the `nsplit == 1` epilogue is now distributed across the 8 waves (each wave w writes its own 32-dim block `w` of the head, no LDS round-trip or extra barriers) and the softmax rescale uses the branchless `av_exp2f` (hardware `v_exp_f32`, `-inf -> 0`). kbench isolated: 120 -> 55 us (-54%); 16K prefill end-to-end stays within noise (kernel is a small part of the chunk).
 - **GDN prefill (`ie_gdn_seq_f16_gnorm`, `ie_gdn_wy_wmma`)**: single-WMMA f16 kernels on gfx12 (1 WMMA per tile instead of 3, LDS 40.8 -> 28.3 KB, rewritten seq epilogue with chunk-padded LDS). kbench: seq 1550 -> 854 us (-45%), wy 692 -> 501 us (-27.5%). PPL 12.0218 -> 12.0294, KLD mean 0.0357, 16K prefill 6,209 -> 6,446+ t/s.
-- Tools: `logs/build_hsaco.ps1` (full Q8 HSACO build), `logs/exp_bench.ps1` + `engine/tools/kbench.c` (single-kernel replay vs REF, `--force` timing-only mode for nondeterministic refs).
+- Tools: `engine/build-win.sh` (full Q8 HSACO build) and `engine/tools/kbench.c` (single-kernel replay vs REF, `--force` timing-only mode for nondeterministic refs).
 
 ## Vision and tools
 

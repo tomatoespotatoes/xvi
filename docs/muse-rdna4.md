@@ -4,7 +4,16 @@ Run `.\xvi.exe --muse` (or `.\xvi.exe` and pick `2`) to start the managed local 
 
 ## Model files
 
-The supported Muse target is **Magnitude Dev's IQ3_XXS** build, the best size-to-intelligence GGUF for this 16 GiB card:
+The supported Muse target is **Magnitude Dev's IQ3_XXS** build, the best size-to-intelligence GGUF for this 16 GiB card. **We are on the 3.06 bpw IQ3_XXS model, not a 3.5 bpw model.** The local file is byte-identical (SHA-256 `f2e16f3fdda411b990fb04526c3515382f00a2fe6e30a0e3bfeeebdb2afc8f98`) to Magnitude's `IQ3_XXS/Muse-Glimmer-1.5-30B-IQ3_XXS.gguf`. Magnitude's own fidelity table against BF16 shows why IQ3_XXS is the right 3.0 bpw choice over IQ2_XXS (and even over Meta's Q4_K QAT on these metrics):
+
+| Variant | Size | Forward KL ↓ | Top-1 agreement ↑ | EAR ↑ |
+|---|---:|---:|---:|---:|
+| BF16 (reference) | 59.2 GB | 0 | 100% | 100% |
+| **IQ3_XXS (ours)** | **11.29 GB** | **0.06468** | **92.48%** | **92.71%** |
+| IQ2_XXS | 8.63 GB | 0.13810 | 88.45% | 88.51% |
+| Meta Q4_K QAT | 15.69 GB | 0.09468 | 90.26% | 90.78% |
+
+IQ3_XXS is the more intelligent of the two Magnitude GGUFs and is the one this repo uses.
 
 | File | Size | Notes |
 |---|---:|---|
@@ -22,7 +31,7 @@ Sources:
 
 ### Drafter bake-off
 
-Both Meta drafters were tested on the Magnitude IQ3_XXS target with the launcher's production defaults (`--draft 7`, `IE_DFLASH_N=7`, `IE_DFLASH_PMIN=0.3`, `IE_DFLASH_HEAD=raw`, `IE_DRAFT_VOCAB=32768`):
+Both Meta drafters were tested on the Magnitude IQ3_XXS target with the launcher's production defaults (`--draft 7`, `IE_DFLASH_N=7`, `IE_DFLASH_PMIN=0.3`, `IE_DFLASH_HEAD=raw`, `IE_DRAFT_VOCAB=32768`). These bake-off numbers were measured earlier on a cooler GPU; the latest warm runs of the default Meta INT4-Q4_K drafter are 131.4-144.4 t/s code and 72.4-76.0 t/s prose (see Latest measured performance):
 
 | Drafter | Code decode | Prose decode | Verdict |
 |---|---:|---:|---|
@@ -31,9 +40,9 @@ Both Meta drafters were tested on the Magnitude IQ3_XXS target with the launcher
 
 The Q4_0 drafter is faster on code, but the user-visible target is best prose plus strong code, so the launcher defaults to Meta INT4-Q4_K. Both need `IE_DFLASH_N=7` on Muse: the default 15 drafts verifies 16 tokens per step and falls onto the slower raw-tr16 path; 7 drafts verifies 8 tokens per step and hits the fast generalized Saluki IQ3_XXS TR9 kernels.
 
-### Why not Honkware EXL3 3.5 bpw?
+### Why not the 3.5 bpw EXL3 repo?
 
-The [Honkware EXL3 3.5 bpw repo](https://huggingface.co/Honkware/Muse-Glimmer-1.5-30B-exl3-3.5bpw) was inspected and rejected for this native GGUF engine:
+**Our target is 3.06 bpw IQ3_XXS, not 3.5 bpw.** The [Honkware EXL3 3.5 bpw repo](https://huggingface.co/Honkware/Muse-Glimmer-1.5-30B-exl3-3.5bpw) is a different format and size class; it was inspected and rejected for this native GGUF engine:
 
 - It is **16.5 GB of EXL3/ExLlamaV3 `.safetensors`**, not GGUF. The native engine and its `gfx1201` kernels do not implement the EXL3 format; running it would require an entirely separate ExLlamaV3 backend.
 - Its 16.5 GB of weights cannot coexist with the 256K Q8 KV cache (~2 GB) and a drafter inside 16 GiB VRAM.
@@ -93,7 +102,7 @@ $r.usage
 
 - Native raw **IQ3_XXS** single-token kernel and generalized **Saluki IQ3_XXS TR9** verify/prefill kernel for all Muse IQ3_XXS shapes. DFlash with 7 drafts verifies 8 tokens per step on this path; the old shape gate would have skipped Saluki for Magnitude shapes.
 - Exact **Q4_K token embedding** kernel (`ie_muse_embed_q4k`, batched for verify/prefill) reads the original 144-byte Q4_K blocks directly instead of building a Q8_0 requant copy, saving ~672 MB VRAM.
-- **Fused Muse attention:** attention splits/merge kernels apply the sigmoid attention gate and quantize the output to Q8 in the same launch as the attention reduction, removing separate `OP_GATE` and `OP_QUANT` launches. The dead-f32-output NULL guard was fixed for the fused gate path.
+- **Fused Muse attention:** attention splits/merge kernels apply the sigmoid attention gate and quantize the output to Q8 in the same launch as the attention reduction, removing separate `OP_GATE` and `OP_QUANT` launches. The single-pass Q8-KV kernel now issues all eight K and V LDS loads before the WMMA chain, hiding LDS latency: 262K attention fell from 356.9 to 336.5 ms/chunk and the direct 262,144-token prefill rose from 1,186 to 1,210 t/s. The dead-f32-output NULL guard was fixed for the fused gate path.
 - **Fused RMSNorm/residual graph:** `RMSNORM_ADD` multithreaded kernels combine post-attention and post-FFN RMSNorm plus residual add, cutting per-layer launch count.
 - **Q8 KV 256K prefill:** full 270,336-position Q8 KV preallocated at load (`IE_KV_GROW=0`), exact per-256 raw activation requantization with Saluki raw GEMM kernels for large prompt chunks.
 
@@ -103,14 +112,14 @@ Measured on Windows 11, AMD RX 9070 XT 16 GiB, Ryzen 7 5700G, 32 GiB RAM, throug
 
 | Benchmark | Result |
 |---|---:|
-| Prefill, 16,384-token prompt at chunk 1024 | **1,945-1,966 t/s** (8.35-8.42 s) |
-| Code decode, 256 tokens, temp 0, DFlash | **145.9-153.9 t/s** (latest warm **153.9**, `mtp 4.83-5.12`, default Meta INT4-Q4_K) | |
-| Prose decode, 256 tokens, temp 0, DFlash | **86.9 t/s** (range 84.5-86.9, `mtp 2.69-2.78`) |
-| Code decode, 256 tokens, no draft | **50.4 t/s** |
-| Prose decode, 256 tokens, no draft | **50.3 t/s** |
-| 256K Q8 recall | **266,198 tokens**, exact `LARCH-7815`; 882 t/s average prefill, 301.97 s prompt, 303.4 s wall |
+| Prefill, 15,469-token benchmark prompt at chunk 1024 | **1,619-1,703 t/s** warm (9.15-9.63 s; median 1,645 t/s); earlier cool-GPU **1,945-1,966 t/s** (8.35-8.42 s) |
+| Code decode, 256 tokens, temp 0, DFlash | **131.4-144.4 t/s** warm (median 138 t/s, `mtp 4.65-5.02`, default Meta INT4-Q4_K); earlier cool-GPU **145.9-153.9 t/s** |
+| Prose decode, 256 tokens, temp 0, DFlash | **72.4-76.0 t/s** warm (median 74 t/s, `mtp 2.51-2.59`); earlier cool-GPU **84.5-86.9 t/s** |
+| Code decode, 256 tokens, no draft | **50.4 t/s** (earlier measurement) |
+| Prose decode, 256 tokens, no draft | **50.3 t/s** (earlier measurement) |
+| 256K Q8 recall | **266,198 tokens**, exact `LARCH-7815`; **844-908 t/s** average prefill, **294.6-316.9 s** wall, **3.5-3.7 t/s** decode across warm runs (latest thermally throttled run 844 t/s, 316.9 s); direct `ie-run` 262,144-token prefill **1,210 t/s** (216.7 s) with the hoisted attention loads versus **1,186 t/s** (221.1 s) baseline |
 
-The code/prose prompts are the standard 256-token temperature-0 benchmark prompts (`code` = Python LRU cache, `prose` = ocean tides). Prefill is a 16,384-token benchmark prompt at the launcher's chunk size 1024.
+The code/prose prompts are the standard 256-token temperature-0 benchmark prompts (`code` = Python LRU cache, `prose` = ocean tides). Prefill is the shared `logs/bench16k_prompt.txt` prompt, which tokenizes to 15,469 tokens with the Muse tokenizer (15,304 with Qwen4), at the launcher's chunk size 1024. The latest warm runs were measured after sustained benchmarking, when the GPU was thermally throttled; earlier cool-GPU runs in this session measured 1,945-1,966 t/s prefill, 145.9-153.9 t/s code and 84.5-86.9 t/s prose. The latest final-build warm runs measured 1,619-1,703 t/s prefill, 131.4-144.4 t/s code and 72.4-76.0 t/s prose. The server warms up the GPU before it reports ready (short and prose-like prompts plus four full-chunk prefill runs, each with DFlash decode; about 6 s), so the first request after startup runs at the warm rates above. The web UI's **API & Stats** tab shows the copyable API base URL and model ID, live prefill/decode speed, TTFT, the last request, averages and recent requests from `GET /stats`.
 
 ## Reproduce
 

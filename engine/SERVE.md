@@ -6,6 +6,8 @@
 
 From the repository root, `.\xvi.exe --muse` or `.\xvi.exe --qwen` starts the server on loopback. Without `--qwen` or `--muse`, the native executable asks which model to load. Add `--nowebui` to skip opening the browser automatically; the server still serves the local page. The default profile is a 270,336-token Q8 context with the matching vision `mmproj` and DFlash enabled automatically when its drafter is present (`--no-draft` disables it). Only RX 9070 / RX 9070 XT 16 GiB cards are supported. The launcher sets `IE_WEBUI` to the absolute path of `engine/web/index.html`. When set, `GET /` serves that single local file. The UI uses the same origin for all requests and requires no second process. `GET /v1/models` also reports `context_length`, `chunk_size` and `draft_tokens`.
 
+The web UI has two tabs: **Chat** and **API & Stats**. The API & Stats tab shows the copyable API base URL and model ID, context/chunk/draft settings, live prefill and decode speed, TTFT, the last request, averages since start, recent requests, and a copyable `curl` example. It polls `GET /stats` once per second while visible. The chat page sends no fixed `max_tokens`; generation runs until the model stops or the context is full, and Qwen4's 16,384-token reasoning cap closes the thinking block and continues into the answer. The server runs a short GPU warmup before it reports ready (a short prompt, a prose-like prompt, and four full prefill chunks, each with DFlash decode), so the first request after startup runs at warm speed; `IE_SERVE_WARMUP=0` disables it, and `IE_SERVE_WARMUP_TOK` / `IE_SERVE_WARMUP_DEC` / `IE_SERVE_WARMUP_FULL` override the prefill length, decode tokens and full-chunk repeats.
+
 Muse uses the chat template in its model file (system, user, assistant, tool and images). Its default is a direct answer. Set `chat_template_kwargs.enable_thinking` to true with `reasoning_effort` set to `low`, `medium` or `high` to enable reasoning. The API separates `reasoning_content` and `content`. The chat page shows a thinking indicator and displays the answer. Muse accepts image inputs (`image_url` content parts and browser image attachments) when `models\mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` is loaded; Qwen4 uses `models\mmproj-Qwen4-35B-A3B-F16.gguf` the same way. Both models support OpenAI-style `tools` and return `tool_calls` (Muse uses the template's ATEM `<atem:function_calls>` recipient format internally and converts to standard `tool_calls` for the API). For either profile, streaming clients can opt into completed prefill counts and interval rates with `stream_options.include_progress` set to true. The resulting chunks have an empty `choices` array and a `prefill` object. See the [Muse guide](../docs/muse-rdna4.md) and [Qwen4 guide](../docs/qwen4-rdna4.md) for examples and memory settings.
 
 ## Terms
@@ -84,6 +86,9 @@ Environment variables that change how the server starts or streams (the cache va
 | Variable | Effect |
 |---|---|
 | `IE_CHUNK` | The prefill chunk when `--chunk` is not given (see `--chunk`) |
+| `IE_PREFILL_PROGRESS` | Tokens between streaming prefill progress events (and live `/stats` updates). The launchers use 8192 for Qwen4 and 2048 for Muse; set 16384/8192 to disable mid-prefill updates for maximum prefill speed (each update synchronizes the GPU) |
+| `IE_SERVE_WARMUP=0` | Disables the startup GPU warmup (default on: short and prose-like prompts plus four full-chunk prefill runs with DFlash decode) |
+| `IE_SERVE_WARMUP_TOK`, `IE_SERVE_WARMUP_DEC`, `IE_SERVE_WARMUP_FULL` | Override the full-chunk warmup prefill length, the decode tokens per warmup run (default 64) and the full-chunk repeats (default 4) |
 | `IE_STREAM=0` | Keeps every weight in host memory until the whole model is read, instead of sending each finished layer's matrices to the GPU as the file is loaded |
 | `IE_DRAFT_HEAD=q8` | Keeps the MTP draft head at Q8_0 instead of building the smaller draft head |
 | `IE_DRAFT_VOCAB_DIR` | The folder with the draft-vocabulary shortlist maps that `IE_DRAFT_VOCAB` names |
@@ -96,6 +101,7 @@ Environment variables that change how the server starts or streams (the cache va
 | Method and path | Description |
 |---|---|
 | `GET /health` | Returns `{"status":"ok"}`. The key is not checked |
+| `GET /stats` | Live and aggregate request statistics: model/context/chunk/draft metadata, `live` (phase, prefill progress and rate, decode rate, TTFT, elapsed), `last` request, `averages` since start, and `recent` (last 12 requests). Also available as `/v1/stats`. The key is not checked |
 | `GET /v1/models` | Returns one model, with its `context_length` (the `--ctx` value) |
 | `POST /v1/chat/completions` | Chat. Supports `messages`, `stream`, `stream_options.include_usage`, `max_tokens` (or `max_completion_tokens`), `temperature`, `top_p`, `top_k`, `seed`, `dry_multiplier`, `dry_base`, `dry_allowed_length`, `reasoning_effort` (or `chat_template_kwargs.reasoning_effort`), `reasoning_budget` (request override, 0 for unlimited; Qwen thinking only), `chat_template_kwargs.enable_thinking`, `tools`, `tool_choice` (only `"none"` is recognized). `n` other than 1 returns HTTP 400 |
 
@@ -218,7 +224,10 @@ Besides OpenAI's token counts, `usage` carries speeds:
 | `response_token/s` | Output speed (after the first token) |
 | `prompt_token/s` | Prefill speed (counts only the tokens actually computed) |
 | `prompt_ms`, `response_ms` | Prefill and output times (ms) |
+| `ttft_ms` | Time from the request arriving to the first output token (includes tokenization, queue wait and prefill) |
 | `mtp_tokens_per_step` | With MTP, the average number of tokens obtained per step |
+
+`GET /stats` exposes the same numbers live and as aggregates: `live` (phase, prefill processed/total and rate, decode rate, TTFT, elapsed), `last` (the fields above plus queue/total time, steps, accepted/drafted tokens, dry hits, reasoning-limited flag and finish reason), `averages` (token-weighted prefill/decode rates, mean TTFT, request and token totals, mean MTP tokens per step) and `recent` (the last 12 requests). The web UI's API & Stats tab renders this endpoint and copies the API base URL, model ID and a ready-to-run `curl` example.
 
 When streaming, the last chunk, the one with `finish_reason`, also carries `usage` (llama.cpp does this too), so the client sees it even if it does not request `include_usage`.
 Open WebUI shows the whole `usage` in the tooltip of the ⓘ icon under the answer.

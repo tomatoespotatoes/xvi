@@ -3,6 +3,7 @@
  *            [--api-key KEY] [--ctx 8192] [--draft D] ...   (--help: all options)
  * Endpoints:
  *   GET  /health                  {"status":"ok"}
+ *   GET  /stats                   live and aggregate request statistics (web UI API & Stats tab)
  *   GET  /v1/models               the one model
  *   POST /v1/chat/completions     messages -> the Qwen chat template -> tokens;
  *                                 "stream": true gives server-sent events (SSE)
@@ -153,6 +154,7 @@ typedef struct job {
   uint32_t req_max_tok; /* explicit max_tokens / max_completion_tokens from request (0: unlimited) */
   char id[48];
   long created;
+  double t_req, t_run0, t_first, ttft_ms; /* stats: request received, run start, first token, TTFT */
   jval *req;           /* the request (the tools' schemas are used for the answer) */
   const jval *tools;   /* its "tools" array, or NULL */
   struct job *next;
@@ -211,6 +213,154 @@ static int QN, BUSY, IS_READY;
 static char LOAD_PHASE[48] = "starting";
 static double LOAD_BAR;
 static unsigned long NEXT_RID;
+
+/* ---- live and aggregate request statistics (/stats, the web UI's API & Stats tab) ---- */
+#define STATS_RECENT 12
+typedef struct {
+  unsigned long rid;
+  long timestamp;
+  uint32_t prompt_tokens, cached_tokens, completion_tokens;
+  double prefill_ms, decode_ms, prefill_tps, decode_tps, ttft_ms, queue_ms, total_ms;
+  double mtp_tokens_per_step;
+  uint32_t steps, acc, drafted, dry_hits;
+  int reasoning_limited;
+  char finish[16];
+} req_stats;
+typedef struct {
+  int busy, phase; /* 0 idle, 1 prefill, 2 decode */
+  unsigned long rid;
+  uint32_t prompt_tokens, prefill_done, prefill_total, cached_tokens, completion_tokens;
+  double prefill_tps, decode_tps, ttft_ms, elapsed_ms, t_start, t_first;
+} live_stats;
+static pthread_mutex_t SM = PTHREAD_MUTEX_INITIALIZER;
+static live_stats LIVE;
+static req_stats LAST;
+static int HAVE_LAST;
+static req_stats RECENT[STATS_RECENT];
+static int RECENT_N, RECENT_HEAD;
+static struct {
+  uint64_t requests, prompt_tokens, cached_tokens, completion_tokens, prefill_tokens, decode_tokens, steps, n_out;
+  double prefill_ms, decode_ms, ttft_ms;
+} AGG;
+static double mono_s(void);
+static void stats_live_start(job *j) {
+  pthread_mutex_lock(&SM);
+  memset(&LIVE, 0, sizeof LIVE);
+  LIVE.busy = 1, LIVE.phase = 1, LIVE.rid = j->rid;
+  LIVE.prompt_tokens = j->prompt.n, LIVE.prefill_total = j->prompt.n;
+  LIVE.t_start = j->t_run0 > 0 ? j->t_run0 : mono_s();
+  pthread_mutex_unlock(&SM);
+}
+static void stats_live_prefill(job *j, uint32_t done, uint32_t cached, double rate) {
+  pthread_mutex_lock(&SM);
+  if (LIVE.busy && LIVE.rid == j->rid) {
+    LIVE.phase = 1;
+    LIVE.prefill_done = done, LIVE.prefill_total = j->prompt.n, LIVE.cached_tokens = cached;
+    LIVE.prefill_tps = rate;
+    LIVE.elapsed_ms = (mono_s() - LIVE.t_start) * 1000.0;
+  }
+  pthread_mutex_unlock(&SM);
+}
+static void stats_live_token(job *j) {
+  const double now = mono_s();
+  pthread_mutex_lock(&SM);
+  if (LIVE.busy && LIVE.rid == j->rid) {
+    if (LIVE.phase != 2) {
+      LIVE.phase = 2;
+      LIVE.t_first = j->t_first > 0 ? j->t_first : now;
+      LIVE.ttft_ms = j->ttft_ms;
+    }
+    LIVE.completion_tokens = j->n_tok;
+    LIVE.decode_tps = LIVE.t_first > 0 && now > LIVE.t_first ? (double)j->n_tok / (now - LIVE.t_first) : 0.0;
+    LIVE.elapsed_ms = (now - LIVE.t_start) * 1000.0;
+  }
+  pthread_mutex_unlock(&SM);
+}
+static void stats_job_done(job *j, const gen_stats *st, const char *fin) {
+  const double now = mono_s();
+  req_stats r;
+  memset(&r, 0, sizeof r);
+  r.rid = j->rid, r.timestamp = (long)time(NULL);
+  r.prompt_tokens = st->n_prompt, r.cached_tokens = st->cached, r.completion_tokens = j->n_tok;
+  r.prefill_ms = st->prefill_ms, r.decode_ms = st->gen_ms;
+  r.prefill_tps = st->prefill_ms > 0 ? (double)(st->n_prompt - st->cached) * 1000.0 / st->prefill_ms : 0.0;
+  r.decode_tps = st->gen_ms > 0 ? (double)j->n_tok * 1000.0 / st->gen_ms : 0.0;
+  r.ttft_ms = j->ttft_ms > 0 ? j->ttft_ms : st->prefill_ms;
+  r.queue_ms = j->t_run0 > 0 && j->t_req > 0 ? (j->t_run0 - j->t_req) * 1000.0 : 0.0;
+  r.total_ms = j->t_req > 0 ? (now - j->t_req) * 1000.0 : 0.0;
+  r.mtp_tokens_per_step = st->steps ? (double)st->n_out / st->steps : 0.0;
+  r.steps = st->steps, r.acc = st->acc, r.drafted = st->drafted, r.dry_hits = st->dry_hits;
+  r.reasoning_limited = st->reasoning_limited;
+  snprintf(r.finish, sizeof r.finish, "%s", fin ? fin : "");
+  pthread_mutex_lock(&SM);
+  LAST = r, HAVE_LAST = 1;
+  RECENT[RECENT_HEAD] = r;
+  RECENT_HEAD = (RECENT_HEAD + 1) % STATS_RECENT;
+  if (RECENT_N < STATS_RECENT) RECENT_N++;
+  AGG.requests++;
+  AGG.prompt_tokens += st->n_prompt;
+  AGG.cached_tokens += st->cached;
+  AGG.completion_tokens += j->n_tok;
+  AGG.prefill_tokens += st->n_prompt - st->cached;
+  AGG.decode_tokens += j->n_tok;
+  AGG.prefill_ms += st->prefill_ms;
+  AGG.decode_ms += st->gen_ms;
+  AGG.ttft_ms += r.ttft_ms;
+  AGG.steps += st->steps;
+  AGG.n_out += st->n_out;
+  memset(&LIVE, 0, sizeof LIVE);
+  pthread_mutex_unlock(&SM);
+}
+static void stats_req_json(sbuf *b, const req_stats *r) {
+  sb_printf(b, "{\"id\":%lu,\"timestamp\":%ld,\"prompt_tokens\":%u,\"cached_tokens\":%u,\"completion_tokens\":%u,"
+               "\"prefill_ms\":%.1f,\"decode_ms\":%.1f,\"prefill_tokens_per_second\":%.1f,\"decode_tokens_per_second\":%.1f,"
+               "\"ttft_ms\":%.1f,\"queue_ms\":%.1f,\"total_ms\":%.1f,\"mtp_tokens_per_step\":%.2f,"
+               "\"steps\":%u,\"accepted\":%u,\"drafted\":%u,\"dry_hits\":%u,\"reasoning_limited\":%s,\"finish_reason\":",
+           r->rid, r->timestamp, r->prompt_tokens, r->cached_tokens, r->completion_tokens,
+           r->prefill_ms, r->decode_ms, r->prefill_tps, r->decode_tps, r->ttft_ms, r->queue_ms, r->total_ms,
+           r->mtp_tokens_per_step, r->steps, r->acc, r->drafted, r->dry_hits, r->reasoning_limited ? "true" : "false");
+  sb_json_str(b, r->finish, strlen(r->finish));
+  sb_puts(b, "}");
+}
+static void stats_json(sbuf *b) {
+  pthread_mutex_lock(&SM);
+  const live_stats lv = LIVE;
+  const req_stats last = LAST;
+  const int have_last = HAVE_LAST;
+  req_stats recent[STATS_RECENT];
+  memcpy(recent, RECENT, sizeof recent);
+  const int rn = RECENT_N, rh = RECENT_HEAD;
+  const uint64_t requests = AGG.requests, pt = AGG.prompt_tokens, cached = AGG.cached_tokens, ct = AGG.completion_tokens;
+  const uint64_t pft = AGG.prefill_tokens, dct = AGG.decode_tokens, steps = AGG.steps, nout = AGG.n_out;
+  const double pms = AGG.prefill_ms, dms = AGG.decode_ms, tms = AGG.ttft_ms;
+  pthread_mutex_unlock(&SM);
+  sb_puts(b, "{\"object\":\"xvi.stats\",\"model\":");
+  sb_json_str(b, MODEL_ID, strlen(MODEL_ID));
+  sb_printf(b, ",\"context_length\":%u,\"chunk_size\":%u,\"draft_tokens\":%u,\"backend\":", O.ctx, O.chunk, O.draft);
+  sb_json_str(b, O.backend ? O.backend : "", O.backend ? strlen(O.backend) : 0);
+  sb_printf(b, ",\"ready\":%s,\"uptime_s\":%.1f", IS_READY ? "true" : "false", (double)(time(NULL) - T_START));
+  sb_printf(b, ",\"live\":{\"busy\":%s,\"phase\":\"%s\",\"request_id\":%lu,\"prompt_tokens\":%u,\"prefill_processed\":%u,"
+               "\"prefill_total\":%u,\"cached_tokens\":%u,\"prefill_tokens_per_second\":%.1f,\"completion_tokens\":%u,"
+               "\"decode_tokens_per_second\":%.1f,\"ttft_ms\":%.1f,\"elapsed_ms\":%.1f}",
+           lv.busy ? "true" : "false", lv.busy ? (lv.phase == 2 ? "decode" : "prefill") : "idle", lv.rid,
+           lv.prompt_tokens, lv.prefill_done, lv.prefill_total, lv.cached_tokens, lv.prefill_tps,
+           lv.completion_tokens, lv.decode_tps, lv.ttft_ms, lv.elapsed_ms);
+  sb_puts(b, ",\"last\":");
+  if (have_last) stats_req_json(b, &last);
+  else sb_puts(b, "null");
+  sb_printf(b, ",\"averages\":{\"requests\":%llu,\"prompt_tokens\":%llu,\"cached_tokens\":%llu,\"completion_tokens\":%llu,"
+               "\"prefill_tokens_per_second\":%.1f,\"decode_tokens_per_second\":%.1f,\"ttft_ms\":%.1f,\"mtp_tokens_per_step\":%.2f}",
+           (unsigned long long)requests, (unsigned long long)pt, (unsigned long long)cached, (unsigned long long)ct,
+           pms > 0 ? (double)pft * 1000.0 / pms : 0.0, dms > 0 ? (double)dct * 1000.0 / dms : 0.0,
+           requests ? tms / (double)requests : 0.0, steps ? (double)nout / (double)steps : 0.0);
+  sb_puts(b, ",\"recent\":[");
+  for (int k = 0; k < rn; k++) {
+    const int idx = (rh - 1 - k + STATS_RECENT) % STATS_RECENT;
+    if (k) sb_puts(b, ",");
+    stats_req_json(b, &recent[idx]);
+  }
+  sb_puts(b, "]}");
+}
 
 /* ---- socket helpers ---- */
 static int send_all(int fd, const char *p, size_t n) {
@@ -924,6 +1074,7 @@ static int prefill_cancelled(void *ctx) {
 /* Opt-in progress events carry no output tokens. Standard streams stay unchanged. */
 static int on_prefill(void *ctx, uint32_t done, uint32_t cached, double rate) {
   job *j = ctx;
+  stats_live_prefill(j, done, cached, rate);
   const uint32_t total = j->prompt.n ? j->prompt.n : 1u;
   const double pct = 100.0 * (double)done / (double)total;
   const unsigned width = 20u;
@@ -949,6 +1100,10 @@ static int on_prefill(void *ctx, uint32_t done, uint32_t cached, double rate) {
 }
 static int on_tokens(void *ctx, const uint32_t *t, uint32_t n) {
   job *j = ctx;
+  if (!j->t_first) {
+    j->t_first = mono_s();
+    j->ttft_ms = j->t_req > 0 ? (j->t_first - j->t_req) * 1000.0 : 0.0;
+  }
   const int pace = PACE && j->stream;
   double t0 = 0, gap = 0;
   if (pace) { /* this step's tokens go out evenly over about the time a step takes */
@@ -966,6 +1121,7 @@ static int on_tokens(void *ctx, const uint32_t *t, uint32_t n) {
       if (MUSE && j->tools) muse_process_message(j, j->muse_part, j->all.n);
       j->finish = 1;
       PACE_DUE = 0;
+      stats_live_token(j);
       return 1;
     }
     if (MUSE && (t[i] == MUSE_MSG || t[i] == MUSE_EOM || t[i] == MUSE_START)) {
@@ -1009,6 +1165,7 @@ static int on_tokens(void *ctx, const uint32_t *t, uint32_t n) {
     if (j->tcs_pos == (size_t)-1) j->tcs_pos = (size_t)j->tc_at;
     tcs_run(j);
   }
+  stats_live_token(j);
   if (j->dead || (j->n_tok % 8 == 0 && peer_gone(j->fd))) {
     j->finish = 2;
     return 1;
@@ -1040,6 +1197,7 @@ static void run_job(job *j) {
     fprintf(stderr, "[%lu] client gone before the start\n", j->rid);
     return;
   }
+  j->t_run0 = mono_s();
   vision_emb *vembs = NULL;
   gen_img *gimgs = NULL;
   if (j->n_img_urls) {
@@ -1134,6 +1292,7 @@ static void run_job(job *j) {
     sb_add(&j->all, QWEN4 ? "<think>" : "<think>\n", QWEN4 ? 7 : 8);
   flush_text(j, 0);
   j->gp.emit = on_tokens, j->gp.ctx = j;
+  stats_live_start(j);
   gen_stats st;
   gen_run(&GC, j->prompt.v, j->prompt.n, &j->gp, &st);
   if (vembs) {
@@ -1172,7 +1331,8 @@ static void run_job(job *j) {
     sb_printf(&us, "{\"prompt_tokens\":%u,\"completion_tokens\":%u,\"total_tokens\":%u", j->prompt.n, n_gen, j->prompt.n + n_gen);
     sb_printf(&us, ",\"prompt_tokens_details\":{\"cached_tokens\":%u}", st.cached);
     sb_printf(&us, ",\"response_token/s\":%.1f,\"prompt_token/s\":%.0f", gs > 0 ? n_gen / gs : 0.0, ps > 0 ? nc / ps : 0.0);
-    sb_printf(&us, ",\"prompt_ms\":%.0f,\"response_ms\":%.0f", st.prefill_ms, st.gen_ms);
+    sb_printf(&us, ",\"prompt_ms\":%.0f,\"response_ms\":%.0f,\"ttft_ms\":%.0f", st.prefill_ms, st.gen_ms,
+              j->ttft_ms > 0 ? j->ttft_ms : st.prefill_ms);
     if (st.steps) sb_printf(&us, ",\"mtp_tokens_per_step\":%.2f", (double)st.n_out / st.steps);
     sb_puts(&us, "}");
   }
@@ -1247,6 +1407,7 @@ static void run_job(job *j) {
   if (st.dry_hits) fprintf(stderr, "  loop-penalty %u", st.dry_hits);
   if (st.reasoning_limited) fprintf(stderr, "  reasoning-closed %u", j->gp.reasoning_budget);
   fprintf(stderr, "  finish %s\n", j->finish == 2 ? "client-gone" : fin);
+  stats_job_done(j, &st, j->finish == 2 ? "client-gone" : fin);
   if (j->finish != 2 && st.n_prompt) hit_note(&st);
 }
 
@@ -1539,15 +1700,68 @@ static void *engine_main(void *arg) {
 
   load_progress("warming up GPU", 97.0);
   if (gpu && !(getenv("IE_SERVE_WARMUP") && getenv("IE_SERVE_WARMUP")[0] == '0')) {
-    const uint32_t wT = gT < 18u ? gT : 18u;
-    if (wT >= 1u && O.ctx > wT + 2u) {
-      uint32_t wtoks[18], wout = 0u;
-      for (uint32_t k = 0u; k < wT; k++) wtoks[k] = 0u;
-      const double wt0 = mono_s();
-      B->run(B, 0, wtoks, wT, 0u, 1, &wout, NULL);
-      B->run(B, 0, &wout, 1u, wT, 1, &wout, NULL);
-      fprintf(stderr, "ie-serve: gpu warmup (%u+1 tok) in %.1f ms\n", wT, (mono_s() - wt0) * 1000.0);
+    uint32_t wT = gT;
+    const char *wte = getenv("IE_SERVE_WARMUP_TOK");
+    if (wte && atoi(wte) > 0) wT = (uint32_t)atoi(wte);
+    if (wT > gT) wT = gT;
+    if (wT < 1u) wT = 1u;
+    uint32_t wD = 64u;
+    const char *wde = getenv("IE_SERVE_WARMUP_DEC");
+    if (wde && atoi(wde) >= 0) wD = (uint32_t)atoi(wde);
+    if (wD < 1u) wD = 1u;
+    int wfull = 4;
+    const char *wfe = getenv("IE_SERVE_WARMUP_FULL");
+    if (wfe && atoi(wfe) > 0) wfull = atoi(wfe);
+    /* Short prompts warm the dense-attention decode path (Qwen4 DSA is bypassed below IE_DSA_MIN) and the DFlash
+     * tree shapes of code-like and prose-like answers; the full chunk warms chunked prefill and sparse attention.
+     * Repeating the full chunk (IE_SERVE_WARMUP_FULL, default 4) sustains compute load long enough for the GPU
+     * clocks to ramp, so the first real request does not run at idle clocks. */
+    const uint32_t wshort = wT < 64u ? wT : 64u;
+    uint32_t *wtoks[3] = {NULL, NULL, NULL};
+    uint32_t wlens[3] = {0, 0, 0};
+    int wn = 0;
+    if ((uint64_t)wshort + wD + spec_room(O.draft) + 2u <= O.ctx) {
+      wtoks[wn] = malloc((size_t)wshort * sizeof *wtoks[wn]);
+      if (wtoks[wn]) {
+        for (uint32_t k = 0u; k < wshort; k++) wtoks[wn][k] = (k * 37u + 11u) % 1000u;
+        wlens[wn++] = wshort;
+      }
     }
+    if (TK) {
+      static const char wprose[] = "Explain how ocean tides work to a curious teenager. Describe both the Moon and the Sun, and why most coasts get two high tides each day.";
+      tok_ids pt = {0};
+      tok_encode(TK, wprose, sizeof wprose - 1u, 0, &pt);
+      if (pt.n && (uint64_t)pt.n + wD + spec_room(O.draft) + 2u <= O.ctx) {
+        wtoks[wn] = pt.v, wlens[wn++] = pt.n;
+      } else tok_ids_free(&pt);
+    }
+    if (wT != wshort && (uint64_t)wT + wD + spec_room(O.draft) + 2u <= O.ctx) {
+      wtoks[wn] = malloc((size_t)wT * sizeof *wtoks[wn]);
+      if (wtoks[wn]) {
+        for (uint32_t k = 0u; k < wT; k++) wtoks[wn][k] = 0u;
+        wlens[wn++] = wT;
+      }
+    }
+    const double wt0 = mono_s();
+    uint32_t wsteps = 0u, wn_out = 0u;
+    int wruns = 0;
+    for (int wi = 0; wi < wn; wi++) {
+      int reps = (wlens[wi] == wT && wT != wshort) ? wfull : 1;
+      for (int r = 0; r < reps; r++) {
+        gen_params gp = {0};
+        gp.temp = 0.0f, gp.top_p = 1.0f, gp.top_k = 0u, gp.seed = 1u;
+        gp.max_new = wD, gp.draft = O.draft, gp.pmin = O.pmin, gp.chunk = O.chunk;
+        gp.cache = 0, gp.dry_reset = -1;
+        gen_stats wst;
+        gen_run(&GC, wtoks[wi], wlens[wi], &gp, &wst);
+        wsteps += wst.steps, wn_out += wst.n_out;
+        wruns++;
+      }
+      free(wtoks[wi]);
+    }
+    if (wruns)
+      fprintf(stderr, "ie-serve: gpu warmup (%d runs, %u tok short, %u tok full chunk x%d, %u tok decode each, draft %u, %.2f tok/step) in %.1f ms\n",
+              wruns, wshort, wT, wfull, wD, O.draft, wsteps ? (double)wn_out / wsteps : 0.0, (mono_s() - wt0) * 1000.0);
   }
 
   pthread_mutex_lock(&QM);
@@ -2003,6 +2217,7 @@ static void handle_chat(int fd, const request *r) {
   }
   job *j = calloc(1, sizeof *j);
   j->fd = fd;
+  j->t_req = mono_s();
   j->req = root; /* the job frees it */
   double v;
   j->gp.seed = num_field(root, "seed", &v) ? (uint64_t)(int64_t)v : (uint64_t)time(NULL) ^ ((uint64_t)fd << 32);
@@ -2223,6 +2438,14 @@ static void *conn_main(void *arg) {
     char lb[256];
     snprintf(lb, sizeof lb, "{\"phase\":\"%s\",\"percent\":%.1f,\"ready\":%s}", LOAD_PHASE, LOAD_BAR, IS_READY ? "true" : "false");
     http_reply(fd, 200, "application/json", lb, strlen(lb));
+  } else if (!strcmp(p, "/stats")) {
+    if (strcmp(r.method, "GET")) http_error(fd, 405, "invalid_request_error", "use GET");
+    else {
+      sbuf b = {0};
+      stats_json(&b);
+      http_reply(fd, 200, "application/json", b.p, b.n);
+      sb_free(&b);
+    }
   } else if (O.api_key && (strncmp(r.auth, "Bearer ", 7) || !same_secret(r.auth + 7, O.api_key))) {
     http_error(fd, 401, "authentication_error", "missing or wrong API key (Authorization: Bearer KEY)");
   } else if (!is_v1 && !strcmp(p, "/") && getenv("IE_WEBUI")) {

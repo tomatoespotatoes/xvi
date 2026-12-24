@@ -70,6 +70,63 @@ static inline __attribute__((always_inline)) u32 muse_shfl_xor_u32(u32 v, u32 m)
 static inline __attribute__((always_inline)) float muse_sig(float x) {
   return 1.0f / (1.0f + __builtin_expf(-x));
 }
+static inline __attribute__((always_inline)) void muse_store_token(
+    v8f o[8], float sum, u32 t, u32 T, u32 h, u32 hl,
+    const G float *gate, G u8 *oq, u32 oqs, u32 gst, u32 gstride, u32 nbq,
+    G float *out, u32 os) {
+  if (t >= T) return;
+  const float inv = 1.0f / sum;
+  G float *dst = out ? (G float *)((G u8 *)out + (unsigned long)t * os) + h * 128u : (G float *)0;
+  const G float *gx = gate ? (const G float *)((const G u8 *)gate + (unsigned long)t * gst) + (unsigned long)h * gstride : gate;
+  G u8 *qt = oq ? oq + (unsigned long)t * oqs : oq;
+#pragma unroll
+  for (u32 j = 0; j < 8u; ++j) {
+    for (u32 i = 0; i < 8u; ++i) {
+      float yv = o[j][i] * inv;
+      const u32 ch = 16u * j + hl * 8u + i;
+      if (gx) yv = yv * muse_sig(gx[ch]);
+      o[j][i] = yv;
+      if (dst) dst[ch] = yv;
+    }
+  }
+  if (qt) {
+    const u32 nb = nbq;
+    G float *qa = (G float *)(qt + 32u * nb);
+    G u32 *qs = (G u32 *)(qt + 36u * nb);
+#pragma unroll
+    for (u32 kb = 0; kb < 4u; ++kb) {
+      const u32 j0 = 2u * kb, j1 = j0 + 1u, blk = h * 4u + kb;
+      float am = 0.0f;
+#pragma unroll
+      for (u32 i = 0; i < 8u; ++i)
+        am = __builtin_fmaxf(am, __builtin_fmaxf(__builtin_fabsf(o[j0][i]),
+                                                 __builtin_fabsf(o[j1][i])));
+      am = __builtin_fmaxf(am, shfl_xor_f(am, 16u));
+      const float d = am / 127.0f;
+      u32 ssum = 0u;
+#pragma unroll
+      for (u32 seg = 0; seg < 2u; ++seg) {
+        const u32 j = seg ? j1 : j0;
+        u32 w0 = 0u, w1 = 0u;
+#pragma unroll
+        for (u32 i = 0; i < 8u; ++i) {
+          const float v = o[j][i];
+          const int qi = d != 0.0f ? (int)__builtin_roundf(v / d) : 0;
+          ssum += (u32)qi;
+          const u32 byte = (u32)(u8)(i8)qi;
+          if (i < 4u) w0 |= byte << (8u * i);
+          else w1 |= byte << (8u * (i - 4u));
+        }
+        G u8 *qp = qt + blk * 32u + 16u * seg + hl * 8u;
+        *(G u32 *)qp = w0;
+        *(G u32 *)(qp + 4u) = w1;
+      }
+      ssum += muse_shfl_xor_u32(ssum, 16u);
+      if (hl == 0u) qa[blk] = d;
+      if (hl == 1u) qs[blk] = ssum;
+    }
+  }
+}
 static inline __attribute__((always_inline)) void muse_attn(const G float *q, const G u8 *kc, const G u8 *vc, G float *out,
                        u32 pos, u32 qs, u32 os, u32 T, u32 win, u32 mask, u32 ns, int split,
                        const G float *gate, G u8 *oq, u32 oqs, u32 gst, u32 gstride, u32 nbq) {
@@ -105,10 +162,22 @@ static inline __attribute__((always_inline)) void muse_attn(const G float *q, co
     lbarrier();
 
     if (split && (t >= T || kb > tp)) continue;
-    v8f s = (v8f)0.0f;
-#pragma unroll
-    for (u32 j = 0; j < 8u; ++j)
-      s = IE_WMMA_F16(*(const LDSP h8 *)&muse_k[bank][rl][16u * j + 8u * hl], qa[j], s);
+    const h8 k0 = *(const LDSP h8 *)&muse_k[bank][rl][8u * hl];
+    const h8 k1 = *(const LDSP h8 *)&muse_k[bank][rl][16u + 8u * hl];
+    const h8 k2 = *(const LDSP h8 *)&muse_k[bank][rl][32u + 8u * hl];
+    const h8 k3 = *(const LDSP h8 *)&muse_k[bank][rl][48u + 8u * hl];
+    const h8 k4 = *(const LDSP h8 *)&muse_k[bank][rl][64u + 8u * hl];
+    const h8 k5 = *(const LDSP h8 *)&muse_k[bank][rl][80u + 8u * hl];
+    const h8 k6 = *(const LDSP h8 *)&muse_k[bank][rl][96u + 8u * hl];
+    const h8 k7 = *(const LDSP h8 *)&muse_k[bank][rl][112u + 8u * hl];
+    v8f s = IE_WMMA_F16(k0, qa[0], (v8f)0.0f);
+    s = IE_WMMA_F16(k1, qa[1], s);
+    s = IE_WMMA_F16(k2, qa[2], s);
+    s = IE_WMMA_F16(k3, qa[3], s);
+    s = IE_WMMA_F16(k4, qa[4], s);
+    s = IE_WMMA_F16(k5, qa[5], s);
+    s = IE_WMMA_F16(k6, qa[6], s);
+    s = IE_WMMA_F16(k7, qa[7], s);
     s *= 0.12751743082459868f; /* log2(e) / sqrt(128) */
     if (kb + 15u > tp || (win && kb + win <= tp)) {
 #pragma unroll
@@ -137,9 +206,22 @@ static inline __attribute__((always_inline)) void muse_attn(const G float *q, co
       part += a;
     }
     sum += part;
-#pragma unroll
-    for (u32 j = 0; j < 8u; ++j)
-      o[j] = IE_WMMA_F16(*(const LDSP h8 *)&muse_v[bank][rl & 7u][(2u * j + (rl >> 3u)) * 24u + 8u * hl], prob, o[j]);
+    const h8 v0 = *(const LDSP h8 *)&muse_v[bank][rl & 7u][(0u + (rl >> 3u)) * 24u + 8u * hl];
+    const h8 v1 = *(const LDSP h8 *)&muse_v[bank][rl & 7u][(2u + (rl >> 3u)) * 24u + 8u * hl];
+    const h8 v2 = *(const LDSP h8 *)&muse_v[bank][rl & 7u][(4u + (rl >> 3u)) * 24u + 8u * hl];
+    const h8 v3 = *(const LDSP h8 *)&muse_v[bank][rl & 7u][(6u + (rl >> 3u)) * 24u + 8u * hl];
+    const h8 v4 = *(const LDSP h8 *)&muse_v[bank][rl & 7u][(8u + (rl >> 3u)) * 24u + 8u * hl];
+    const h8 v5 = *(const LDSP h8 *)&muse_v[bank][rl & 7u][(10u + (rl >> 3u)) * 24u + 8u * hl];
+    const h8 v6 = *(const LDSP h8 *)&muse_v[bank][rl & 7u][(12u + (rl >> 3u)) * 24u + 8u * hl];
+    const h8 v7 = *(const LDSP h8 *)&muse_v[bank][rl & 7u][(14u + (rl >> 3u)) * 24u + 8u * hl];
+    o[0] = IE_WMMA_F16(v0, prob, o[0]);
+    o[1] = IE_WMMA_F16(v1, prob, o[1]);
+    o[2] = IE_WMMA_F16(v2, prob, o[2]);
+    o[3] = IE_WMMA_F16(v3, prob, o[3]);
+    o[4] = IE_WMMA_F16(v4, prob, o[4]);
+    o[5] = IE_WMMA_F16(v5, prob, o[5]);
+    o[6] = IE_WMMA_F16(v6, prob, o[6]);
+    o[7] = IE_WMMA_F16(v7, prob, o[7]);
   }
   if (t < T) {
     sum += I2F(xrow_i(F2I(sum)));
@@ -153,57 +235,7 @@ static inline __attribute__((always_inline)) void muse_attn(const G float *q, co
         for (u32 i = 0; i < 8u; ++i) dst[16u * j + hl * 8u + i] = y[i];
       }
     } else {
-      const float inv = 1.0f / sum;
-      G float *dst = out ? (G float *)((G u8 *)out + (unsigned long)t * os) + h * 128u : (G float *)0;
-      const G float *gx = gate ? (const G float *)((const G u8 *)gate + (unsigned long)t * gst) + (unsigned long)h * gstride : gate;
-      G u8 *qt = oq ? oq + (unsigned long)t * oqs : oq;
-#pragma unroll
-      for (u32 j = 0; j < 8u; ++j) {
-        for (u32 i = 0; i < 8u; ++i) {
-          float yv = o[j][i] * inv;
-          const u32 ch = 16u * j + hl * 8u + i;
-          if (gx) yv = yv * muse_sig(gx[ch]);
-          o[j][i] = yv;
-          if (dst) dst[ch] = yv;
-        }
-      }
-      if (qt) {
-        const u32 nb = nbq;
-        G float *qa = (G float *)(qt + 32u * nb);
-        G u32 *qs = (G u32 *)(qt + 36u * nb);
-#pragma unroll
-        for (u32 kb = 0; kb < 4u; ++kb) {
-          const u32 j0 = 2u * kb, j1 = j0 + 1u, blk = h * 4u + kb;
-          float am = 0.0f;
-#pragma unroll
-          for (u32 i = 0; i < 8u; ++i)
-            am = __builtin_fmaxf(am, __builtin_fmaxf(__builtin_fabsf(o[j0][i]),
-                                                     __builtin_fabsf(o[j1][i])));
-          am = __builtin_fmaxf(am, shfl_xor_f(am, 16u));
-          const float d = am / 127.0f;
-          u32 ssum = 0u;
-#pragma unroll
-          for (u32 seg = 0; seg < 2u; ++seg) {
-            const u32 j = seg ? j1 : j0;
-            u32 w0 = 0u, w1 = 0u;
-#pragma unroll
-            for (u32 i = 0; i < 8u; ++i) {
-              const float v = o[j][i];
-              const int qi = d != 0.0f ? (int)__builtin_roundf(v / d) : 0;
-              ssum += (u32)qi;
-              const u32 byte = (u32)(u8)(i8)qi;
-              if (i < 4u) w0 |= byte << (8u * i);
-              else w1 |= byte << (8u * (i - 4u));
-            }
-            G u8 *qp = qt + blk * 32u + 16u * seg + hl * 8u;
-            *(G u32 *)qp = w0;
-            *(G u32 *)(qp + 4u) = w1;
-          }
-          ssum += muse_shfl_xor_u32(ssum, 16u);
-          if (hl == 0u) qa[blk] = d;
-          if (hl == 1u) qs[blk] = ssum;
-        }
-      }
+      muse_store_token(o, sum, t, T, h, hl, gate, oq, oqs, gst, gstride, nbq, out, os);
     }
   }
 }

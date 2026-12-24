@@ -9003,7 +9003,10 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
             ie_die("OP_GEMV_EXP: FLUTE IQ3_XXS repacked weights reached AoS fallback (T=%u)", T);
           u32 rows = w->rows, nb = w->nb, as = o->astr, bs = o->bstr, type = w->sub, q_bytes = (u32)ie_rawq_bytes(w);
           IE_RSI_ENV(q4_moe, "IE_QWEN4_MOE", 1);
-          IE_RSI_ENV(q4_min, "IE_QWEN4_MOE_MIN", 96);
+          /* T >= 32: the expert GEMM reads each expert's weights once for all its tokens; below 32 the
+           * slot kernel is as fast or faster (measured 24..96-token prefill: 32 tok 47.9 -> 38.7 ms,
+           * 64 tok 72.0 -> 46.0 ms, 80 tok 85.1 -> 49.9 ms; KL vs the slot path 0.000000 on 1023 positions). */
+          IE_RSI_ENV(q4_min, "IE_QWEN4_MOE_MIN", 32);
           if (q4_moe && m->arch == ARCH_QWEN4 && type != GGML_Q2_K && !mk.rec && nb >= 8u && !(nb & 7u)) {
             const int idx = raw_kernel(type) - K_GEMV_RAW_IQ2XXS;
             const int slot = K_GEXP_SLOT_IQ2XXS + idx, gemm = K_GEMM_RQ_EXP_IQ2XXS + idx;

@@ -44,14 +44,14 @@
   <rect x="64" y="272" width="1072" height="1" fill="#35235A"/>
   <g font-family="Space Grotesk, Segoe UI, Arial, sans-serif">
     <rect x="64" y="298" width="250" height="70" rx="16" fill="#1F1238" stroke="#3A2763"/>
-    <text x="84" y="327" font-size="13" font-weight="500" fill="#B9A8E0">Qwen4 16K prefill</text>
-    <text x="84" y="355" font-size="25" font-weight="700" fill="#F1EAFF">~6,500 t/s</text>
+    <text x="84" y="327" font-size="13" font-weight="500" fill="#B9A8E0">Qwen4 15.3K prefill</text>
+    <text x="84" y="355" font-size="25" font-weight="700" fill="#F1EAFF">~6,240 t/s</text>
     <rect x="328" y="298" width="250" height="70" rx="16" fill="#1F1238" stroke="#3A2763"/>
     <text x="348" y="327" font-size="13" font-weight="500" fill="#B9A8E0">Qwen4 code decode</text>
-    <text x="348" y="355" font-size="25" font-weight="700" fill="#F1EAFF">245-258 t/s</text>
+    <text x="348" y="355" font-size="25" font-weight="700" fill="#F1EAFF">234-246 t/s</text>
     <rect x="592" y="298" width="250" height="70" rx="16" fill="#1F1238" stroke="#3A2763"/>
-    <text x="612" y="327" font-size="13" font-weight="500" fill="#B9A8E0">Muse Glimmer prefill</text>
-    <text x="612" y="355" font-size="25" font-weight="700" fill="#F1EAFF">~1,950 t/s</text>
+    <text x="612" y="327" font-size="13" font-weight="500" fill="#B9A8E0">Muse 15.5K prefill</text>
+    <text x="612" y="355" font-size="25" font-weight="700" fill="#F1EAFF">~1,645 t/s</text>
     <rect x="856" y="298" width="280" height="70" rx="16" fill="#1F1238" stroke="#3A2763"/>
     <text x="876" y="327" font-size="13" font-weight="500" fill="#B9A8E0">context, vision, tools</text>
     <text x="876" y="355" font-size="25" font-weight="700" fill="url(#acc)">256K Q8</text>

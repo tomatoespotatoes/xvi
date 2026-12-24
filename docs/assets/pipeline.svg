@@ -53,7 +53,7 @@
 
     <rect x="292" y="345" width="240" height="58" rx="14" fill="#1F1238" stroke="#3A2763"/>
     <text x="312" y="371" font-size="14" font-weight="600" fill="#F1EAFF">Prefill (chunked GEMM)</text>
-    <text x="312" y="390" font-size="12" fill="#B9A8E0">~6,500 t/s Qwen, ~1,950 Muse</text>
+    <text x="312" y="390" font-size="12" fill="#B9A8E0">~6,240 t/s Qwen, ~1,645 Muse</text>
     <path d="M532 374 H576" stroke="#4A3578" stroke-width="2"/>
 
     <rect x="576" y="345" width="240" height="58" rx="14" fill="#1F1238" stroke="#3A2763"/>

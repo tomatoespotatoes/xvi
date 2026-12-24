@@ -34,6 +34,7 @@ $files = @(
     'docs\assets\banner.svg',
     'docs\assets\banner.png',
     'docs\assets\benchmarks.svg',
+    'docs\assets\stats-ui.png',
     'docs\assets\pipeline.svg',
     'docs\assets\logo-mark.svg',
     'docs\assets\logo-wordmark.svg',

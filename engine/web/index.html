@@ -51,6 +51,7 @@ details { position: relative }
 .popover strong { display: block; overflow-wrap: anywhere; color: var(--ink) }
 .popover span { display: block; margin: 6px 0 12px; color: var(--sub) }
 .popover button { padding: 7px 8px; margin-left: -8px; color: var(--accent-ink) }
+.popButtons { display: flex; flex-wrap: wrap; gap: 2px 14px }
 .device { gap: 7px; font-size: 12px; font-weight: 500; color: var(--faint); margin-right: 4px }
 .light { width: 6px; height: 6px; border-radius: 50%; background: var(--faint) }
 .online .light { background: var(--green); box-shadow: 0 0 6px var(--green) }
@@ -142,6 +143,48 @@ textarea::placeholder { color: #7A68A8; opacity: .9 }
 .files span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 #notice { margin: 10px; color: var(--alert); font-size: 13px; overflow-wrap: anywhere }
 #notice:empty { display: none }
+.tabs { display: flex; align-items: center; gap: 4px; padding: 0 clamp(14px, 3vw, 42px);
+  border-bottom: 1px solid var(--line); background: var(--paper); min-height: 44px }
+.tab { padding: 7px 12px; border-radius: 8px; font-size: 13px; font-weight: 520; color: var(--sub);
+  border: 1px solid transparent }
+.tab:hover { background: var(--low); color: var(--ink) }
+.tab.active { background: var(--low); border-color: var(--line); color: var(--ink) }
+.statsView { flex: 1; overflow-y: auto; overscroll-behavior: contain }
+.statsWrap { width: var(--measure); margin: 0 auto; padding: 26px 0 48px; display: flex; flex-direction: column; gap: 16px }
+.statsHead h1 { margin: 0; font-size: 24px; font-weight: 560; letter-spacing: -.03em }
+.statsHead p { margin: 6px 0 0; color: var(--faint); font-size: 13px }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 16px 18px }
+.card h2 { margin: 0 0 12px; font-size: 12px; font-weight: 600; color: var(--sub); letter-spacing: .04em; text-transform: uppercase }
+.cardHead { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px }
+.cardHead h2 { margin: 0 }
+.cardHead button { font-size: 12px; padding: 5px 8px; color: var(--sub); border: 1px solid var(--line); border-radius: 7px }
+.cardHead button:hover { color: var(--ink); border-color: #5B3FA0; background: var(--low) }
+.kv { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-top: 1px solid var(--line); flex-wrap: wrap }
+.kv:first-of-type { border-top: 0; padding-top: 0 }
+.kv .k { width: 150px; color: var(--faint); font-size: 12.5px; flex: none }
+.kv .v { flex: 1; min-width: 0; font-size: 13.5px; overflow-wrap: anywhere; font-variant-numeric: tabular-nums }
+.kv .v.mono { font-family: "Cascadia Code", Consolas, monospace; font-size: 12.5px; color: #E6DDFF }
+.kv button { font-size: 12px; padding: 5px 8px; color: var(--sub); border: 1px solid var(--line); border-radius: 7px; flex: none }
+.kv button:hover { color: var(--ink); border-color: #5B3FA0; background: var(--low) }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px }
+.metric { background: var(--panel2); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; min-width: 0 }
+.metric .label { color: var(--faint); font-size: 11.5px; display: block; margin-bottom: 4px }
+.metric .value { font-size: 20px; font-weight: 560; font-variant-numeric: tabular-nums; letter-spacing: -.02em; display: block; overflow-wrap: anywhere }
+.metric .sub { color: var(--faint); font-size: 11.5px; margin-top: 3px; display: block; overflow-wrap: anywhere }
+.phase { display: inline-flex; align-items: center; gap: 7px; font-size: 12.5px; color: var(--sub); white-space: nowrap }
+.phase .light { width: 7px; height: 7px; border-radius: 50%; background: var(--faint) }
+.phase.prefill .light { background: #FFD479; box-shadow: 0 0 6px #FFD479 }
+.phase.decode .light { background: var(--green); box-shadow: 0 0 6px var(--green) }
+.recent { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums }
+.recent th { text-align: right; color: var(--faint); font-weight: 500; padding: 4px 6px; border-bottom: 1px solid var(--line); white-space: nowrap }
+.recent th:first-child, .recent td:first-child { text-align: left }
+.recent td { text-align: right; padding: 5px 6px; border-bottom: 1px solid var(--line); color: var(--sub); white-space: nowrap }
+.recent tr:last-child td { border-bottom: 0 }
+.recent td:first-child { color: var(--faint) }
+.curl { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--panel2); border: 1px solid var(--line);
+  border-radius: 10px; padding: 12px 14px; font-size: 12px; line-height: 1.55 }
+.statsNote { color: var(--faint); font-size: 12px; margin: 10px 0 0; line-height: 1.5 }
+.cardHead .statsNote { margin: 0 }
 @media (max-width: 660px) {
   :root { --measure: calc(100vw - 24px) }
   .bar { min-height: 54px; gap: 6px; padding: 0 12px }
@@ -161,6 +204,15 @@ textarea::placeholder { color: #7A68A8; opacity: .9 }
   .stats { gap: 2px 9px }
   .empty .dock { padding-bottom: 32px }
   .thinkText { max-height: 280px }
+  .tabs { padding: 0 12px; min-height: 40px }
+  .tab { font-size: 12px; padding: 6px 9px }
+  .statsWrap { width: calc(100vw - 24px); padding: 18px 0 32px; gap: 12px }
+  .card { padding: 13px 14px }
+  .kv .k { width: 100% }
+  .kv { gap: 4px 10px }
+  .metric .value { font-size: 18px }
+  .recent { font-size: 11px }
+  .recent th, .recent td { padding: 4px 3px }
 }
 @media (max-height: 530px) {
   .empty .proposals { display: none }
@@ -192,13 +244,20 @@ textarea::placeholder { color: #7A68A8; opacity: .9 }
     <summary><span id="model">Connecting…</span><svg><use href="#chevron"/></svg></summary>
     <div class="popover">
       <strong id="model-id"></strong><span id="config"></span>
-      <button type="button" id="copy-base"><svg><use href="#copy"/></svg>Copy API address</button>
+      <div class="popButtons">
+        <button type="button" id="copy-base"><svg><use href="#copy"/></svg>Copy API address</button>
+        <button type="button" id="copy-model"><svg><use href="#copy"/></svg>Copy model ID</button>
+      </div>
     </div>
   </details>
   <span class="spacer"></span>
   <span class="device" id="device"><span class="light"></span><span id="connection">Connecting</span></span>
   <button id="new" type="button" title="New chat" aria-label="New chat"><svg><use href="#plus"/></svg><span>New chat</span></button>
 </header>
+<nav class="tabs" role="tablist" aria-label="View">
+  <button type="button" class="tab active" id="tab-chat" role="tab" aria-selected="true" aria-controls="main">Chat</button>
+  <button type="button" class="tab" id="tab-stats" role="tab" aria-selected="false" aria-controls="statsView">API &amp; Stats</button>
+</nav>
 <main class="empty" id="main">
   <section id="intro">
     <h1>What can I help with?</h1>
@@ -234,6 +293,60 @@ textarea::placeholder { color: #7A68A8; opacity: .9 }
     <div class="tips"><span id="meter"></span><span id="keys">Enter to send, Shift + Enter for a new line</span></div>
   </div>
 </main>
+<section class="statsView" id="statsView" role="tabpanel" aria-labelledby="tab-stats" hidden>
+  <div class="statsWrap">
+    <div class="statsHead">
+      <h1>API &amp; Stats</h1>
+      <p>OpenAI-compatible local endpoint and live engine metrics.</p>
+    </div>
+    <div class="card">
+      <h2>Connection</h2>
+      <div class="kv"><span class="k">API base URL</span><span class="v mono" id="stats-base"></span><button type="button" id="stats-copy-base"></button></div>
+      <div class="kv"><span class="k">Model ID</span><span class="v mono" id="stats-model"></span><button type="button" id="stats-copy-model"></button></div>
+      <div class="kv"><span class="k">Chat completions</span><span class="v mono">POST /v1/chat/completions</span></div>
+      <div class="kv"><span class="k">Context</span><span class="v" id="stats-context">—</span></div>
+      <div class="kv"><span class="k">Prefill chunk</span><span class="v" id="stats-chunk">—</span></div>
+      <div class="kv"><span class="k">Speculative decode</span><span class="v" id="stats-draft">—</span></div>
+    </div>
+    <div class="card">
+      <div class="cardHead"><h2>Live</h2><span class="phase" id="stats-phase"><span class="light"></span><span id="stats-phase-text">Idle</span></span></div>
+      <div class="grid">
+        <div class="metric"><span class="label">Prefill speed</span><span class="value" id="stats-live-prefill">—</span><span class="sub" id="stats-live-prefill-sub">waiting for a request</span></div>
+        <div class="metric"><span class="label">Decode speed</span><span class="value" id="stats-live-decode">—</span><span class="sub" id="stats-live-decode-sub">live tokens/s</span></div>
+        <div class="metric"><span class="label">TTFT</span><span class="value" id="stats-live-ttft">—</span><span class="sub" id="stats-live-ttft-sub">time to first token</span></div>
+        <div class="metric"><span class="label">Progress</span><span class="value" id="stats-live-progress">—</span><span class="sub" id="stats-live-progress-sub">prompt tokens</span></div>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Last request</h2>
+      <div class="grid">
+        <div class="metric"><span class="label">Prefill</span><span class="value" id="stats-last-prefill">—</span><span class="sub" id="stats-last-prefill-sub"></span></div>
+        <div class="metric"><span class="label">Decode</span><span class="value" id="stats-last-decode">—</span><span class="sub" id="stats-last-decode-sub"></span></div>
+        <div class="metric"><span class="label">TTFT</span><span class="value" id="stats-last-ttft">—</span><span class="sub" id="stats-last-ttft-sub"></span></div>
+        <div class="metric"><span class="label">MTP</span><span class="value" id="stats-last-mtp">—</span><span class="sub" id="stats-last-mtp-sub"></span></div>
+      </div>
+      <p class="statsNote" id="stats-last-note">No requests yet.</p>
+    </div>
+    <div class="card">
+      <h2>Averages since start</h2>
+      <div class="grid">
+        <div class="metric"><span class="label">Avg prefill</span><span class="value" id="stats-avg-prefill">—</span><span class="sub" id="stats-avg-prefill-sub"></span></div>
+        <div class="metric"><span class="label">Avg decode</span><span class="value" id="stats-avg-decode">—</span><span class="sub" id="stats-avg-decode-sub"></span></div>
+        <div class="metric"><span class="label">Avg TTFT</span><span class="value" id="stats-avg-ttft">—</span><span class="sub" id="stats-avg-ttft-sub"></span></div>
+        <div class="metric"><span class="label">Requests</span><span class="value" id="stats-avg-requests">—</span><span class="sub" id="stats-avg-requests-sub"></span></div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="cardHead"><h2>Recent requests</h2><span class="statsNote" id="stats-recent-note"></span></div>
+      <div style="overflow-x:auto"><table class="recent"><thead><tr><th>Time</th><th>Prompt</th><th>Out</th><th>Prefill</th><th>Decode</th><th>TTFT</th><th>MTP</th><th>Finish</th></tr></thead><tbody id="stats-recent"></tbody></table></div>
+    </div>
+    <div class="card">
+      <div class="cardHead"><h2>Quick start</h2><button type="button" id="stats-copy-curl"></button></div>
+      <pre class="curl" id="stats-curl"></pre>
+      <p class="statsNote">Use the API base URL and model ID with any OpenAI-compatible client. Requests are not capped by a fixed output limit; generation runs until the model stops or the context is full.</p>
+    </div>
+  </div>
+</section>
 <script>
 'use strict';
 const $ = id => document.getElementById(id);
@@ -249,6 +362,15 @@ const g2 = n => {
   const r = Number(x.toPrecision(2));
   return r.toLocaleString('en-US', {maximumFractionDigits: 2});
 };
+function fmtMs(ms) {
+  const x = Number(ms);
+  if (!Number.isFinite(x) || x <= 0) return '—';
+  return x >= 1000 ? g2(x / 1000) + ' s' : Math.round(x) + ' ms';
+}
+function fmtTps(v) {
+  const x = Number(v);
+  return Number.isFinite(x) && x > 0 ? g2(x) + ' t/s' : '—';
+}
 const el = (type, cls, text) => {
   const node = document.createElement(type);
   if (cls) node.className = cls;
@@ -283,7 +405,28 @@ function setCopy(button, text, label) {
   button.replaceChildren(icon('copy'), label);
   return button;
 }
-setCopy($('copy-base'), location.origin + '/v1', 'Copy API address');
+const apiBase = location.origin + '/v1';
+let copyBaseText = '', copyModelText = '', copyCurlText = '';
+function refreshCopyButtons() {
+  if (apiBase !== copyBaseText) {
+    copyBaseText = apiBase;
+    setCopy($('copy-base'), apiBase, 'Copy API address');
+    setCopy($('stats-copy-base'), apiBase, 'Copy');
+  }
+  const id = model?.id || '';
+  if (id && id !== copyModelText) {
+    copyModelText = id;
+    setCopy($('copy-model'), id, 'Copy model ID');
+    setCopy($('stats-copy-model'), id, 'Copy');
+  }
+  const curl = `curl ${location.origin}/v1/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"${id || 'MODEL_ID'}","messages":[{"role":"user","content":"Hello"}],"stream":true}'`;
+  if (curl !== copyCurlText) {
+    copyCurlText = curl;
+    $('stats-curl').textContent = curl;
+    setCopy($('stats-copy-curl'), curl, 'Copy curl');
+  }
+}
+refreshCopyButtons();
 
 function sizePrompt() {
   input.style.height = 'auto';
@@ -309,11 +452,18 @@ async function connect() {
     $('model').textContent = shortName;
     $('model-id').textContent = model.id;
     $('config').textContent = [fmt(model.context_length) + ' context tokens', model.draft_tokens ? 'DFlash2' : 'Direct decode'].join(', ');
+    $('stats-base').textContent = apiBase;
+    $('stats-model').textContent = model.id;
+    $('stats-context').textContent = fmt(model.context_length) + ' tokens';
+    $('stats-chunk').textContent = model.chunk_size ? fmt(model.chunk_size) + ' tokens' : '—';
+    $('stats-draft').textContent = model.draft_tokens ? 'DFlash2 (' + model.draft_tokens + ' drafts)' : 'Direct decode';
+    refreshCopyButtons();
     $('device').classList.add('online');
     $('connection').textContent = 'Local';
     if (changed) showUsage();
     if ($('notice').textContent === offline) $('notice').textContent = '';
     sizePrompt();
+    if (!$('statsView').hidden) refreshStats();
   } catch {
     if (active) return;
     model = null;
@@ -324,6 +474,114 @@ async function connect() {
     sizePrompt();
   }
 }
+
+function setMetric(id, value, sub) {
+  const node = $(id);
+  if (node) node.textContent = value;
+  if (sub !== undefined) {
+    const s = $(id + '-sub');
+    if (s) s.textContent = sub;
+  }
+}
+function renderStats(s) {
+  const live = s.live || {}, last = s.last, avg = s.averages || {};
+  const phase = live.busy ? (live.phase === 'decode' ? 'decode' : 'prefill') : 'idle';
+  $('stats-phase').className = 'phase' + (phase === 'idle' ? '' : ' ' + phase);
+  $('stats-phase-text').textContent = phase === 'idle' ? 'Idle' : phase === 'prefill' ? 'Prefill' : 'Decode';
+  $('stats-base').textContent = apiBase;
+  if (s.model) $('stats-model').textContent = s.model;
+  $('stats-context').textContent = fmt(s.context_length || 0) + ' tokens';
+  $('stats-chunk').textContent = s.chunk_size ? fmt(s.chunk_size) + ' tokens' : '—';
+  $('stats-draft').textContent = s.draft_tokens ? 'DFlash2 (' + s.draft_tokens + ' drafts)' : 'Direct decode';
+  if (live.busy) {
+    if (phase === 'prefill') {
+      setMetric('stats-live-prefill', live.prefill_tokens_per_second > 0 ? fmtTps(live.prefill_tokens_per_second) : '…',
+        live.prefill_processed ? fmt(live.prefill_processed) + ' / ' + fmt(live.prefill_total) + ' tokens'
+                               : fmt(live.prefill_total) + ' tokens queued');
+      setMetric('stats-live-decode', '—', 'starts after prefill');
+      setMetric('stats-live-ttft', '—', fmtMs(live.elapsed_ms) + ' elapsed');
+      const pct = live.prefill_total ? 100 * live.prefill_processed / live.prefill_total : 0;
+      setMetric('stats-live-progress', g2(pct) + '%', fmt(live.prefill_processed) + ' / ' + fmt(live.prefill_total));
+    } else {
+      setMetric('stats-live-prefill', fmtTps(live.prefill_tokens_per_second), fmt(live.prompt_tokens) + ' prompt tokens');
+      setMetric('stats-live-decode', fmtTps(live.decode_tokens_per_second), fmt(live.completion_tokens) + ' tokens generated');
+      setMetric('stats-live-ttft', fmtMs(live.ttft_ms), 'time to first token');
+      setMetric('stats-live-progress', fmt(live.completion_tokens) + ' tok', fmtMs(live.elapsed_ms) + ' elapsed');
+    }
+  } else if (last) {
+    setMetric('stats-live-prefill', fmtTps(last.prefill_tokens_per_second), 'last request');
+    setMetric('stats-live-decode', fmtTps(last.decode_tokens_per_second), 'last request');
+    setMetric('stats-live-ttft', fmtMs(last.ttft_ms), 'last request');
+    setMetric('stats-live-progress', fmt(last.completion_tokens) + ' tok', fmt(last.prompt_tokens) + ' prompt tokens');
+  } else {
+    setMetric('stats-live-prefill', '—', 'waiting for a request');
+    setMetric('stats-live-decode', '—', 'live tokens/s');
+    setMetric('stats-live-ttft', '—', 'time to first token');
+    setMetric('stats-live-progress', '—', 'prompt tokens');
+  }
+  if (last) {
+    setMetric('stats-last-prefill', fmtTps(last.prefill_tokens_per_second),
+      fmt(last.prompt_tokens) + ' prompt' + (last.cached_tokens ? ', ' + fmt(last.cached_tokens) + ' cached' : ''));
+    setMetric('stats-last-decode', fmtTps(last.decode_tokens_per_second),
+      fmt(last.completion_tokens) + ' tokens in ' + fmtMs(last.decode_ms));
+    setMetric('stats-last-ttft', fmtMs(last.ttft_ms), 'queue ' + (last.queue_ms > 0 ? fmtMs(last.queue_ms) : '0 ms'));
+    setMetric('stats-last-mtp', last.mtp_tokens_per_step ? g2(last.mtp_tokens_per_step) : '—',
+      last.steps ? fmt(last.steps) + ' steps' : '');
+    $('stats-last-note').textContent = 'Request #' + last.id + ' · ' + last.finish_reason +
+      (last.reasoning_limited ? ' · reasoning cap reached' : '') + ' · total ' + fmtMs(last.total_ms);
+  } else {
+    for (const id of ['stats-last-prefill', 'stats-last-decode', 'stats-last-ttft', 'stats-last-mtp']) setMetric(id, '—', '');
+    $('stats-last-note').textContent = 'No requests yet.';
+  }
+  setMetric('stats-avg-prefill', fmtTps(avg.prefill_tokens_per_second), fmt(avg.prompt_tokens || 0) + ' prompt tokens');
+  setMetric('stats-avg-decode', fmtTps(avg.decode_tokens_per_second), fmt(avg.completion_tokens || 0) + ' output tokens');
+  setMetric('stats-avg-ttft', fmtMs(avg.ttft_ms), 'mean over requests');
+  setMetric('stats-avg-requests', fmt(avg.requests || 0),
+    avg.mtp_tokens_per_step ? 'MTP ' + g2(avg.mtp_tokens_per_step) + ' tok/step' : '');
+  const tbody = $('stats-recent');
+  tbody.replaceChildren();
+  const recent = s.recent || [];
+  $('stats-recent-note').textContent = recent.length ? 'newest first' : '';
+  for (const r of recent) {
+    const tr = el('tr');
+    const time = new Date(r.timestamp * 1000).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit'});
+    const cells = [time, fmt(r.prompt_tokens), fmt(r.completion_tokens), fmtTps(r.prefill_tokens_per_second),
+      fmtTps(r.decode_tokens_per_second), fmtMs(r.ttft_ms), r.mtp_tokens_per_step ? g2(r.mtp_tokens_per_step) : '—', r.finish_reason];
+    for (const text of cells) tr.append(el('td', '', text));
+    tbody.append(tr);
+  }
+}
+let statsTimer = 0;
+async function refreshStats() {
+  if ($('statsView').hidden) return;
+  try {
+    const response = await fetch('/stats', {cache:'no-store'});
+    if (!response.ok) throw new Error(response.status);
+    renderStats(await response.json());
+  } catch {
+    $('stats-phase').className = 'phase';
+    $('stats-phase-text').textContent = 'Offline';
+  }
+}
+function setTab(name) {
+  const stats = name === 'stats';
+  $('tab-chat').classList.toggle('active', !stats);
+  $('tab-stats').classList.toggle('active', stats);
+  $('tab-chat').setAttribute('aria-selected', String(!stats));
+  $('tab-stats').setAttribute('aria-selected', String(stats));
+  $('main').hidden = stats;
+  $('statsView').hidden = !stats;
+  if (stats) {
+    refreshStats();
+    if (!statsTimer) statsTimer = setInterval(refreshStats, 1000);
+  } else {
+    if (statsTimer) { clearInterval(statsTimer); statsTimer = 0; }
+    if (matchMedia('(pointer:fine)').matches) input.focus({preventScroll:true});
+  }
+}
+$('tab-chat').onclick = () => setTab('chat');
+$('tab-stats').onclick = () => setTab('stats');
+if (location.hash === '#stats') setTab('stats');
 
 // Build DOM nodes for a small Markdown subset. Model and file text is never HTML.
 function inlineText(parent, text) {
@@ -441,6 +699,7 @@ function statsLine(reply, usage, text) {
       value.append(label + ' ', el('b', '', g2(usage[key]) + ' t/s'));
       stats.append(value);
     }
+    if (usage.ttft_ms) stats.append(el('span', '', 'TTFT ' + fmtMs(usage.ttft_ms)));
     if (usage.mtp_tokens_per_step) stats.append(el('span', '', 'MTP ' + g2(usage.mtp_tokens_per_step)));
     stats.append(el('span','', fmt(usage.prompt_tokens) + ' in, ' + fmt(usage.completion_tokens) + ' out' +
       (cached ? ', ' + fmt(cached) + ' cached' : '')));
@@ -484,7 +743,7 @@ async function submit() {
     const response = await fetch('/v1/chat/completions', {
       signal:controller.signal, method:'POST', headers:{'Content-Type':'application/json'},
       body:JSON.stringify({model:model.id, messages:rows, stream:true, stream_options:{include_usage:true, include_progress:true},
-        max_tokens:effort === 'off' ? 4096 : 8192, reasoning_effort:effort === 'off' ? 'low' : effort,
+        reasoning_effort:effort === 'off' ? 'low' : effort,
         chat_template_kwargs:{enable_thinking:effort !== 'off'}})
     });
     if (!response.ok) {
@@ -524,7 +783,7 @@ async function submit() {
       }
     }
     if (!answer.trim() && !(stopped && thinking.trim())) {
-      if (thinking.trim()) throw new Error('The model only produced thinking; try Direct mode or raise the token limit.');
+      if (thinking.trim()) throw new Error('The model only produced thinking; try Direct mode or shorten the prompt.');
       throw new Error('No answer was returned. Try Direct mode or shorten the prompt.');
     }
   } catch (error) {
@@ -538,7 +797,7 @@ async function submit() {
       if (answer.trim() || (stopped && thinking.trim())) {
         if (answer.trim()) historyRows.push(rows.at(-1), {role:'assistant', content:answer});
         renderText(output, answer);
-        status.textContent = stopped ? 'Stopped' : reason === 'length' ? 'Output limit reached' : '';
+        status.textContent = stopped ? 'Stopped' : reason === 'length' ? 'Context limit reached' : '';
         statsLine(reply, usage, answer);
       } else {
         question.remove();

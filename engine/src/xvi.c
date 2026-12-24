@@ -1242,7 +1242,7 @@ static void apply_model_env(int model, int use_draft, int have_mmproj) {
     env_default(L"IE_CACHE_CKPT", L"10");
     env_default(L"IE_CACHE_EVERY", L"8192");
     env_default(L"IE_CACHE_TAIL", L"128");
-    env_default(L"IE_PREFILL_PROGRESS", L"16384");
+    env_default(L"IE_PREFILL_PROGRESS", L"8192");
     if (use_draft) {
       env_default(L"IE_DRAFT_VOCAB", L"65536");
       env_default(L"IE_DFLASH_HEAD", L"q8");
@@ -1258,7 +1258,7 @@ static void apply_model_env(int model, int use_draft, int have_mmproj) {
     env_default(L"IE_CACHE_CKPT", L"8");
     env_default(L"IE_CACHE_EVERY", L"16384");
     env_default(L"IE_CACHE_TAIL", L"96");
-    env_default(L"IE_PREFILL_PROGRESS", L"8192");
+    env_default(L"IE_PREFILL_PROGRESS", L"2048");
     env_default(L"IE_KV_SHRINK", L"1");
     if (use_draft) {
       env_default(L"IE_DFLASH_N", L"7");

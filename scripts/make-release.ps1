@@ -1,5 +1,5 @@
 param(
-    [string]$Version = '1.0.0'
+    [string]$Version = '1.1.0'
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -75,7 +75,7 @@ foreach ($r in $runtime) {
 }
 
 @'
-xvi v1.0.0 release layout
+xvi v1.1.0 release layout
 
 Required model files (put them under models/):
 

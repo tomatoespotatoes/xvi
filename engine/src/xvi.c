@@ -28,7 +28,7 @@
 #define BCRYPT_SHA256_ALGORITHM L"SHA256"
 #endif
 
-#define XVI_VERSION "1.0.0"
+#define XVI_VERSION "1.1.0"
 #define DEFAULT_PORT 8090
 #define DEFAULT_CTX 270336
 #define QWEN_CHUNK 4096

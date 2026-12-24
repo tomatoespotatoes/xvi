@@ -1485,10 +1485,10 @@ static void disk_kick(void) { /* the disk thread writes what was queued (also wh
 static void load_progress(const char *phase, double pct) {
   snprintf(LOAD_PHASE, sizeof LOAD_PHASE, "%s", phase ? phase : "loading");
   LOAD_BAR = pct < 0.0 ? 0.0 : pct > 100.0 ? 100.0 : pct;
-  const unsigned width = 20u;
+  const unsigned width = 32u;
   unsigned fill = (unsigned)(LOAD_BAR * width / 100.0 + 0.5);
   if (fill > width) fill = width;
-  char bar[32];
+  char bar[40];
   for (unsigned k = 0; k < width; k++) bar[k] = k < fill ? '#' : '.';
   bar[width] = 0;
   fprintf(stderr, "load %5.1f%% |%s| %s\n", LOAD_BAR, bar, LOAD_PHASE);
@@ -1744,7 +1744,8 @@ static void *engine_main(void *arg) {
     }
     const double wt0 = mono_s();
     uint32_t wsteps = 0u, wn_out = 0u;
-    int wruns = 0;
+    int wruns = 0, wtotal = 0;
+    for (int wi = 0; wi < wn; wi++) wtotal += (wlens[wi] == wT && wT != wshort) ? wfull : 1;
     for (int wi = 0; wi < wn; wi++) {
       int reps = (wlens[wi] == wT && wT != wshort) ? wfull : 1;
       for (int r = 0; r < reps; r++) {
@@ -1756,6 +1757,11 @@ static void *engine_main(void *arg) {
         gen_run(&GC, wtoks[wi], wlens[wi], &gp, &wst);
         wsteps += wst.steps, wn_out += wst.n_out;
         wruns++;
+        if (wtotal > 0) {
+          char wphase[48];
+          snprintf(wphase, sizeof wphase, "warming up GPU %d/%d", wruns, wtotal);
+          load_progress(wphase, 97.0 + 2.5 * (double)wruns / (double)wtotal);
+        }
       }
       free(wtoks[wi]);
     }

@@ -28,7 +28,7 @@
 #define BCRYPT_SHA256_ALGORITHM L"SHA256"
 #endif
 
-#define XVI_VERSION "1.1.0"
+#define XVI_VERSION "1.1.1"
 #define DEFAULT_PORT 8090
 #define DEFAULT_CTX 270336
 #define QWEN_CHUNK 4096
@@ -1584,13 +1584,13 @@ int main(void) {
           last_pct = pct;
           snprintf(last_phase, sizeof last_phase, "%s", phase);
           if (!log_ready) {
-            int fill = (int)(pct * 20.0 / 100.0 + 0.5);
+            int fill = (int)(pct * 32.0 / 100.0 + 0.5);
             if (fill < 0) fill = 0;
-            if (fill > 20) fill = 20;
-            char bar[24];
-            for (int k = 0; k < 20; k++) bar[k] = k < fill ? '#' : '.';
-            bar[20] = 0;
-            printf("\rLoading %-22s |%5.1f%%| [%s] ...", phase, pct, bar);
+            if (fill > 32) fill = 32;
+            char bar[40];
+            for (int k = 0; k < 32; k++) bar[k] = k < fill ? '#' : '.';
+            bar[32] = 0;
+            printf("\r[%s] %5.1f%%  %-24s", bar, pct, phase);
             fflush(stdout);
           }
         }
@@ -1603,7 +1603,7 @@ int main(void) {
     }
     Sleep(120);
   }
-  if (ready) { printf("\rLoading complete          |100.0%%| [####################]    \n"); fflush(stdout); }
+  if (ready) { printf("\r[################################] 100.0%%  ready\n"); fflush(stdout); }
   if (!ready) {
     DWORD ec = 1;
     GetExitCodeProcess(pi.hProcess, &ec);

@@ -10229,7 +10229,8 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
           const u32 keys = win && pos + 1u > win ? win : pos + 1u;
           const u32 tiles = (T + 7u) / 8u;
           const u32 cap = (u32)(g->bufs[o->c].size / ((size_t)T * 32u * 132u * sizeof(float)));
-          u32 ns = (keys <= 2048u ? 40u : keys < 16384u ? 64u : 80u) / tiles;
+          u32 ns = (T <= 8u) ? 8u : (keys <= 2048u ? 40u : keys < 16384u ? 64u : 80u) / tiles;
+          if (T <= 8u) { const char *nse = getenv("IE_MUSE_ATTN_NS"); if (nse && atoi(nse) > 0) ns = (u32)atoi(nse); }
           if (ns > cap) ns = cap;
           if (ns > (keys + 15u) / 16u) ns = (keys + 15u) / 16u;
           const int m_gt = o->gt >= 0 && !b->kvrot;

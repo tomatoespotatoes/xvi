@@ -1,0 +1,257 @@
+{
+  "date": "2026-12-25",
+  "system": "Windows 11, RX 9070 XT 16 GiB, Ryzen 7 5700G, 32 GiB DDR4",
+  "context_limit": 270336,
+  "temperature": 0,
+  "tests": [
+    {
+      "case": "long",
+      "mode": "muse",
+      "chunk": 512,
+      "draft_tokens": 7,
+      "prompt_tokens": 15442,
+      "completion_tokens": 32,
+      "total_tokens": 15474,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "response_token/s": 66.5,
+      "prompt_token/s": 1777,
+      "prompt_ms": 8689,
+      "response_ms": 481,
+      "ttft_ms": 8691,
+      "mtp_tokens_per_step": 2.13,
+      "wall_s": 9.24,
+      "finish": "length",
+      "wddm_at_launch": "xvi: WDDM dedicated free 13.82 GiB; estimated DFlash budget 13.78 GiB"
+    },
+    {
+      "case": "code",
+      "mode": "muse",
+      "chunk": 512,
+      "draft_tokens": 7,
+      "prompt_tokens": 188,
+      "completion_tokens": 96,
+      "total_tokens": 284,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "response_token/s": 156.9,
+      "prompt_token/s": 921,
+      "prompt_ms": 204,
+      "response_ms": 612,
+      "ttft_ms": 204,
+      "mtp_tokens_per_step": 5.33,
+      "wall_s": 0.844,
+      "finish": "length",
+      "wddm_at_launch": "xvi: WDDM dedicated free 13.82 GiB; estimated DFlash budget 13.78 GiB"
+    },
+    {
+      "case": "prose",
+      "mode": "muse",
+      "chunk": 512,
+      "draft_tokens": 7,
+      "prompt_tokens": 191,
+      "completion_tokens": 96,
+      "total_tokens": 287,
+      "prompt_tokens_details": {
+        "cached_tokens": 131
+      },
+      "response_token/s": 69.7,
+      "prompt_token/s": 359,
+      "prompt_ms": 167,
+      "response_ms": 1377,
+      "ttft_ms": 167,
+      "mtp_tokens_per_step": 2.29,
+      "wall_s": 1.573,
+      "finish": "length",
+      "wddm_at_launch": "xvi: WDDM dedicated free 13.82 GiB; estimated DFlash budget 13.78 GiB"
+    },
+    {
+      "case": "long",
+      "mode": "qwen",
+      "chunk": 1024,
+      "draft_tokens": 7,
+      "prompt_tokens": 15271,
+      "completion_tokens": 32,
+      "total_tokens": 15303,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "response_token/s": 48.4,
+      "prompt_token/s": 3580,
+      "prompt_ms": 4266,
+      "response_ms": 661,
+      "ttft_ms": 4273,
+      "mtp_tokens_per_step": 2.0,
+      "wall_s": 5.078,
+      "finish": "length",
+      "wddm_at_launch": null
+    },
+    {
+      "case": "code",
+      "mode": "qwen",
+      "chunk": 1024,
+      "draft_tokens": 7,
+      "prompt_tokens": 56,
+      "completion_tokens": 96,
+      "total_tokens": 152,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "response_token/s": 82.2,
+      "prompt_token/s": 139,
+      "prompt_ms": 403,
+      "response_ms": 1168,
+      "ttft_ms": 403,
+      "mtp_tokens_per_step": 6.0,
+      "wall_s": 1.725,
+      "finish": "length",
+      "wddm_at_launch": null
+    },
+    {
+      "case": "prose",
+      "mode": "qwen",
+      "chunk": 1024,
+      "draft_tokens": 7,
+      "prompt_tokens": 64,
+      "completion_tokens": 96,
+      "total_tokens": 160,
+      "prompt_tokens_details": {
+        "cached_tokens": 16
+      },
+      "response_token/s": 49.6,
+      "prompt_token/s": 170,
+      "prompt_ms": 283,
+      "response_ms": 1936,
+      "ttft_ms": 284,
+      "mtp_tokens_per_step": 2.29,
+      "wall_s": 2.372,
+      "finish": "length",
+      "wddm_at_launch": null
+    },
+    {
+      "case": "long",
+      "mode": "muse",
+      "chunk": 1024,
+      "draft_tokens": 0,
+      "prompt_tokens": 15442,
+      "completion_tokens": 32,
+      "total_tokens": 15474,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "response_token/s": 49.0,
+      "prompt_token/s": 1885,
+      "prompt_ms": 8190,
+      "response_ms": 653,
+      "ttft_ms": 8192,
+      "wall_s": 8.87,
+      "finish": "length",
+      "wddm_at_launch": "xvi: WDDM dedicated free 13.72 GiB; estimated DFlash budget 13.78 GiB"
+    },
+    {
+      "case": "code",
+      "mode": "muse",
+      "chunk": 1024,
+      "draft_tokens": 0,
+      "prompt_tokens": 188,
+      "completion_tokens": 96,
+      "total_tokens": 284,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "response_token/s": 50.6,
+      "prompt_token/s": 918,
+      "prompt_ms": 205,
+      "response_ms": 1896,
+      "ttft_ms": 205,
+      "wall_s": 2.136,
+      "finish": "length",
+      "wddm_at_launch": "xvi: WDDM dedicated free 13.72 GiB; estimated DFlash budget 13.78 GiB"
+    },
+    {
+      "case": "prose",
+      "mode": "muse",
+      "chunk": 1024,
+      "draft_tokens": 0,
+      "prompt_tokens": 191,
+      "completion_tokens": 96,
+      "total_tokens": 287,
+      "prompt_tokens_details": {
+        "cached_tokens": 131
+      },
+      "response_token/s": 51.0,
+      "prompt_token/s": 426,
+      "prompt_ms": 141,
+      "response_ms": 1883,
+      "ttft_ms": 141,
+      "wall_s": 2.048,
+      "finish": "length",
+      "wddm_at_launch": "xvi: WDDM dedicated free 13.72 GiB; estimated DFlash budget 13.78 GiB"
+    },
+    {
+      "case": "long",
+      "mode": "qwen",
+      "chunk": 2048,
+      "draft_tokens": 7,
+      "prompt_tokens": 15271,
+      "completion_tokens": 32,
+      "total_tokens": 15303,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "response_token/s": 62.4,
+      "prompt_token/s": 3556,
+      "prompt_ms": 4294,
+      "response_ms": 513,
+      "ttft_ms": 4297,
+      "mtp_tokens_per_step": 2.13,
+      "wall_s": 4.905,
+      "finish": "length",
+      "wddm_at_launch": null
+    },
+    {
+      "case": "code",
+      "mode": "qwen",
+      "chunk": 2048,
+      "draft_tokens": 7,
+      "prompt_tokens": 56,
+      "completion_tokens": 96,
+      "total_tokens": 152,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "response_token/s": 102.9,
+      "prompt_token/s": 223,
+      "prompt_ms": 251,
+      "response_ms": 933,
+      "ttft_ms": 251,
+      "mtp_tokens_per_step": 6.0,
+      "wall_s": 1.24,
+      "finish": "length",
+      "wddm_at_launch": null
+    },
+    {
+      "case": "prose",
+      "mode": "qwen",
+      "chunk": 2048,
+      "draft_tokens": 7,
+      "prompt_tokens": 64,
+      "completion_tokens": 96,
+      "total_tokens": 160,
+      "prompt_tokens_details": {
+        "cached_tokens": 16
+      },
+      "response_token/s": 67.2,
+      "prompt_token/s": 275,
+      "prompt_ms": 174,
+      "response_ms": 1428,
+      "ttft_ms": 175,
+      "mtp_tokens_per_step": 2.29,
+      "wall_s": 1.726,
+      "finish": "length",
+      "wddm_at_launch": null
+    }
+  ]
+}

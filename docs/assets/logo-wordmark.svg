@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="160" viewBox="0 0 640 160">
+  <rect width="640" height="160" rx="24" fill="#160A2B"/>
+  <g transform="translate(28 30) scale(0.39)">
+    <g fill="#B593FF">
+      <rect x="41" y="54" width="36" height="36" rx="5"/>
+      <rect x="87" y="54" width="36" height="36" rx="5"/>
+      <rect x="133" y="54" width="36" height="36" rx="5"/>
+      <rect x="41" y="100" width="36" height="36" rx="5"/>
+      <rect x="87" y="100" width="36" height="36" rx="5"/>
+      <rect x="133" y="100" width="36" height="36" rx="5"/>
+      <rect x="179" y="100" width="36" height="36" rx="5"/>
+      <rect x="41" y="146" width="36" height="36" rx="5"/>
+      <rect x="87" y="146" width="36" height="36" rx="5"/>
+      <rect x="133" y="146" width="36" height="36" rx="5"/>
+      <rect x="179" y="146" width="36" height="36" rx="5"/>
+      <rect x="41" y="192" width="36" height="36" rx="5"/>
+      <rect x="87" y="192" width="36" height="36" rx="5"/>
+      <rect x="133" y="192" width="36" height="36" rx="5"/>
+      <rect x="179" y="192" width="36" height="36" rx="5"/>
+    </g>
+    <rect x="195" y="28" width="36" height="36" rx="5" fill="#7C2CF5"/>
+  </g>
+  <text x="146" y="104" font-family="Space Grotesk, Segoe UI, Arial, sans-serif" font-weight="700" font-size="88" fill="#F1EAFF" letter-spacing="-3">xvi</text>
+  <text x="316" y="76" font-family="Space Grotesk, Segoe UI, Arial, sans-serif" font-weight="500" font-size="19" fill="#B9A8E0">local inference engine for</text>
+  <text x="316" y="102" font-family="Space Grotesk, Segoe UI, Arial, sans-serif" font-weight="500" font-size="19" fill="#B9A8E0">RX 9070 / RX 9070 XT</text>
+</svg>

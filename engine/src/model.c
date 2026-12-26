@@ -425,36 +425,44 @@ static void ple_rows(const model *m, const uint32_t *toks, uint32_t p, uint64_t 
 }
 
 #ifdef _WIN32
-/* The second shard is a multi-GB mapping, with up to 32 independent hashed
- * lookups per token. Ask Windows to page in a batch of actual rows, keeping
- * the working set proportional to the prompt. The call is only a hint. */
-static void ple_prefetch_win(const model *m, const uint32_t *toks, uint32_t pos, uint32_t T) {
+static void ple_rows_tree(const model *m, const uint32_t *hist, const uint32_t *tree_toks, const unsigned char *tr_tab,
+                          uint32_t pos, uint32_t t, uint64_t *rows);
+
+/* Hash once and reuse the addresses for both the Windows read hint and
+ * the gather. Even a single verification step touches many unrelated
+ * pages of the second shard. Batch its tree paths just like prompt rows. */
+static int ple_gather_win(const model *m, const uint32_t *hist, const uint32_t *tree_toks, const unsigned char *tr_tab,
+                          uint32_t pos, uint32_t T, float *out, uint32_t stride) {
   typedef struct { void *addr; SIZE_T bytes; } row_range;
   typedef BOOL (WINAPI *prefetch_fn)(HANDLE, ULONG_PTR, row_range *, ULONG);
   static prefetch_fn prefetch;
   static int init;
-  if (T < 16u) return;
   if (!init) {
     const char *e = getenv("IE_PLE_PREFETCH");
     if (!e || atoi(e)) prefetch = (prefetch_fn)dlsym(GetModuleHandleA("kernel32.dll"), "PrefetchVirtualMemory");
     init = 1;
   }
-  if (!prefetch) return;
+  const uint32_t nh = m->ple_n_heads, hd = m->ple_hd, rb = m->ple_row_bytes;
+  if (!prefetch || !nh) return 0;
   row_range batch[1024];
-  uint32_t n = 0;
-  for (uint32_t t = 0; t < T; t++) {
-    uint64_t rows[32];
-    ple_rows(m, toks, pos + t, rows);
-    for (uint32_t h = 0; h < m->ple_n_heads; h++) {
-      batch[n].addr = (void *)(m->ple_data + rows[h] * m->ple_row_bytes);
-      batch[n++].bytes = m->ple_row_bytes;
-      if (n == 1024u) {
-        prefetch(GetCurrentProcess(), n, batch, 0);
-        n = 0;
-      }
+  const uint32_t step = 1024u / nh;
+  for (uint32_t start = 0; start < T; start += step) {
+    const uint32_t count = T - start < step ? T - start : step;
+    for (uint32_t t = 0; t < count; t++) {
+      uint64_t rows[32];
+      if (tr_tab) ple_rows_tree(m, hist, tree_toks, tr_tab, pos, start + t, rows);
+      else ple_rows(m, hist, pos + start + t, rows);
+      for (uint32_t h = 0; h < nh; h++)
+        batch[t * nh + h] = (row_range){(void *)(m->ple_data + rows[h] * rb), rb};
+    }
+    prefetch(GetCurrentProcess(), count * nh, batch, 0);
+    for (uint32_t t = 0; t < count; t++) {
+      float *dst = out + (size_t)(start + t) * stride;
+      for (uint32_t h = 0; h < nh; h++)
+        dequant_raw(m->ple_type, batch[t * nh + h].addr, "per_layer_token_embd.weight", 0, hd, dst + (size_t)h * hd);
     }
   }
-  if (n) prefetch(GetCurrentProcess(), n, batch, 0);
+  return 1;
 }
 #endif
 
@@ -463,7 +471,7 @@ void model_ple_gather(const model *m, const uint32_t *toks, uint32_t pos, uint32
   const uint32_t hd = m->ple_hd, nh = m->ple_n_heads, rb = m->ple_row_bytes;
   uint64_t rows[32];
 #ifdef _WIN32
-  ple_prefetch_win(m, toks, pos, T);
+  if (ple_gather_win(m, toks, NULL, NULL, pos, T, out, out_stride_f)) return;
 #else
   /* The table (tens of GB) stays in the mmapped file and the rows of a prompt are random, so most are not in the page
    * cache: read one by one, each page fault waits for its own disk read (a 1024-token prompt waited ~4 s for ~8000
@@ -517,7 +525,9 @@ void model_ple_gather_tree(const model *m, const uint32_t *hist, const uint32_t 
   if (!m->n_ple || !m->ple_data) return;
   const uint32_t hd = m->ple_hd, nh = m->ple_n_heads, rb = m->ple_row_bytes;
   uint64_t rows[32];
-#ifndef _WIN32
+#ifdef _WIN32
+  if (ple_gather_win(m, hist, tree_toks, tr_tab, pos, T, out, out_stride_f)) return;
+#else
   if (T > 1u) {
     const uintptr_t pg = 4096u;
     for (uint32_t t = 0; t < T; t++) {

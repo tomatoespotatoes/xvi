@@ -12,6 +12,8 @@ Native Windows inference engine for **Qwen4 35B A3B** and **Muse Glimmer 1.5 30B
 
 ## Performance
 
+See [resident inference measurements](docs/resident-inference.md) for the current Windows launcher. The comparisons below cover earlier builds and memory settings.
+
 ### xvi vs. other engines on a single RX 9070 XT
 
 ![Peak decode comparisons for xvi, SmallTide, Magnitude, Radiance, Strata, TabbyAPI and vLLM](docs/assets/engine-speed-comparison.svg)
@@ -45,9 +47,9 @@ Tests ran on Windows 11 with one RX 9070 XT (16 GiB), Ryzen 7 5700G and 32 GiB D
 | Muse, 20,534-token recall direct | — | 1,621 t/s | 12.671 s |
 | Qwen4, 508,312-token experimental recall | 50.3 t/s | 1,592 t/s | 314.125 s |
 
-Qwen returned all three recall codes at 508,312 input tokens. This is not a 512K quality certification or the release default. Both models default to a 270,336-token total window; Muse falls back to direct decode when Windows reports too little VRAM for DFlash.
+Qwen returned all three recall codes at 508,312 input tokens in an experimental run with host-backed KV. The current launcher chooses a window that fits in dedicated VRAM.
 
-[Latest measurements](docs/rx9070xt-targets-2026-12-25.md) · [Practical workloads](docs/practical-workloads-2026-12-25.md) · [Muse VRAM policy](docs/glimmer-vram-policy.md)
+[Earlier measurements](docs/rx9070xt-targets-2026-12-25.md) · [Practical workloads](docs/practical-workloads-2026-12-25.md) · [Windows VRAM policy](docs/glimmer-vram-policy.md)
 
 ### What changes when history is cached?
 
@@ -57,9 +59,9 @@ This is one experimental Qwen session using a 532,480-token window and seven hos
 
 ## Quick start
 
-Muse checks available dedicated VRAM for both direct and DFlash launches. On the tested Q4 profile, the startup estimates are **11.53 GiB direct** and **13.78 GiB with DFlash**. Even an explicit draft mode must fit; use `--allow-vram-paging` only to accept that risk. This is a startup check, not runtime VRAM management.
+On Windows, `xvi.exe` checks free dedicated VRAM before it starts either model. It chooses a context up to 270,336 tokens and allocates the full live KV cache on the GPU alongside the transformer weights and token embeddings. The window includes the formatted prompt, output and draft verification space. The actual limit can be smaller on a busy desktop.
 
-Get the [latest Windows x64 release](https://github.com/tomatoespotatoes/xvi/releases/latest) and extract it first. Model weights are not included.
+Build this checkout with `sh engine/build-win.sh` for the residency checks described here. Prebuilt [Windows x64 releases](https://github.com/tomatoespotatoes/xvi/releases/latest) may use earlier defaults. Download the model weights separately.
 
 1. Download and verify the model files (one time, needs curl and about 55 GB free):
 
@@ -94,13 +96,24 @@ models/
 
 The launcher starts the server in the background and opens the live loading page at `http://127.0.0.1:8090`. The API is on the same port (`/v1`).
 
+Use `--dry-run` before loading a model to preview the window, chunk size and DFlash selection. The launcher tries direct decode if the drafter cannot fit. Specify `--ctx N`, `--chunk N` or `--draft on` to require those settings. If the requested profile cannot fit, startup stops. Use `--restart` to recalculate after freeing VRAM.
+
 ```powershell
 .\xvi.exe --qwen --nowebui    # don't open a browser
 .\xvi.exe --qwen --no-draft   # disable DFlash speculative decoding
-.\xvi.exe --status            # active model, context, port, PID
+.\xvi.exe --status            # active model, context, port, PID and VRAM budget
+(Invoke-RestMethod http://127.0.0.1:8090/stats).vram
 .\xvi.exe --stop              # unload the model and free VRAM
 .\xvi.exe --help              # every option
 ```
+
+### VRAM and system memory
+
+The server checks the Windows GPU memory budget before and after warmup and during requests. If `/health` or a request reports `vram_pressure`, free VRAM and retry. See [VRAM diagnostics](engine/SERVE.md#vram-diagnostics). Windows can still evict allocations between checks.
+
+Qwen4 requires its 10.73 GiB Engram/PLE lookup table mapped on the CPU. Both models use system memory for checkpoints and I/O.
+
+`--allow-vram-paging` restores the previous launch behavior, including optional host KV staging, and disables these checks. See the [Windows VRAM policy](docs/glimmer-vram-policy.md) for details.
 
 ### Launch variants
 
@@ -113,7 +126,7 @@ The launcher starts the server in the background and opens the live loading page
 | `Launch-Glimmer-1.5-showcmd.bat` | visible with loading/prefill progress bar | Muse |
 | `Launch-Glimmer-1.5-nocmd.bat` | forced hidden | Muse |
 
-All launchers forward extra arguments (e.g. `--port 8091 --ctx 16384 --restart`). Qwen4 defaults to a 16,384-token thinking budget with a 1.05 dry-loop penalty; pass `--reasoning-budget 0` or `--reasoning-budget N` per launch to override.
+The batch files forward arguments to `xvi.exe` (e.g. `--port 8091 --ctx 16384 --restart`). Qwen4 defaults to a thinking budget of up to 16,384 tokens and a 1.05 dry-loop penalty. Pass `--reasoning-budget 0` or `--reasoning-budget N` per launch to override the budget.
 
 ## Chat UI
 
@@ -132,9 +145,9 @@ The header's model menu copies the API address and model ID. The **API & Stats**
 ![How xvi runs a request](docs/assets/pipeline.svg)
 
 - `gfx1201`-specific kernels written in HIP C and shipped precompiled (`.hsaco`), no runtime compilation.
-- **Qwen4:** BF16-pair F32 GEMM (`ie_gemm_f32_bf16_g12`), 128-row Q8R GEMM (`ie_gemm_q8r_t128`), 128x64 grouped expert GEMMs (`ie_gemm_rq_exp_*`), BF16 embeddings, QSA sparse long-context index (model-native top-k by default; optional override), gfx12 HC upmix/norm fusion, VRAM-resident short-context KV fast path.
+- **Qwen4:** BF16-pair F32 GEMM (`ie_gemm_f32_bf16_g12`), 128-row Q8R GEMM (`ie_gemm_q8r_t128`), 128x64 grouped expert GEMMs (`ie_gemm_rq_exp_*`), BF16 embeddings, QSA sparse long-context index (model-native top-k by default; optional override), gfx12 HC upmix/norm fusion, preallocated Q8 KV and sparse attention buffers.
 - **Muse:** uniform IQ3_XXS trunk with Saluki raw IQ3_XXS kernels, exact Q4_K embedding lookup (no Q8 copy), fused attention/norm graph with hoisted K/V LDS loads, raw activation requantization + `ie_gemm_ri_*` prefill, 8-token DFlash verify.
-- The default 270,336-token window includes prompt and output. Qwen4 uses Q8 KV and can move long-context KV to pinned host RAM; Muse uses Q4 KV and available VRAM determines whether drafting is admitted.
+- **Context** uses Q8 KV for Qwen4 and Q4 KV for Muse. `GET /v1/models` reports the chosen `context_length`, `chunk_size` and `draft_tokens`.
 
 ## Details
 

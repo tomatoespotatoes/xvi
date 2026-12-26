@@ -12,6 +12,8 @@
 #include "../core/ie_core.h"
 #include "../core/ie_qsa.h"
 #include "backend.h"
+#include "vram_guard.h"
+#include <stdatomic.h>
 #include "common.h"
 #include "qwen_host_kv_budget.h"
 uint32_t spec_verify_max(void); /* src/gen.c */
@@ -107,90 +109,128 @@ static int vis_borrow_used;
     if (e_ != 0) ie_die("HIP error %d (%s) in %s", e_, H.GetErrorString ? H.GetErrorString(e_) : "?", #call); \
   } while (0)
 
+/* The launcher supplies the exact DXGI adapter LUID used for admission.
+ * Other tools keep their existing adapter-zero diagnostics. Resolve DXGI
+ * dynamically so CPU test binaries need no extra link libraries. */
 #ifdef _WIN32
-/* IE_VRAM_TRACE=1: after each allocation of 16 MiB or more (device, and pinned host arrays), this process's GPU memory
- * as Windows sees it (DXGI QueryVideoMemoryInfo of adapter 0: local = in VRAM, non-local = in system memory, and the
- * local budget), as tools/vram_budget.py prints it. */
-typedef struct {
-  unsigned long a;
-  unsigned short b, c;
-  unsigned char d[8];
-} ie_guid;
-typedef struct {
-  unsigned long long budget, usage, avail, cur;
-} ie_vmi;
-typedef long(__stdcall *ie_mkfac)(const ie_guid *, void **);
-typedef long(__stdcall *ie_enum1)(void *, unsigned, void **);
-typedef long(__stdcall *ie_qi)(void *, const ie_guid *, void **);
-typedef long(__stdcall *ie_qvmi)(void *, unsigned, int, ie_vmi *);
-static void *vt_ad3;
+#include <dxgi1_4.h>
+static IDXGIAdapter3 *vt_ad3;
 static int vt_on = -1;
-static void vram_trace(const char *what, size_t bytes) {
-  if (vt_on < 0) {
-    const char *e = getenv("IE_VRAM_TRACE");
-    vt_on = e && e[0] == '1';
+static int dxgi_open(void) {
+  if (vt_ad3) return 1;
+  static const GUID f1 = {0x770aae78, 0xf26f, 0x4dba, {0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87}};
+  static const GUID a3 = {0x645967a4, 0x1392, 0x4310, {0xa7, 0x98, 0x80, 0x53, 0xce, 0x3e, 0x93, 0xfd}};
+  typedef HRESULT (WINAPI *mk_fn)(REFIID, void **);
+  static void *dx;
+  if (!dx) dx = dlopen("dxgi.dll", RTLD_NOW);
+  mk_fn mk = dx ? (mk_fn)dlsym(dx, "CreateDXGIFactory1") : NULL;
+  IDXGIFactory1 *fac = NULL;
+  if (!mk || FAILED(mk(&f1, (void **)&fac))) return 0;
+  const char *id = getenv("IE_RESIDENT_LUID");
+  for (UINT i = 0; ; ++i) {
+    IDXGIAdapter1 *ad = NULL;
+    if (FAILED(fac->lpVtbl->EnumAdapters1(fac, i, &ad))) break;
+    DXGI_ADAPTER_DESC1 desc;
+    char luid[24] = "";
+    if (SUCCEEDED(ad->lpVtbl->GetDesc1(ad, &desc)))
+      snprintf(luid, sizeof luid, "%08x%08x", (unsigned)desc.AdapterLuid.HighPart, (unsigned)desc.AdapterLuid.LowPart);
+    const int match = !id || !strcmp(id, luid);
+    if (match) ad->lpVtbl->QueryInterface(ad, &a3, (void **)&vt_ad3);
+    ad->lpVtbl->Release(ad);
+    if (match) break;
   }
-  if (!vt_on || (bytes && bytes < ((size_t)16 << 20))) return; /* bytes 0: a point in time (gpu_run) */
-  if (!vt_ad3) {
-    static const ie_guid f1 = {0x770aae78, 0xf26f, 0x4dba, {0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87}};
-    static const ie_guid a3 = {0x645967a4, 0x1392, 0x4310, {0xa7, 0x98, 0x80, 0x53, 0xce, 0x3e, 0x93, 0xfd}};
-    void *dx = dlopen("dxgi.dll", RTLD_NOW), *fac = NULL, *ad = NULL;
-    ie_mkfac mk = dx ? (ie_mkfac)dlsym(dx, "CreateDXGIFactory1") : NULL;
-    if (!mk || mk(&f1, &fac) || ((ie_enum1)(*(void ***)fac)[12])(fac, 0, &ad) || ((ie_qi)(*(void ***)ad)[0])(ad, &a3, &vt_ad3)) {
-      vt_on = 0;
-      return;
-    }
-  }
-  ie_vmi lo = {0}, nl = {0};
-  const ie_qvmi q = (ie_qvmi)(*(void ***)vt_ad3)[14];
-  q(vt_ad3, 0, 0, &lo), q(vt_ad3, 0, 1, &nl);
-  fprintf(stderr, "vram: %-6s %8.1f MiB -> VRAM %.2f GiB, system %.2f GiB, budget %.2f GiB\n", what, bytes / 1048576.0,
-          lo.usage / 1073741824.0, nl.usage / 1073741824.0, lo.budget / 1073741824.0);
+  fac->lpVtbl->Release(fac);
+  return vt_ad3 != NULL;
 }
-static int dxgi_local_mem(uint64_t *budget_out, uint64_t *usage_out) {
-  if (!vt_ad3) {
-    static const ie_guid f1 = {0x770aae78, 0xf26f, 0x4dba, {0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87}};
-    static const ie_guid a3 = {0x645967a4, 0x1392, 0x4310, {0xa7, 0x98, 0x80, 0x53, 0xce, 0x3e, 0x93, 0xfd}};
-    void *dx = dlopen("dxgi.dll", RTLD_NOW), *fac = NULL, *ad = NULL;
-    ie_mkfac mk = dx ? (ie_mkfac)dlsym(dx, "CreateDXGIFactory1") : NULL;
-    if (!mk || mk(&f1, &fac) || ((ie_enum1)(*(void ***)fac)[12])(fac, 0, &ad) || ((ie_qi)(*(void ***)ad)[0])(ad, &a3, &vt_ad3))
-      return 0;
+int gpu_vram_info(uint64_t *local, uint64_t *budget, uint64_t *nonlocal) {
+  DXGI_QUERY_VIDEO_MEMORY_INFO lo, nl;
+  if (!dxgi_open() || FAILED(vt_ad3->lpVtbl->QueryVideoMemoryInfo(vt_ad3, 0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &lo))
+      || !lo.Budget) return 0;
+  if (nonlocal) {
+    if (FAILED(vt_ad3->lpVtbl->QueryVideoMemoryInfo(vt_ad3, 0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &nl))) return 0;
+    *nonlocal = nl.CurrentUsage;
   }
-  ie_vmi lo = {0};
-  const ie_qvmi q = (ie_qvmi)(*(void ***)vt_ad3)[14];
-  if (q(vt_ad3, 0, 0, &lo) != 0 || lo.budget == 0ULL) return 0;
-  if (budget_out) *budget_out = (uint64_t)lo.budget;
-  if (usage_out) *usage_out = (uint64_t)lo.usage;
+  if (budget) *budget = lo.Budget;
+  if (local) *local = lo.CurrentUsage;
   return 1;
 }
-typedef long(__stdcall *ie_svmr)(void *, unsigned, int, unsigned long long);
+static void vram_trace(const char *what, size_t bytes) {
+  if (vt_on < 0) vt_on = getenv("IE_VRAM_TRACE") && getenv("IE_VRAM_TRACE")[0] == '1';
+  uint64_t lo, budget, nl;
+  if (!vt_on || (bytes && bytes < (16u << 20)) || !gpu_vram_info(&lo, &budget, &nl)) return;
+  fprintf(stderr, "vram: %-6s %8.1f MiB -> VRAM %.2f GiB, system %.2f GiB, budget %.2f GiB\n", what, bytes / 1048576.0,
+          lo / 1073741824.0, nl / 1073741824.0, budget / 1073741824.0);
+}
 static void dxgi_reserve_vram(void) {
-  uint64_t b = 0, u = 0;
-  if (!dxgi_local_mem(&b, &u) || !vt_ad3) return;
-  ie_vmi lo = {0};
-  const ie_qvmi q = (ie_qvmi)(*(void ***)vt_ad3)[14];
-  const ie_svmr sv = (ie_svmr)(*(void ***)vt_ad3)[15];
-  if (q(vt_ad3, 0, 0, &lo) == 0 && lo.avail > 0ULL) sv(vt_ad3, 0, 0, lo.avail);
+  DXGI_QUERY_VIDEO_MEMORY_INFO lo;
+  if (!dxgi_open() || FAILED(vt_ad3->lpVtbl->QueryVideoMemoryInfo(vt_ad3, 0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &lo))) return;
+  if (lo.AvailableForReservation)
+    vt_ad3->lpVtbl->SetVideoMemoryReservation(vt_ad3, 0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, lo.AvailableForReservation);
 }
 #else
+int gpu_vram_info(uint64_t *local, uint64_t *budget, uint64_t *nonlocal) {
+  (void)local, (void)budget, (void)nonlocal;
+  return 0;
+}
 static void vram_trace(const char *what, size_t bytes) { (void)what, (void)bytes; }
-static int dxgi_local_mem(uint64_t *budget_out, uint64_t *usage_out) { (void)budget_out, (void)usage_out; return 0; }
 static void dxgi_reserve_vram(void) {}
 #endif
+static int dxgi_local_mem(uint64_t *budget_out, uint64_t *usage_out) {
+  return gpu_vram_info(usage_out, budget_out, NULL);
+}
 
-/* The live device allocations (hipMalloc, hipMemCreate), printed after loading: Windows lowers the VRAM budget of a
- * process with more than about 100 of them (slab_take). */
+/* Track the device working set separately from intentionally pinned I/O
+ * buffers. The managed resident profile uses fixed KV, never host KV or
+ * VMM. Its persistent graph and weights are all hipMalloc allocations. */
 static uint32_t n_dalloc;
+static int guard_vram, loading_vram;
+static struct { void *ptr; size_t bytes; } *device_alloc;
+static size_t device_n, device_cap;
+static _Atomic uint64_t device_bytes;
+uint64_t gpu_device_bytes(void) { return device_bytes; }
+static void track_device(void *ptr, size_t bytes) {
+  if (device_n == device_cap) {
+    device_cap = device_cap ? 2 * device_cap : 256;
+    device_alloc = realloc(device_alloc, device_cap * sizeof *device_alloc);
+    if (!device_alloc) ie_die("out of memory tracking GPU allocations");
+  }
+  device_alloc[device_n].ptr = ptr;
+  device_alloc[device_n++].bytes = bytes;
+  device_bytes += bytes;
+}
 static hipError_t (*real_malloc)(void **, size_t), (*real_free)(void *);
 static hipError_t (*real_mcreate)(void **, size_t, const hipMemAllocProp *, unsigned long long), (*real_mrelease)(void *);
 static hipError_t count_malloc(void **p, size_t n) {
+  /* Loading may take long enough for another app to consume the launch
+   * margin. Refuse big uploads before they trigger WDDM eviction. */
+  if (loading_vram && device_n && n >= (8u << 20)) {
+    uint64_t local, budget;
+    if (!gpu_vram_info(&local, &budget, NULL) ||
+        !vram_fits(local, budget, gpu_device_bytes(), n))
+      ie_die("GPU memory pressure loading %.1f MiB. Free VRAM or reduce --ctx", n / 1048576.0);
+  }
   const hipError_t e = real_malloc(p, n);
-  if (e == 0) n_dalloc++, vram_trace("device", n);
+  if (e == 0) {
+    n_dalloc++;
+    if (guard_vram) track_device(*p, n);
+    vram_trace("device", n);
+  }
   return e;
 }
 static hipError_t count_free(void *p) {
-  if (p) n_dalloc--;
-  return real_free(p);
+  const hipError_t e = real_free(p);
+  if (p && !e) {
+    n_dalloc--;
+    if (guard_vram) {
+      for (size_t i = device_n; i-- > 0;) {
+        if (device_alloc[i].ptr != p) continue;
+        device_bytes -= device_alloc[i].bytes;
+        device_alloc[i] = device_alloc[--device_n];
+        break;
+      }
+    }
+  }
+  return e;
 }
 static hipError_t count_mcreate(void **h, size_t n, const hipMemAllocProp *pr, unsigned long long f) {
   const hipError_t e = real_mcreate(h, n, pr, f);
@@ -204,6 +244,7 @@ static hipError_t count_mrelease(void *h) {
 static void hip_load(void) {
   if (H.lib) return;
 #ifdef _WIN32
+  guard_vram = getenv("IE_RESIDENT_LUID") != NULL;
   const char *names[] = {"amdhip64_7.dll", "amdhip64.dll", "amdhip64_6.dll"};
 #else
   const char *names[] = {"libamdhip64.so", "libamdhip64.so.6", "libamdhip64.so.7", "/opt/rocm/lib/libamdhip64.so"};
@@ -990,6 +1031,7 @@ typedef struct {
   void *hc_sq; /* ie_hc_upmix_t's input: ie_hc_silu's Q8 rows of a prompt chunk (the graph may reuse its own buffer
                 * for the mix output, which the fused kernel writes while other workgroups still read the Q8 rows) */
   size_t hc_sq_bytes;
+  struct { u32 last, last_no_qsa; } *hc_refs; /* last explicit op reference by buffer */
   int hc_rn_buf, hc_xn_buf;
   int hc_rn_half_buf, hc_rn_half_mode;
   void *hc_rn_nw;
@@ -998,10 +1040,11 @@ typedef struct {
   /* decode weight prefetch (pf_step): -1 off, 0 not yet, 1 recording a one-token step's weight reads, 2 on */
   int pf_state;
   u32 pf_ns, pf_cap, pf_lastk;
-  unsigned long *pf_rec; /* host: (address, bytes, key) per segment while recording */
-  unsigned long *pf_cur; /* device: [0] the running ie_gemv_q8q8_x's quants, [8] ie_pf_run's claim counter */
+  /* The AMDGCN kernel uses 64-bit unsigned long, including on 32-bit-long Windows hosts. */
+  uint64_t *pf_rec; /* host: (address, bytes, key) per segment while recording */
+  uint64_t *pf_cur; /* device: [0] the running ie_gemv_q8q8_x's quants, [8] ie_pf_run's claim counter */
   void *pf_tab;          /* device: ie_pf_run's sp | so | sk */
-  unsigned long pf_bytes;
+  uint64_t pf_bytes;
   hipStream_t pf_stream;
   u32 *moe_cnt; /* device, zeroed: the block counters of ie_gexp_gul / ie_gexp_dnl (qwen4_moe_fuse) */
   void *xt8_sk_part; size_t xt8_sk_bytes; /* split-K partial sums for ie_gemv_q8q8_xt8_sk4 */
@@ -1136,7 +1179,9 @@ typedef struct {
   u32 snap_dsa_pos[IE_SNAP_MAX];
   u32 *ple_toks;    /* qwen4 host token history [n_ctx] for PLE n-gram hashing */
   u32 tr_toks[16];  /* qwen4 tree node tokens for gpu_accept_tree ple_toks commit */
-  float *ple_host;  /* qwen4 host staging buffer [T * ple_emb.stride] */
+  float *ple_host;  /* Qwen4 PLE gather slots, one pageable or two pinned */
+  hipEvent_t ple_copied[2];
+  uint64_t ple_next;
   float *snap_ple[IE_SNAP_MAX];
   u32 snap_ple_toks[IE_SNAP_MAX][8];
   u32 snap_ple_pos[IE_SNAP_MAX];
@@ -2271,7 +2316,6 @@ static void ink_fused_q4k_head_run(gpu_backend *b, uint32_t T, uint32_t pos, int
 static void gpu_copy_rows(backend *bk, int dst, uint32_t d0, int src, uint32_t r0, uint32_t n);
 
 /* === r3_tail easy_wins_pack2 env === */
-static int hc_buf_dead_after_p2(const graph *g, u32 after_idx, int bid);
 static int tail_p2_env(const char *name, int def_when_pack2) {
   const char *e = getenv(name);
   if (e && *e) return atoi(e);
@@ -2291,11 +2335,9 @@ static int tail_p1_env(const char *name, int def_when_pack1) {
   return (p && *p && atoi(p) > 0) ? def_when_pack1 : 0;
 }
 
-static int tail_df_sub_env(const char *sub_name) {
-  const char *e = getenv(sub_name);
-  if (e && *e) return atoi(e);
-  const char *df = getenv("IE_DF_TAIL");
-  return (df && *df) ? atoi(df) : 1;
+static int df_tail_default(void) {
+  IE_RSI_ENV(df_tail, "IE_DF_TAIL", 1);
+  return df_tail;
 }
 
 static int tail_ttft_env(const char *name, int def_when_ttft) {
@@ -2604,6 +2646,8 @@ void gpu_stream_init(void) {
   hip_load();
   HIP(H.Init(0));
   HIP(H.SetDevice(0));
+  if (guard_vram) dxgi_reserve_vram();
+  loading_vram = guard_vram;
   ie_mat_sink = gpu_sink;
 }
 
@@ -3584,6 +3628,9 @@ static int raw_gemm_i256(const model *m) {
   if (e && *e) return e[0] - '0';
   return m && m->arch == ARCH_MUSE;
 }
+static void dsa_ensure_pos(gpu_backend *b, u32 need);
+static void dsa_ensure_t(gpu_backend *b, u32 T);
+static void dsa_ensure_scores(gpu_backend *b, u32 n_pool);
 backend *gpu_open(const model *m, const graph *g, const char *hsaco) { return gpu_open_progress(m, g, hsaco, NULL); }
 
 backend *gpu_open_progress(const model *m, const graph *g, const char *hsaco, void (*progress)(uint32_t, uint32_t)) {
@@ -4463,10 +4510,10 @@ backend *gpu_open_progress(const model *m, const graph *g, const char *hsaco, vo
               mk.np[MKSET_DECODE], mk.mtp >= 0 && mk.mtp <= 3 ? mkm[mk.mtp] : "?", mk.np[MKSET_MTP]);
   }
 
-  dxgi_reserve_vram();
+  if (!guard_vram) dxgi_reserve_vram();
   HIP(H.Malloc((void **)&b->arena, g->arena));
   HIP(H.Memset(b->arena, 0, g->arena));
-  if (m->arch == ARCH_INKLING2 || m->arch == ARCH_QWEN35 || m->arch == ARCH_QWEN4) {
+  if (m->arch == ARCH_INKLING2 || m->arch == ARCH_QWEN35 || m->arch == ARCH_QWEN4 || m->arch == ARCH_MUSE) {
     vis_borrow_base = b->arena;
     vis_borrow_size = g->arena;
     vis_borrow_used = 0;
@@ -4696,6 +4743,10 @@ backend *gpu_open_progress(const model *m, const graph *g, const char *hsaco, vo
     }
   }
   b->base.verify_max = b->ns > 4u ? b->ns : 1u;
+  /* Direct decoding never rewinds a verification batch. Prefill writes
+   * only the final state and the GDN kernels already support ns=1 for
+   * DFlash. Keep a single live state and copy it as one checkpoint. */
+  if (guard_vram && m->arch == ARCH_QWEN4 && b->base.verify_max == 1u) b->ns = 1u;
   /* the part area (T > 1): at_tmax tokens of the older kernels' partial results (small when ie_attn_long takes the long
    * positions) or, if more, at_ltmax tokens of ie_attn_long's: the verify run (one launch; a longer chunk of up to 16
    * tokens goes in several, a token's result does not depend on the others) */
@@ -4774,7 +4825,11 @@ backend *gpu_open_progress(const model *m, const graph *g, const char *hsaco, vo
     HIP(H.Malloc((void **)&b->ple_ring, b->ple_ring_bytes + 4u));
     HIP(H.Memset(b->ple_ring, 0, b->ple_ring_bytes + 4u));
     b->ple_toks = ie_alloc((size_t)g->n_ctx * 4u + 4u);
-    b->ple_host = ie_alloc((size_t)g->T * g->bufs[g->ple_emb].stride + 4u);
+    const size_t bytes = (size_t)g->T * g->bufs[g->ple_emb].stride;
+    if (guard_vram && H.HostMalloc((void **)&b->ple_host, 2 * bytes, 0) == 0) {
+      HIP(ie_event_create_notiming(&b->ple_copied[0]));
+      HIP(ie_event_create_notiming(&b->ple_copied[1]));
+    } else b->ple_host = ie_alloc(bytes + 4u);
   }
   if (m->n_rec && g->T > 16u && !(getenv("IE_GDN_CHUNK") && getenv("IE_GDN_CHUNK")[0] == '0')) {
     const size_t T = g->T, nb = (T + 31u) / 32u, nv = m->n_vh;
@@ -5636,6 +5691,16 @@ backend *gpu_open_progress(const model *m, const graph *g, const char *hsaco, vo
       }
     }
   }
+  if (guard_vram) {
+    if (b->kv_grow || b->kv_host_layers || n_shost) ie_die("resident profile requires device weights and fixed GPU KV");
+    if (b->dsa_on) {
+      /* Prepare index buffers once, outside timed requests. This also
+       * avoids old+new copies and one stream fence per attention layer. */
+      dsa_ensure_pos(b, g->n_ctx);
+      dsa_ensure_t(b, g->T);
+      dsa_ensure_scores(b, (g->n_ctx + 3u) / 4u);
+    }
+  }
   b->hc_rn_buf = -1;
   b->hc_xn_buf = -1;
   b->hc_rn_half_buf = -1;
@@ -5644,7 +5709,24 @@ backend *gpu_open_progress(const model *m, const graph *g, const char *hsaco, vo
   b->shexp_raw_buf = -1;
   b->shexp_sg_buf = -1;
   b->moe_atomic_done_buf = -1;
+  if (m->arch == ARCH_QWEN4 && g->n_bufs) {
+    /* Arena lifetimes include artificial uses for fusion. Index the actual
+     * operands once, retaining both answers when --suite toggles QSA. */
+    b->hc_refs = calloc(g->n_bufs, sizeof *b->hc_refs);
+    if (!b->hc_refs) ie_die("out of memory (HC references)");
+    for (u32 i = 0; i < g->n_ops; ++i) {
+      const op *q = &g->ops[i];
+      const int ids[] = {q->a, q->b, q->c, q->res, q->gt, q->qo, q->nout, q->nq};
+      for (unsigned k = 0; k < sizeof ids / sizeof ids[0]; ++k) {
+        const u32 id = (u32)ids[k];
+        if (id >= g->n_bufs) continue;
+        b->hc_refs[id].last = i;
+        if (q->kind != OP_QSA_INDEX) b->hc_refs[id].last_no_qsa = i;
+      }
+    }
+  }
   route_stats_init(b);
+  loading_vram = 0;
   return &b->base;
 }
 
@@ -5929,15 +6011,15 @@ static uint64_t launch_n; /* kernel launches issued so far */
  * (pf_note); from the next step on, ie_pf_run runs beside each step on its own queue and reads the weights of the GEMVs
  * that follow the running ie_gemv_q8q8_x into the MALL. The expert GEMVs (chosen per token) are not in it.
  * IE_PF=0: off; IE_PF_MB: how far ahead, default 24 MB; IE_PF_WG: workgroups, default 24. */
-static void pf_add(gpu_backend *b, const void *p, unsigned long n, const void *key) {
+static void pf_add(gpu_backend *b, const void *p, uint64_t n, const void *key) {
   if (!p || !n) return;
   if (b->pf_ns == b->pf_cap) {
     b->pf_cap = b->pf_cap ? 2u * b->pf_cap : 512u;
-    b->pf_rec = realloc(b->pf_rec, sizeof(unsigned long) * 3u * b->pf_cap);
+    b->pf_rec = realloc(b->pf_rec, sizeof(uint64_t) * 3u * b->pf_cap);
     if (!b->pf_rec) ie_die("out of memory");
   }
-  unsigned long *r = b->pf_rec + 3u * b->pf_ns++;
-  r[0] = (unsigned long)(uintptr_t)p, r[1] = n, r[2] = (unsigned long)(uintptr_t)key;
+  uint64_t *r = b->pf_rec + 3u * b->pf_ns++;
+  r[0] = (uint64_t)(uintptr_t)p, r[1] = n, r[2] = (uint64_t)(uintptr_t)key;
 }
 static void pf_note(gpu_backend *b, int k, void **args) {
   switch (k) {
@@ -5945,7 +6027,7 @@ static void pf_note(gpu_backend *b, int k, void **args) {
     case K_GEMV_Q8_X64R2:
     case K_GEMV_Q8_X128:
     case K_GEMV_Q8: {
-      const unsigned long rows = *(u32 *)args[4], nb = *(u32 *)args[5];
+      const uint64_t rows = *(u32 *)args[4], nb = *(u32 *)args[5];
       pf_add(b, *(void **)args[1], rows * nb * 2u, NULL);
       const int is_gx = (k == K_GEMV_Q8_X || k == K_GEMV_Q8_X64R2 || k == K_GEMV_Q8_X128);
       pf_add(b, *(void **)args[0], rows * nb * 32u, is_gx ? *(void **)args[0] : NULL);
@@ -5953,7 +6035,7 @@ static void pf_note(gpu_backend *b, int k, void **args) {
     }
     case K_Q4_SHEXP_DOWN:
     case K_Q4_SHEXP_DOWN_X: { /* vg (rows f32) + rows x (sff/32) Q8_0 */
-      const unsigned long rows = *(u32 *)args[6], nb = *(u32 *)args[7] >> 5;
+      const uint64_t rows = *(u32 *)args[6], nb = *(u32 *)args[7] >> 5;
       pf_add(b, *(void **)args[4], rows * 4u, NULL);
       pf_add(b, *(void **)args[2], rows * nb * 2u, NULL);
       pf_add(b, *(void **)args[1], rows * nb * 32u, *(void **)args[1]);
@@ -5961,21 +6043,21 @@ static void pf_note(gpu_backend *b, int k, void **args) {
     }
     case K_HC_POST:
     case K_HC_POST_X: { /* 4 n rows of 8 blocks */
-      const unsigned long n = *(u32 *)args[8];
+      const uint64_t n = *(u32 *)args[8];
       pf_add(b, *(void **)args[3], 4u * n * 8u * 2u, NULL);
       pf_add(b, *(void **)args[2], 4u * n * 8u * 32u, k == K_HC_POST_X ? *(void **)args[2] : NULL);
       break;
     }
     case K_HC_NORM_DOWN:
     case K_HC_NORM_DOWN_X: {
-      const unsigned long rows = *(u32 *)args[12], nb = *(u32 *)args[13];
+      const uint64_t rows = *(u32 *)args[12], nb = *(u32 *)args[13];
       pf_add(b, *(void **)args[5], 4u * 2048u * 4u, NULL);
       pf_add(b, *(void **)args[10], rows * nb * 2u, NULL);
       pf_add(b, *(void **)args[9], rows * nb * 32u, *(void **)args[9]);
       break;
     }
-    case K_GEMV_F32: pf_add(b, *(void **)args[0], (unsigned long)*(u32 *)args[3] * *(u32 *)args[4] * 4u, NULL); break;
-    case K_Q4_ROUTER_ROUTE: pf_add(b, *(void **)args[0], (unsigned long)*(u32 *)args[3] * *(u32 *)args[4] * 4u, *(void **)args[0]); break;
+    case K_GEMV_F32: pf_add(b, *(void **)args[0], (uint64_t)*(u32 *)args[3] * *(u32 *)args[4] * 4u, NULL); break;
+    case K_Q4_ROUTER_ROUTE: pf_add(b, *(void **)args[0], (uint64_t)*(u32 *)args[3] * *(u32 *)args[4] * 4u, *(void **)args[0]); break;
     default: break;
   }
 }
@@ -9642,7 +9724,7 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
           pos_eff += skip;
           T_eff = ring;
         }
-        const int df_qkv_v2 = tail_df_sub_env("IE_DF_QKV_V2");
+        IE_RSI_ENV(df_qkv_v2, "IE_DF_QKV_V2", df_tail_default());
         IE_RSI_ENV(dfqkv_hp_on, "IE_DF_QKV_HP", 1);
         if (dfqkv_hp_on > 0 && df_f16 && !mk.rec && b->k[K_DF_QKV_V2_F16_HP] && dh == 128u && (xs & 1u) == 0u &&
             T_eff >= 1u && T_eff <= 16u &&
@@ -9822,9 +9904,7 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
           const u32 sw_g = (n + 1023u) / 1024u;
           launch_t(b, K_SALUKI_SWIGLU_V4, sw_g >= 253u && sw_g <= 256u ? 257u : sw_g, T, args);
         } else {
-          const char *sw_e = getenv("IE_SWIGLU_F4");
-          const int sw_f4 = (sw_e && *sw_e) ? atoi(sw_e)
-                            : ((b->k[K_GEMM_X8] || m->arch == ARCH_QWEN4) ? tail_df_sub_env("IE_SWIGLU_F4") : 0);
+          IE_RSI_ENV(sw_f4, "IE_SWIGLU_F4", (b->k[K_GEMM_X8] || m->arch == ARCH_QWEN4) ? df_tail_default() : 0);
           if (sw_f4 > 0 && !mk.rec && b->k[K_SWIGLU_F4] && n > 0u && (n & 31u) == 0u &&
               (((uintptr_t)A) & 15u) == 0u && (((uintptr_t)B) & 15u) == 0u && (as & 15u) == 0u &&
               (!Q || ((((uintptr_t)Q) & 3u) == 0u && (qs & 3u) == 0u))) {
@@ -10269,7 +10349,8 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
           const u32 tiles = (T + 7u) / 8u;
           const u32 cap = (u32)(g->bufs[o->c].size / ((size_t)T * 32u * 132u * sizeof(float)));
           u32 ns = (T <= 8u) ? 8u : (keys <= 2048u ? 40u : keys < 16384u ? 64u : 80u) / tiles;
-          if (T <= 8u) { const char *nse = getenv("IE_MUSE_ATTN_NS"); if (nse && atoi(nse) > 0) ns = (u32)atoi(nse); }
+          IE_RSI_ENV(muse_ns, "IE_MUSE_ATTN_NS", 8);
+          if (T <= 8u && muse_ns > 0) ns = (u32)muse_ns;
           if (ns > cap) ns = cap;
           if (ns > (keys + 15u) / 16u) ns = (keys + 15u) / 16u;
           const int m_gt = o->gt >= 0 && !b->kvrot;
@@ -15133,8 +15214,9 @@ static int hc_combine_ok_half(const gpu_backend *b, const graph *g, u32 j, u32 i
 }
 
 static int hc_rn_can_half(const gpu_backend *b, const graph *g, u32 i, u32 i1, int rn_buf) {
-  if (hc_is_kept_buf(g, rn_buf)) return 0;
-  for (u32 j = i + 2u; j < g->n_ops; j++) {
+  if (!b->hc_refs || hc_is_kept_buf(g, rn_buf) || (u32)rn_buf >= g->n_bufs) return 0;
+  const u32 last = b->hc_refs[rn_buf].last;
+  for (u32 j = i + 2u; j <= last; j++) {
     const op *q = &g->ops[j];
     if (q->b == rn_buf || q->c == rn_buf || q->res == rn_buf || q->gt == rn_buf ||
         q->qo == rn_buf || q->nout == rn_buf || q->nq == rn_buf)
@@ -15147,32 +15229,13 @@ static int hc_rn_can_half(const gpu_backend *b, const graph *g, u32 i, u32 i1, i
 }
 
 static int hc_mix_dead_b(const gpu_backend *b, const graph *g, u32 om_idx, const op *om) {
-  if (!deadb_on() || om->qo < 0 || om->boff != 0u || hc_is_kept_buf(g, om->b)) return 0;
-  static int dead_qsa = -1;
-  { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; dead_qsa = -1; } }
-  if (dead_qsa < 0) { const char *e = getenv("IE_HC_DEAD_QSA"); dead_qsa = (e && *e) ? atoi(e) : 1; }
-  const int bid = om->b;
-  for (u32 j = om_idx + 1u; j < g->n_ops; j++) {
-    const op *q = &g->ops[j];
-    if (dead_qsa > 0 && b && !b->dsa_on && q->kind == OP_QSA_INDEX) continue;
-    if (q->a == bid || q->b == bid || q->c == bid || q->res == bid || q->gt == bid ||
-        q->qo == bid || q->nout == bid || q->nq == bid)
-      return 0;
-  }
-  return 1;
+  if (!b->hc_refs || !deadb_on() || om->qo < 0 || om->boff != 0u || hc_is_kept_buf(g, om->b) || (u32)om->b >= g->n_bufs) return 0;
+  IE_RSI_ENV(dead_qsa, "IE_HC_DEAD_QSA", 1);
+  return (dead_qsa > 0 && !b->dsa_on ? b->hc_refs[om->b].last_no_qsa : b->hc_refs[om->b].last) <= om_idx;
 }
 
-
-/* === r3_tail easy_wins_pack1 hip === */
-static int hc_buf_dead_after(const graph *g, u32 after_idx, int bid) {
-  if (bid < 0 || hc_is_kept_buf(g, bid)) return 0;
-  for (u32 j = after_idx + 1u; j < g->n_ops; j++) {
-    const op *q = &g->ops[j];
-    if (q->a == bid || q->b == bid || q->c == bid || q->res == bid || q->gt == bid ||
-        q->qo == bid || q->nout == bid || q->nq == bid)
-      return 0;
-  }
-  return 1;
+static int hc_buf_dead_after(const gpu_backend *b, u32 after_idx, int bid) {
+  return b->hc_refs && (u32)bid < b->g->n_bufs && !hc_is_kept_buf(b->g, bid) && b->hc_refs[bid].last <= after_idx;
 }
 
 /* Fuses [OP_GRMSNORM(key), OP_GRMSNORM(qry), OP_PLE_GATE, OP_GRMSNORM(gated)] in qwen4_ple_block. */
@@ -15193,7 +15256,7 @@ static u32 qwen4_ple_fuse(gpu_backend *b, u32 i, u32 i1, u32 T) {
   if (o2->a != o0->b || o2->c != o1->b || o3->a != o2->b) return 0;
   const int ins[3] = {o0->a, o1->a, o2->gt}, outs[2] = {o2->b, o3->b};
   if (!hc_disjoint(g, ins, 3, outs, 2)) return 0;
-  if (!hc_buf_dead_after(g, i + 3u, o0->b) || !hc_buf_dead_after(g, i + 3u, o1->b)) return 0;
+  if (!hc_buf_dead_after(b, i + 3u, o0->b) || !hc_buf_dead_after(b, i + 3u, o1->b)) return 0;
   void *KEY = b->arena + g->bufs[o0->a].off, *QRY = b->arena + g->bufs[o1->a].off;
   void *VAL = b->arena + g->bufs[o2->gt].off;
   void *GATED = b->arena + g->bufs[o2->b].off, *NORMED = b->arena + g->bufs[o3->b].off;
@@ -15234,7 +15297,7 @@ static u32 qwen4_moe_hc_fuse(gpu_backend *b, u32 i, u32 i1, u32 T) {
   if (oc->c != om->b || on->a != oc->b || on->qo < 0) return 0;
   if (oc->n != 2048u || oc->nh != 4u || on->n != 2048u || on->nh != 4u) return 0;
   if (oc->aoff || oc->boff || oc->coff || on->aoff || on->boff) return 0;
-  if (!hc_buf_dead_after(g, i + 1u, om->b)) return 0;
+  if (!hc_buf_dead_after(b, i + 1u, om->b)) return 0;
 
   /* Require BF16 H2H input and output (both in_h and out_h), plus can_rn lookahead at oc (i+1) */
   if (b->hc_rn_half_buf < 0 || oc->a != b->hc_rn_half_buf || b->hc_rn_half_mode != 2) return 0;
@@ -15596,7 +15659,7 @@ static u32 qwen4_hc_fuse(gpu_backend *b, u32 i, u32 i1, u32 T) {
               if (tap_fuse_hcf > 0 && i + 7u <= i1) {
                 const op *oc = &g->ops[i + 6u];
                 if (oc->kind == OP_COPY && oc->a == oum->b && oc->aoff == 0u && oc->n == un && oc->b >= 0 &&
-                    oc->b != oum->b && hc_buf_dead_after(g, i + 6u, oum->b)) {
+                    oc->b != oum->b && hc_buf_dead_after(b, i + 6u, oum->b)) {
                   const int tap_in[6] = {os_op->a, os_op->b, os_op->qo, oum->a, oum->qo, o->b};
                   const int tap_out[1] = {oc->b};
                   void *tap_dst = HP(oc->b, oc->boff);
@@ -15696,7 +15759,7 @@ static u32 qwen4_hc_fuse(gpu_backend *b, u32 i, u32 i1, u32 T) {
     if (tap_fuse_on > 0 && i + 4u <= i1) {
       const op *oc = &g->ops[i + 3u];
       if (oc->kind == OP_COPY && oc->a == om->b && oc->aoff == 0u && oc->n == n && oc->b >= 0 &&
-          oc->b != om->b && hc_buf_dead_after(g, i + 3u, om->b)) {
+          oc->b != om->b && hc_buf_dead_after(b, i + 3u, om->b)) {
         const int tap_in[6] = {o->a, o->b, o->qo, om->a, om->qo, b->hc_rn_buf};
         const int tap_out[1] = {oc->b};
         void *tap_dst = HP(oc->b, oc->boff);
@@ -15756,8 +15819,7 @@ static u32 qwen4_hc_fuse(gpu_backend *b, u32 i, u32 i1, u32 T) {
         }
       }
       const int hc_silu_opt = tail_p2_env("IE_HC_SILU_OPT", 1);
-      const char *e_upv3 = getenv("IE_HC_UPMIX_V3");
-      const int hc_up_v3 = (e_upv3 && *e_upv3) ? atoi(e_upv3) : 5;
+      IE_RSI_ENV(hc_up_v3, "IE_HC_UPMIX_V3", 5);
       const int can_v3_base = (b->hc_xn_buf == om->a && b->hc_rn_buf >= 0 && b->hc_rn_buf == b->hc_rn_half_buf &&
                                b->hc_rn_half_mode == 2 && (n & 63u) == 0u && (xns & 15u) == 0u && (((uintptr_t)XN) & 15u) == 0u &&
                                (g->bufs[b->hc_rn_buf].stride & 7u) == 0u && (((uintptr_t)HP(b->hc_rn_buf, 0)) & 3u) == 0u &&
@@ -15769,11 +15831,11 @@ static u32 qwen4_hc_fuse(gpu_backend *b, u32 i, u32 i1, u32 T) {
                                (!MQ || ((((uintptr_t)MQ) & 3u) == 0u && (mqs & 3u) == 0u)) &&
                                (((uintptr_t)MX) & 15u) == 0u && (mxs & 15u) == 0u);
       const int use_v3f = (hc_up_v3 == 2 && can_v3_base && b->k[K_HC_UPMIX_RN_BF16_V3F] &&
-                           hc_buf_dead_after_p2(g, i, o->b));
+                           hc_buf_dead_after(b, i, o->b));
       if (!use_v3f) {
         if (hc_silu_opt > 0 && ln == 256u && b->k[K_HC_SILU_V2] && (las & 15u) == 0u && (lqs & 7u) == 0u &&
             (((uintptr_t)LO) & 15u) == 0u && (((uintptr_t)SQ) & 7u) == 0u) {
-          void *SB2 = hc_buf_dead_after_p2(g, i, o->b) ? NULL : SB;
+          void *SB2 = hc_buf_dead_after(b, i, o->b) ? NULL : SB;
           if (!SB2 || ((lbs & 15u) == 0u && (((uintptr_t)SB2) & 15u) == 0u)) {
             u32 tpw = T <= 40u ? 1u : (T <= 128u ? 2u : 8u);
             void *sa2[] = {&LO, &SB2, &SQ, &ssc, &las, &lbs, &lqs, &TT, &tpw};
@@ -16428,16 +16490,16 @@ static void pf_step(gpu_backend *b) {
     return;
   }
   if (b->pf_state != 2) return;
-  static unsigned long win = 0;
+  static uint64_t win = 0;
   static unsigned wg = 0;
   { static uint64_t _ie_ep = 0; if (_ie_ep != ie_env_epoch) { _ie_ep = ie_env_epoch; win = 0; wg = 0; } }
   if (!win) {
     const char *e = getenv("IE_PF_MB"), *w = getenv("IE_PF_WG");
-    win = (unsigned long)(e && atoi(e) > 0 ? atoi(e) : 24) << 20;
+    win = (uint64_t)(e && atoi(e) > 0 ? atoi(e) : 24) << 20;
     wg = w && atoi(w) > 0 ? (unsigned)atoi(w) : 24u;
   }
-  unsigned long *cur = b->pf_cur, *ctl = b->pf_cur + 8;
-  const unsigned long *sp = b->pf_tab, *so = sp + b->pf_ns, *sk = so + b->pf_ns + 1u;
+  uint64_t *cur = b->pf_cur, *ctl = b->pf_cur + 8;
+  const uint64_t *sp = b->pf_tab, *so = sp + b->pf_ns, *sk = so + b->pf_ns + 1u;
   u32 ns = b->pf_ns, lastk = b->pf_lastk;
   void *args[] = {&sp, &so, &sk, &ns, &lastk, &cur, &ctl, &win};
   hip_launch_raw(b, K_PF_RUN, wg, 1, 1, 256, 1, 1, 0, b->pf_stream, args);
@@ -16451,7 +16513,7 @@ static void pf_finish(gpu_backend *b) {
     b->pf_state = -1;
     return;
   }
-  unsigned long *t = malloc(sizeof(unsigned long) * (3u * ns + 1u)), off = 0;
+  uint64_t *t = malloc(sizeof(uint64_t) * (3u * ns + 1u)), off = 0;
   if (!t) ie_die("out of memory");
   for (u32 j = 0; j < ns; j++) {
     t[j] = b->pf_rec[3u * j], t[ns + j] = off, t[2u * ns + 1u + j] = b->pf_rec[3u * j + 2u];
@@ -16459,26 +16521,14 @@ static void pf_finish(gpu_backend *b) {
     if (b->pf_rec[3u * j + 2u]) b->pf_lastk = j;
   }
   t[2u * ns] = off;
-  HIP(H.Malloc(&b->pf_tab, sizeof(unsigned long) * (3u * ns + 1u)));
-  HIP(H.Memcpy(b->pf_tab, t, sizeof(unsigned long) * (3u * ns + 1u), 1 /* hipMemcpyHostToDevice */));
+  HIP(H.Malloc(&b->pf_tab, sizeof(uint64_t) * (3u * ns + 1u)));
+  HIP(H.Memcpy(b->pf_tab, t, sizeof(uint64_t) * (3u * ns + 1u), 1 /* hipMemcpyHostToDevice */));
   free(t);
   HIP(H.StreamCreateWithFlags(&b->pf_stream, 1u /* hipStreamNonBlocking */));
   b->pf_bytes = off, b->pf_state = 2;
   fprintf(stderr, "gpu: decode weight prefetch: %u segments, %.0f MB per step\n", ns, off / 1e6);
 }
 
-
-/* === r3_tail easy_wins_pack2 hip === */
-static int hc_buf_dead_after_p2(const graph *g, u32 after_idx, int bid) {
-  if (bid < 0 || hc_is_kept_buf(g, bid)) return 0;
-  for (u32 j = after_idx + 1u; j < g->n_ops; j++) {
-    const op *q = &g->ops[j];
-    if (q->a == bid || q->b == bid || q->c == bid || q->res == bid || q->gt == bid ||
-        q->qo == bid || q->nout == bid || q->nq == bid)
-      return 0;
-  }
-  return 1;
-}
 
 /* L0 & L2 standalone OP_GRMSNORM -> r_inv[0..3] + Q8 (unlocks fast hc_upmix_rn_t8/t16/v2, -268 MB hc_xn!). */
 static u32 qwen4_grmsnorm_rn_fuse(gpu_backend *b, u32 i, u32 i1, u32 T) {
@@ -16506,7 +16556,7 @@ static u32 qwen4_grmsnorm_rn_fuse(gpu_backend *b, u32 i, u32 i1, u32 T) {
       !hc_disjoint(g, min_, 1, mout, om->qo >= 0 ? 2 : 1))
     return 0;
   /* Ensure on->b is NOT read anywhere outside om! */
-  if (!hc_buf_dead_after_p2(g, i + 4u, on->b)) return 0;
+  if (!hc_buf_dead_after(b, i + 4u, on->b)) return 0;
   void *A = b->arena + g->bufs[on->a].off, *NW = b->d[i].w0;
   void *XN = b->arena + g->bufs[on->b].off, *XQ = b->arena + g->bufs[on->qo].off;
   u32 as = g->bufs[on->a].stride, xs = g->bufs[on->b].stride, qs = g->bufs[on->qo].stride;
@@ -16669,7 +16719,7 @@ static u32 dflash_fuse_p2(gpu_backend *b, u32 i, u32 i1, u32 T, u32 pos) {
       !o->aoff && !o->boff && !o->coff && !on->aoff && !on->boff) {
     const int in[2] = {o->a, o->c}, out[2] = {o->b, on->b};
     if (!hc_disjoint(g, in, 2, out, 2)) return 0;
-    const int dfc_v2 = tail_df_sub_env("IE_DF_CONV_V2");
+    IE_RSI_ENV(dfc_v2, "IE_DF_CONV_V2", df_tail_default());
     void *A = DFP(o->a, 0), *B = (dfc_v2 > 0 && o->dead_b && deadb_on()) ? NULL : DFP(o->b, 0);
     void *OQ = DFP(on->b, 0), *C = DFP(o->c, 0), *w0 = b->d[i].w0;
     u32 n = o->n, gs = d->group, as = g->bufs[o->a].stride / 4u, bs = g->bufs[o->b].stride / 4u;
@@ -16714,7 +16764,7 @@ static u32 dflash_fuse_p2(gpu_backend *b, u32 i, u32 i1, u32 T, u32 pos) {
     u32 ds = g->bufs[o->c].stride / 4u, rs = g->bufs[o->res].stride / 4u;
     u32 xs = g->bufs[on->b].stride / 4u, qstr = g->bufs[on->qo].stride;
     float eps = b->m->eps;
-    const int dfr_v2 = tail_df_sub_env("IE_DF_CONVRN_V2");
+    IE_RSI_ENV(dfr_v2, "IE_DF_CONVRN_V2", df_tail_default());
     if (b->df_batch_run) {
       if (b->k[K_DF_CONV_RN_Q8_BR] && gs >= 8u && (gs & (gs - 1u)) == 0u &&
           (as & 3u) == 0u && (hs & 3u) == 0u && (rs & 3u) == 0u &&
@@ -16778,17 +16828,27 @@ static void run_ops(gpu_backend *b, uint32_t i0, uint32_t i1, const u32 *toks, u
   if (T > g->T) ie_die("%u tokens in one run; the graph has room for %u", T, g->T);
   if (i0 == 0 && b->m->n_ple && g->ple_emb >= 0 && toks) {
     const u32 st_b = g->bufs[g->ple_emb].stride;
+    /* Gather into the idle slot while the previous chunk is on the GPU.
+     * Reuse requires only its H2D event, not completion of the model. */
+    const u32 ps = b->ple_next & 1u;
+    float *rows = b->ple_host;
+    if (b->ple_copied[ps]) {
+      if (b->ple_next >= 2u) HIP(H.EventSynchronize(b->ple_copied[ps]));
+      rows += (size_t)ps * g->T * (st_b / 4u);
+      ++b->ple_next;
+    }
     if (b->tr_on) {
       b->ple_toks[pos] = toks[0];
       memcpy(b->tr_toks, toks, (size_t)T * 4u);
-      model_ple_gather_tree(b->m, b->ple_toks, toks, b->tr_tab, pos, T, b->ple_host, st_b / 4u);
+      model_ple_gather_tree(b->m, b->ple_toks, toks, b->tr_tab, pos, T, rows, st_b / 4u);
     } else {
       const u32 ple_img = b->m->ple_img ? b->m->ple_img : b->m->ple_eos;
       for (u32 t = 0; t < T; t++)
         b->ple_toks[pos + t] = (b->base.ext_rows && b->base.ext_rows[t]) ? ple_img : toks[t];
-      model_ple_gather(b->m, b->ple_toks, pos, T, b->ple_host, st_b / 4u);
+      model_ple_gather(b->m, b->ple_toks, pos, T, rows, st_b / 4u);
     }
-    HIP(H.MemcpyAsync(b->arena + g->bufs[g->ple_emb].off, b->ple_host, (size_t)T * st_b, hipMemcpyHostToDevice, cur_stream));
+    HIP(H.MemcpyAsync(b->arena + g->bufs[g->ple_emb].off, rows, (size_t)T * st_b, hipMemcpyHostToDevice, cur_stream));
+    if (b->ple_copied[ps]) HIP(H.EventRecord(b->ple_copied[ps], cur_stream));
   }
   u32 kv_need = kv_base + T;
   if (b->tr_on && pos + (u32)b->tr_tab[IE_TR_KEND] > kv_need) kv_need = pos + (u32)b->tr_tab[IE_TR_KEND];
@@ -16863,7 +16923,7 @@ static void run_ops(gpu_backend *b, uint32_t i0, uint32_t i1, const u32 *toks, u
       const mat *tm = oe->w ? oe->w : &b->m->tok;
       if (tm->kind == MAT_Q8 && tm->nb > 0u && oh->kind == OP_HC_INIT && oh->a == oe->a && !oe->aoff &&
           !oh->aoff && !oh->boff && oh->n == tm->nb * 32u && oh->nh > 0u && oh->b != oe->a &&
-          hc_buf_dead_after_p2(g, i + 1u, oe->a)) {
+          hc_buf_dead_after(b, i + 1u, oe->a)) {
         if (T > b->ink_toks_cap) {
           if (b->ink_toks_dev) H.Free(b->ink_toks_dev);
           HIP(H.Malloc((void **)&b->ink_toks_dev, (size_t)T * 4u));
@@ -21182,6 +21242,23 @@ static void gpu_close(backend *bk) {
     if (b->ink_pev[p]) H.EventDestroy(b->ink_pev[p]);
   }
   if (b->ink_gstream && H.StreamDestroy) H.StreamDestroy(b->ink_gstream);
+  if (b->pf_stream && H.StreamDestroy) H.StreamDestroy(b->pf_stream);
+  if (b->pf_cur) H.Free(b->pf_cur);
+  if (b->pf_tab) H.Free(b->pf_tab);
+  free(b->pf_rec);
+  if (b->hs_on) {
+    for (u32 i = 0; i < b->hs_ns; i++) {
+      H.EventDestroy(b->hs_free[i]);
+      H.Free(b->hs_slot[i]);
+    }
+    for (u32 i = 0; i < b->hs_n; i++) H.EventDestroy(b->hs_done[i]);
+    free(b->hs_done), free(b->hs_op), free(b->hs_last), free(b->hs_a), free(b->hs_a0);
+    if (H.StreamDestroy) {
+      H.StreamDestroy(b->hs_cs);
+      if (cur_stream) H.StreamDestroy(cur_stream);
+    }
+    cur_stream = NULL;
+  }
   if (b->ink_sp_dev) H.Free(b->ink_sp_dev);
   if (b->ink_sp_pin) H.HostFree(b->ink_sp_pin);
   for (u32 k = 0; k < 64u; k++) if (b->ink_sp_ev[k]) H.EventDestroy(b->ink_sp_ev[k]);
@@ -21192,6 +21269,16 @@ static void gpu_close(backend *bk) {
   if (b->ink_ctx_host) H.HostFree(b->ink_ctx_host);
   if (b->ink_toks_dev) H.Free(b->ink_toks_dev);
   if (b->ink_lc_count) H.Free(b->ink_lc_count);
+  if (b->ms_offs) H.Free(b->ms_offs);
+  if (b->ms_list) H.Free(b->ms_list);
+  if (b->moe_cnt) H.Free(b->moe_cnt);
+  if (b->xt8_sk_part) H.Free(b->xt8_sk_part);
+  if (b->rq) H.Free(b->rq);
+  if (b->xh) H.Free(b->xh);
+  if (b->cq_qk) {
+    H.Free(b->cq_qk), H.Free(b->cq_v), H.Free(b->cq_bg), H.Free(b->cq_u);
+    H.Free(b->cq_w), H.Free(b->cq_m), H.Free(b->cq_g);
+  }
   if (b->ms_packs) H.Free(b->ms_packs);
   if (b->ms_npacks) H.Free(b->ms_npacks);
   if (b->ms_wl) H.Free(b->ms_wl);
@@ -21219,6 +21306,7 @@ static void gpu_close(backend *bk) {
   }
   free(b->ink_q8p_op), b->ink_q8p_op = NULL;
   free(b->bns_dead), b->bns_dead = NULL;
+  free(b->hc_refs);
   for (u32 k = 0u; k < 64u; k++)
     if (b->kv_h2d_ev[k]) H.EventDestroy(b->kv_h2d_ev[k]), b->kv_h2d_ev[k] = NULL;
   if (b->dc_stage_dev) H.Free(b->dc_stage_dev), b->dc_stage_dev = NULL, b->dc_stage_bytes = 0u;
@@ -21226,11 +21314,9 @@ static void gpu_close(backend *bk) {
   for (uint32_t i = 0; i < n_shost; i++) H.HostFree(shost[i]);
   n_shost = 0, shost_bytes = 0;
   if (b->dsa_wqk) {
+    /* upload() put wqk, both norms and inv_freq in b->us, already freed above. */
     const u32 nk = b->m->n_kvl ? b->m->n_kvl : 1u;
     for (u32 i = 0; i < nk; i++) {
-      if (b->dsa_wqk && b->dsa_wqk[i]) H.Free(b->dsa_wqk[i]);
-      if (b->dsa_qnorm && b->dsa_qnorm[i]) H.Free(b->dsa_qnorm[i]);
-      if (b->dsa_knorm && b->dsa_knorm[i]) H.Free(b->dsa_knorm[i]);
       if (b->dsa_kraw && b->dsa_kraw[i]) H.Free(b->dsa_kraw[i]);
       if (b->dsa_kpool && b->dsa_kpool[i]) H.Free(b->dsa_kpool[i]);
       if (b->dsa_kpool_q && b->dsa_kpool_q[i]) H.Free(b->dsa_kpool_q[i]);
@@ -21238,7 +21324,7 @@ static void gpu_close(backend *bk) {
     }
     free(b->dsa_wqk), free(b->dsa_qnorm), free(b->dsa_knorm), free(b->dsa_kraw), free(b->dsa_kpool);
     free(b->dsa_kpool_q), free(b->dsa_kpool_s);
-    H.Free(b->dsa_inv_freq), H.Free(b->dsa_qraw), H.Free(b->dsa_qrot), H.Free(b->dsa_scores);
+    H.Free(b->dsa_qraw), H.Free(b->dsa_qrot), H.Free(b->dsa_scores);
     H.Free(b->dsa_qrot_q), H.Free(b->dsa_qrot_s), H.Free(b->dsa_scores_u16);
     H.Free(b->dsa_hist1), H.Free(b->dsa_meta), H.Free(b->dsa_sel);
     H.Free(b->dsa_cand_u), H.Free(b->dsa_cand_u16), H.Free(b->dsa_cand_b), H.Free(b->dsa_topk_cnt);
@@ -21246,7 +21332,11 @@ static void gpu_close(backend *bk) {
     H.Free(b->dsa_ublk), H.Free(b->dsa_umask), H.Free(b->dsa_ucnt), H.Free(b->dsa_pf_ublk), H.Free(b->dsa_pf_umask), H.Free(b->dsa_pf_ucnt), H.Free(b->dsa_pf4_ublk), H.Free(b->dsa_pf4_umask), H.Free(b->dsa_pf4_ucnt);
   }
   H.Free(b->arena), H.Free(b->kc), H.Free(b->vc), H.Free(b->ring), H.Free(b->sc_ring), H.Free(b->sc_hist), H.Free(b->ple_ring), H.Free(b->st), H.Free(b->rec_buf[0]), H.Free(b->rec_buf[1]);
-  free(b->ple_toks), free(b->ple_host);
+  free(b->ple_toks);
+  if (b->ple_copied[0]) {
+    H.EventDestroy(b->ple_copied[0]), H.EventDestroy(b->ple_copied[1]);
+    H.HostFree(b->ple_host);
+  } else free(b->ple_host);
   if (b->ds.ready) {
     if (b->ds.kv_grow) {
       for (u32 a = 0; a < 16u; a++) {
@@ -21324,6 +21414,8 @@ static void gpu_close(backend *bk) {
   H.Free(b->am_part), H.Free(b->am_count), H.Free(b->at_count), H.Free(b->at_gcount), H.Free(b->at_part), H.Free(b->tk_buf), H.Free(b->gm_count), H.Free(b->ink_moe_rcount), H.Free(b->ink_qhead_cnt), H.Free(b->ink_sconv_rcnt), H.Free(b->ms_packs1), H.Free(b->ms_npacks1), H.Free(b->ms_packsM), H.Free(b->ms_npacksM);
   H.Free(b->tr_dev), H.Free(b->tr_rope), H.Free(b->cl_dev), H.Free(b->cl_scr);
   if (b->df_invf) H.Free(b->df_invf), b->df_invf = NULL;
+  if (b->dfk) H.Free(b->dfk);
+  if (b->dfv) H.Free(b->dfv);
   if (b->dfk_br) H.Free(b->dfk_br), b->dfk_br = NULL;
   if (b->dfv_br) H.Free(b->dfv_br), b->dfv_br = NULL;
   H.Free(b->rope_cust_cos), H.Free(b->rope_cust_sin);
@@ -21344,12 +21436,19 @@ static void gpu_close(backend *bk) {
   if (b->snap_cs && H.StreamDestroy) H.StreamDestroy(b->snap_cs);
   free(b->cl_host);
   if (fl_ev) H.EventDestroy(fl_ev), fl_ev = NULL;
+  H.EventDestroy(b->e0), H.EventDestroy(b->e1);
   fl_every = -2, fl_cnt = 0;
   if (b->prof) {
     for (uint32_t i = 0; i < b->g->n_ops; i++) H.EventDestroy(b->pev[i]);
     free(b->pev), free(b->pms);
   }
   route_stats_finish(b);
+  if (b->mod) H.ModuleUnload(b->mod);
+  if (!device_n) {
+    free(device_alloc);
+    device_alloc = NULL;
+    device_cap = 0;
+  }
   free(b->hk), free(b->hv), free(b->d), free(b);
 }
 
@@ -21430,12 +21529,20 @@ static vis_vmm_rec vis_vmm[32];
 int gpu_vis_ready(void) { return H.lib != NULL; }
 void *gpu_vis_alloc(size_t bytes) {
   const size_t req = bytes ? bytes : 16u;
-  /* Zero-VRAM fast path: borrow idle Inkling-2 LLM prefill arena (140-273 MiB) when
-   * vision runs serialized before gen_run() -> 0.00 MiB extra VRAM even at peak! */
+  /* Vision runs serially before gen_run. Reuse the idle prefill arena first. */
   if (vis_borrow_base && !vis_borrow_used && req <= vis_borrow_size) {
     HIP(H.DeviceSynchronize());
     vis_borrow_used = 1;
     return vis_borrow_base;
+  }
+  /* Guarded image requests have to fit even at peak. Keep any temporary
+   * allocation in the same ledger as the language model and its KV. */
+  if (guard_vram) {
+    uint64_t local, budget;
+    void *p = NULL;
+    if (!gpu_vram_info(&local, &budget, NULL) || !vram_fits(local, budget, gpu_device_bytes(), req) ||
+        H.Malloc(&p, req) != 0) return NULL;
+    return p;
   }
   /* Standalone / fallback path: map fixed 4 MiB VMM chunks so repeated mixed resolutions
    * share one single fixed-size pool bucket instead of caching per-resolution slabs. */
@@ -21489,6 +21596,10 @@ void *gpu_vis_alloc(size_t bytes) {
 void *gpu_vis_alloc_persist(size_t bytes) {
   const size_t req = bytes ? bytes : 16u;
   void *p = NULL;
+  if (guard_vram) {
+    uint64_t local, budget;
+    if (!gpu_vram_info(&local, &budget, NULL) || !vram_fits(local, budget, gpu_device_bytes(), req)) return NULL;
+  }
   if (!H.lib || !H.Malloc || H.Malloc(&p, req) != 0) return NULL;
   vram_trace("visres", req);
   return p;

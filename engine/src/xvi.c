@@ -40,7 +40,7 @@
 typedef struct {
   int model;                 /* 0 qwen, 1 muse, -1 unset */
   int port;
-  int ctx;
+  int ctx, explicit_ctx;
   int chunk;                 /* 0 = model default */
   int draft;                 /* -1 auto/on, 0 off, 1 forced on */
   int noweb;
@@ -49,7 +49,7 @@ typedef struct {
   int action;                /* 0 start, 1 status, 2 stop, 3 help, 4 version, 5 fetch */
   int dry_run;
   int allow_vram_paging;
-  wchar_t *extra[128];
+  const wchar_t *extra[128];
   int nextra;
 } options;
 
@@ -61,7 +61,7 @@ typedef struct {
   int chunk;
   int draft;
   int kv; /* 0: Q8, 1: Q4 */
-  int valid;
+  int valid, resident;
 } server_state;
 
 static options g_opt;
@@ -209,11 +209,11 @@ static void print_usage(void) {
   puts("  --qwen, --muse       Select the model. If neither is given, asks interactively.");
   puts("  --nowebui            Do not open the browser automatically (server UI still available).");
   puts("  --show-console       Keep the server console window visible (default: hidden; logs in logs/).");
-  puts("  --no-draft           Disable DFlash (Muse auto-selects it using available VRAM).");
-  puts("  --allow-vram-paging  Bypass Muse launch admission; Windows may page GPU allocations.");
+  puts("  --no-draft           Disable DFlash (auto-selected to fit VRAM by default).");
+  puts("  --allow-vram-paging  Use legacy context and host staging without residency checks.");
   puts("  --port N             Local server port (default 8090).");
-  puts("  --ctx N              Context length (default 270336: full 256K + verification room).");
-  puts("  --chunk N            Prefill chunk (default 1024 for Qwen4, 512 for Muse).");
+  puts("  --ctx N              Exact context. Default fits a full GPU cache up to 270336.");
+  puts("  --chunk N            Exact prefill chunk (auto: Qwen4 1024/512, Muse 512).");
   puts("  --restart            Restart the managed server even if it is already running.");
   puts("  --status             Print the active server on this port.");
   puts("  --stop               Stop the managed server on this port.");
@@ -223,7 +223,7 @@ static void print_usage(void) {
   puts("  --version            Show version.");
   puts("");
   puts("Unrecognized arguments beginning with -- are passed through to ie-serve.exe.");
-  puts("Qwen4 uses Q8 KV and Muse Glimmer 1.5 uses Q4 KV (IE_KV_Q8=1 forces Q8); 270,336-token context by default; auto-loads the matching mmproj.");
+  puts("Qwen4 uses Q8 KV and Muse Glimmer 1.5 uses Q4 KV (IE_KV_Q8=1 forces Q8); auto-loads the matching mmproj.");
   puts("Qwen4 launcher defaults: reasoning cap 16,384 tokens and loop penalty 1.05");
   puts("(override with --reasoning-budget N and --dry-multiplier M).");
   puts("Vision and tool calling work on both models. Logs: logs\\xvi-<port>.log");
@@ -307,8 +307,27 @@ static int http_get(int port, const char *path, char *body, size_t bodycap, int 
   return 1;
 }
 
+static int print_residency(int port) {
+  char body[2048];
+  int code;
+  if (!http_get(port, "/stats", body, sizeof body, &code) || code != 200) return 1;
+  const char *p = strstr(body, "\"vram\":{");
+  if (!p) return 1;
+  if (strstr(p, "\"guard\":false")) {
+    puts("VRAM guard off");
+    return 1;
+  }
+  const char *lo = strstr(p, "\"local_bytes\":"), *bu = strstr(p, "\"budget_bytes\":");
+  if (lo && bu) printf("VRAM  %.2f GiB local  |  %.2f GiB budget  |  guard on\n",
+                       strtoull(lo + strlen("\"local_bytes\":"), NULL, 10) / 1073741824.0,
+                       strtoull(bu + strlen("\"budget_bytes\":"), NULL, 10) / 1073741824.0);
+  if (!strstr(p, "\"fits\":false")) return 1;
+  fputs("xvi: VRAM pressure. Free GPU memory and retry. Use --restart if still blocked.\n", stderr);
+  return 0;
+}
+
 static int fetch_models(int port, char *body, size_t cap, DWORD timeout_ms) {
-  DWORD t0 = GetTickCount64();
+  ULONGLONG t0 = GetTickCount64();
   for (;;) {
     int st = 0;
     if (http_get(port, "/v1/models", body, cap, &st) && st == 200) return 1;
@@ -378,6 +397,7 @@ static int read_state(int port, server_state *st) {
     else if (!strncmp(line, "chunk=", 6)) st->chunk = atoi(line + 6);
     else if (!strncmp(line, "draft=", 6)) st->draft = atoi(line + 6);
     else if (!strncmp(line, "kv=", 3)) st->kv = atoi(line + 3);
+    else if (!strncmp(line, "resident=", 9)) st->resident = atoi(line + 9);
     line = nl ? nl + 1 : NULL;
   }
   st->valid = st->pid != 0;
@@ -389,8 +409,8 @@ static void write_state(const server_state *st) {
   wchar_t path[MAX_PATHW];
   state_path(st->port, path, MAX_PATHW);
   char buf[512];
-  int n = snprintf(buf, sizeof buf, "pid=%lu\nmodel=%s\nport=%d\nctx=%d\nchunk=%d\ndraft=%d\nkv=%d\n",
-                   (unsigned long)st->pid, st->model == 0 ? "qwen" : "muse", st->port, st->ctx, st->chunk, st->draft, st->kv);
+  int n = snprintf(buf, sizeof buf, "pid=%lu\nmodel=%s\nport=%d\nctx=%d\nchunk=%d\ndraft=%d\nkv=%d\nresident=%d\n",
+                   (unsigned long)st->pid, st->model == 0 ? "qwen" : "muse", st->port, st->ctx, st->chunk, st->draft, st->kv, st->resident);
   HANDLE h = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
   if (h == INVALID_HANDLE_VALUE) return;
   DWORD wr = 0;
@@ -1213,7 +1233,8 @@ static void build_server_cmd(int model, wchar_t *weights, wchar_t *drafter, int 
     add_arg(cmd, L"--top-k"); add_arg(cmd, L"20");
     add_arg(cmd, L"--top-p"); add_arg(cmd, L"0.95");
     add_arg(cmd, L"--effort"); add_arg(cmd, L"medium");
-    add_arg(cmd, L"--reasoning-budget"); add_arg(cmd, L"16384");
+    _snwprintf(num, 32, L"%d", g_opt.ctx < 16384 ? g_opt.ctx : 16384);
+    add_arg(cmd, L"--reasoning-budget"); add_arg(cmd, num);
     add_arg(cmd, L"--dry-multiplier"); add_arg(cmd, L"1.05");
   } else {
     add_arg(cmd, L"--temp"); add_arg(cmd, L"1.0");
@@ -1263,17 +1284,31 @@ static void apply_model_env(int model, int use_draft, int have_mmproj) {
   if (have_mmproj) env_default(L"IE_IMAGE_MAX_TOKENS", L"4096");
   env_default(L"IE_TOK_SEG_CACHE", L"1");
   env_default(L"IE_STREAM_PACE", L"0");
-  env_default(L"IE_KV_GROW", L"1");
+  if (g_opt.allow_vram_paging) {
+    env_force(L"IE_RESIDENT_LUID", NULL);
+    env_default(L"IE_KV_GROW", L"1");
+  } else {
+    /* Allocate both complete device arrays once, including verification
+     * room. No new KV mappings, pinned history or layer offload later. */
+    env_force(L"IE_STREAM", L"1");
+    env_force(L"IE_KV_GROW", L"0");
+    env_force(L"IE_QWEN4_KV_HOST", L"0");
+    env_force(L"IE_EMBED_HOST", L"0");
+    env_force(L"IE_HOST_SET", NULL);
+    env_force(L"IE_HOST_LAYERS", L"0");
+    env_force(L"IE_SNAP_HOST", L"1");
+    env_force(L"IE_GDN_RECORDS", L"1");
+  }
   env_default(L"IE_KV_CHUNK_MB", L"2");
   env_default(L"IE_KV_PREMAP", L"1024");
   if (model == 0) {
-    env_default(L"IE_SLAB_MB", L"32");
+    env_default(L"IE_SLAB_MB", g_opt.allow_vram_paging ? L"32" : L"8");
     env_default(L"IE_DSA", L"1");
     /* Leave IE_DSA_TOPK unset by default: the backend uses the model native index top-k. */
     env_default(L"IE_DSA_SCORE_WG", L"128");
     env_default(L"IE_DSA_WG", L"192");
     env_default(L"IE_QWEN4_EMBED_BF16", L"1");
-    if (g_opt.ctx > 65536) {
+    if (g_opt.allow_vram_paging && g_opt.ctx > 65536) {
       env_default(L"IE_QWEN4_KV_HOST", L"10");
       env_default(L"IE_QWEN4_KV_SPARSE_FROM", L"2048");
     }
@@ -1282,7 +1317,11 @@ static void apply_model_env(int model, int use_draft, int have_mmproj) {
     env_default(L"IE_CACHE_TAIL", L"128");
     env_default(L"IE_PREFILL_PROGRESS", L"8192");
     if (use_draft) {
-      env_default(L"IE_DRAFT_VOCAB", L"65536");
+      /* Smaller proposal-only head leaves room for the target's full
+       * vocabulary and fixed KV. Verification still uses every target row.
+       * The single-token prefetch queue is redundant for batched verification. */
+      env_default(L"IE_DRAFT_VOCAB", g_opt.allow_vram_paging ? L"65536" : L"32768");
+      if (!g_opt.allow_vram_paging) env_default(L"IE_PF", L"0");
       env_default(L"IE_DFLASH_HEAD", L"q8");
       env_default(L"IE_TREE_B", L"7");
       env_default(L"IE_DFLASH_N", L"7");
@@ -1293,6 +1332,7 @@ static void apply_model_env(int model, int use_draft, int have_mmproj) {
   } else {
     if (is_file(g_saluki)) env_default(L"IE_SALUKI_KERNELS", g_saluki);
     env_default(L"IE_SLAB_MB", L"32");
+    env_default(L"IE_MUSE_ATTN_NS", L"8");
     env_default(L"IE_CACHE_CKPT", L"8");
     env_default(L"IE_CACHE_EVERY", L"16384");
     env_default(L"IE_CACHE_TAIL", L"96");
@@ -1310,9 +1350,67 @@ static void apply_model_env(int model, int use_draft, int have_mmproj) {
   }
 }
 
+/* Avoid unloading a usable model when its replacement cannot fit. Only
+ * credit the current server's observed local bytes. If stats are absent
+ * (an older build), at least reject requests larger than the whole card.
+ * A second, independent sample after shutdown determines the actual fit. */
+static int can_replace(int gpu_override, int draft) {
+  if (g_opt.allow_vram_paging) return 1;
+  uint64_t cap, used;
+  LUID luid;
+  if (gpu_override || !xvi_vram_sample(&cap, &used, &luid)) return 0;
+  uint64_t available = cap;
+  char body[2048];
+  int code;
+  if (http_get(g_opt.port, "/stats", body, sizeof body, &code) && code == 200) {
+    const char key[] = "\"local_bytes\":";
+    const char *p = strstr(body, key);
+    if (p) {
+      const uint64_t reclaim = strtoull(p + sizeof key - 1, NULL, 10);
+      available = cap - used + (reclaim < used ? reclaim : used);
+    }
+  }
+  return xvi_fit(available, g_opt.model, g_kv_q4, draft, g_opt.draft,
+                 g_opt.explicit_ctx ? g_opt.ctx : 0, DEFAULT_CTX, g_opt.chunk).ctx != 0;
+}
+
+static int choose_profile(int gpu_override, int *draft, int *chunk) {
+  if (g_opt.allow_vram_paging) {
+    fputs("xvi: VRAM guard disabled. Host staging and Windows paging are possible.\n", stderr);
+    return 1;
+  }
+  uint64_t cap, used;
+  LUID luid;
+  if (gpu_override || !xvi_vram_sample(&cap, &used, &luid)) {
+    fputs("xvi: cannot verify dedicated memory for a single automatically selected AMD GPU. "
+          "Check device overrides and Windows counters, or pass --allow-vram-paging.\n", stderr);
+    return 0;
+  }
+  const uint64_t available = cap - used;
+  const xvi_profile p = xvi_fit(available, g_opt.model, g_kv_q4, *draft, g_opt.draft,
+                                 g_opt.explicit_ctx ? g_opt.ctx : 0, DEFAULT_CTX, g_opt.chunk);
+  fprintf(stderr, "xvi: %.2f GiB dedicated VRAM free. ", available / 1073741824.0);
+  if (!p.ctx) {
+    const int floor = g_opt.explicit_ctx ? g_opt.ctx : 16384;
+    const uint64_t need = xvi_resident_need(g_opt.model, g_opt.draft > 0, g_kv_q4, floor, g_opt.chunk ? g_opt.chunk : 512);
+    fprintf(stderr, "Requested profile needs at least %.2f GiB including headroom. Free VRAM, "
+                    "omit --ctx/--draft to auto-fit, or pass --allow-vram-paging.\n", need / 1073741824.0);
+    return 0;
+  }
+  wchar_t id[24];
+  _snwprintf(id, 24, L"%08x%08x", (unsigned)luid.HighPart, (unsigned)luid.LowPart);
+  env_force(L"IE_RESIDENT_LUID", id);
+  g_opt.ctx = p.ctx;
+  *chunk = g_opt.chunk = p.chunk;
+  *draft = p.draft;
+  fprintf(stderr, "%s, %d tokens, chunk %d, %.2f GiB estimated including %llu MiB headroom.\n",
+          p.draft ? "DFlash" : "Direct", p.ctx, p.chunk, p.need / 1073741824.0, XVI_MARGIN / XVI_MIB);
+  return 1;
+}
+
 static int ask_model(void) {
   for (;;) {
-    printf("\nSelect model:\n  1) Qwen4 35B A3B  (256K Q8 KV, vision, tools)\n  2) Muse Glimmer 1.5 30B  (256K Q4 KV, vision, tools)\nChoice [1/2]: ");
+    printf("\nSelect model:\n  1) Qwen4 35B A3B  (auto Q8 KV, vision, tools)\n  2) Muse Glimmer 1.5 30B  (auto Q4 KV, vision, tools)\nChoice [1/2]: ");
     fflush(stdout);
     char line[64];
     if (!fgets(line, sizeof line, stdin)) { puts(""); return -1; }
@@ -1358,8 +1456,10 @@ static int parse_args(int argc, wchar_t **argv) {
     } else if (!wcsncmp(a, L"--port=", 7)) {
       if (!parse_int(a + 7, &g_opt.port) || g_opt.port < 1 || g_opt.port > 65535) { fprintf(stderr, "xvi: invalid --port\n"); return 0; }
     } else if (!wcscmp(a, L"--ctx") || !wcscmp(a, L"-Ctx")) {
+      g_opt.explicit_ctx = 1;
       if (i + 1 >= argc || !parse_int(argv[++i], &g_opt.ctx) || g_opt.ctx < 64) { fprintf(stderr, "xvi: invalid --ctx\n"); return 0; }
     } else if (!wcsncmp(a, L"--ctx=", 6)) {
+      g_opt.explicit_ctx = 1;
       if (!parse_int(a + 6, &g_opt.ctx) || g_opt.ctx < 64) { fprintf(stderr, "xvi: invalid --ctx\n"); return 0; }
     } else if (!wcscmp(a, L"--chunk") || !wcscmp(a, L"-Chunk")) {
       if (i + 1 >= argc || !parse_int(argv[++i], &g_opt.chunk) || g_opt.chunk < 1 || g_opt.chunk > 4096) { fprintf(stderr, "xvi: invalid --chunk\n"); return 0; }
@@ -1372,13 +1472,33 @@ static int parse_args(int argc, wchar_t **argv) {
     else if (!wcscmp(a, L"--help") || !wcscmp(a, L"-h") || !wcscmp(a, L"/?")) g_opt.action = 3;
     else if (!wcscmp(a, L"--version") || !wcscmp(a, L"-V")) g_opt.action = 4;
     else if (!wcscmp(a, L"--fetch") || !wcscmp(a, L"-fetch")) g_opt.action = 5;
-    else if (!wcscmp(a, L"--")) {
+    else if (!wcscmp(a, L"--reasoning-budget") || !wcscmp(a, L"--dry-multiplier")) {
+      if (i + 1 >= argc || argv[i + 1][0] == L'-' || g_opt.nextra > 126) {
+        fprintf(stderr, "xvi: %ls expects a value\n", a);
+        return 0;
+      }
+      g_opt.extra[g_opt.nextra++] = a;
+      g_opt.extra[g_opt.nextra++] = argv[++i];
+    } else if (!wcscmp(a, L"--")) {
       for (i++; i < argc; i++) if (g_opt.nextra < 128) g_opt.extra[g_opt.nextra++] = argv[i];
     } else if (!wcsncmp(a, L"--", 2) || a[0] == L'-') {
       if (g_opt.nextra < 128) g_opt.extra[g_opt.nextra++] = argv[i];
     } else {
       fprintf(stderr, "xvi: unknown argument '%ls' (try --help)\n", a);
       return 0;
+    }
+  }
+  if (!g_opt.allow_vram_paging) {
+    /* The server parses the last occurrence. Do not let an extra argument
+     * silently replace the configuration admitted by the launcher. */
+    const wchar_t *owned[] = {L"--backend", L"--hsaco", L"--port", L"--ctx", L"--chunk",
+                              L"--draft", L"--mtp", L"--dflash", L"--dspark", L"--mmproj"};
+    for (int i = 0; i < g_opt.nextra; i++) {
+      for (size_t j = 0; j < sizeof owned / sizeof owned[0]; j++) {
+        if (wcscmp(g_opt.extra[i], owned[j])) continue;
+        fprintf(stderr, "xvi: the resident launcher controls %ls. Remove it from the extra server arguments.\n", owned[j]);
+        return 0;
+      }
     }
   }
   return 1;
@@ -1436,6 +1556,7 @@ int main(void) {
     int stc = 0;
     if (http_get(g_opt.port, "/v1/models", body, sizeof body, &stc) && stc == 200) {
       print_state_status(&st, body, running ? st.pid : 0);
+      if (running && !print_residency(g_opt.port)) { LocalFree(argv); WSACleanup(); return 1; }
     } else if (running) {
       print_state_status(&st, NULL, st.pid);
     } else {
@@ -1451,7 +1572,7 @@ int main(void) {
     if (g_opt.model < 0) { LocalFree(argv); WSACleanup(); return 1; }
   }
   mkdirs(g_logs);
-    int gpu_override = env_has(L"HIP_VISIBLE_DEVICES") || env_has(L"IE_HIP_DEVICE") ||
+  int gpu_override = env_has(L"HIP_VISIBLE_DEVICES") || env_has(L"IE_HIP_DEVICE") ||
                        env_has(L"ROCR_VISIBLE_DEVICES") || env_has(L"CUDA_VISIBLE_DEVICES") ||
                        env_has(L"GPU_DEVICE_ORDINAL");
   setup_rocm_env();
@@ -1482,8 +1603,7 @@ int main(void) {
     use_draft = has_draft;
   }
   int chunk = g_opt.chunk ? g_opt.chunk : (g_opt.model == 0 ? QWEN_CHUNK : MUSE_CHUNK);
-  if (g_opt.chunk) { /* validate */ }
-  if (use_draft && chunk < 16) { fprintf(stderr, "xvi: DFlash needs --chunk 16 or larger\n"); LocalFree(argv); WSACleanup(); return 1; }
+  if (use_draft && (g_opt.draft > 0 || g_opt.allow_vram_paging) && chunk < 16) { fprintf(stderr, "xvi: DFlash needs --chunk 16 or larger\n"); LocalFree(argv); WSACleanup(); return 1; }
   if (!use_draft && !has_draft && g_opt.draft < 0) {
     fprintf(stderr, "xvi: warning: drafter %ls not found; running direct decode.\n", drafter);
   }
@@ -1498,13 +1618,14 @@ int main(void) {
   server_state st;
   int have_running = running_state(g_opt.port, &st);
   if (g_opt.dry_run) {
-    if (g_opt.model == 1) {
-      if (!have_running) {
-        int mode = xvi_muse_launch_mode(weights, use_draft ? drafter : NULL, g_opt.ctx, g_kv_q4, g_opt.draft,
-                                        gpu_override, g_opt.allow_vram_paging);
-        if (mode == XVI_MUSE_NO_ROOM) { LocalFree(argv); WSACleanup(); return 1; }
-        use_draft = mode == XVI_MUSE_DRAFT;
-      } else fprintf(stderr, "xvi: VRAM decision deferred until existing server stops.\n");
+    if (have_running) {
+      if (!can_replace(gpu_override, use_draft)) {
+        fputs("xvi: cannot verify enough VRAM for the replacement. The current server is still running.\n", stderr);
+        LocalFree(argv); WSACleanup(); return 1;
+      }
+      fprintf(stderr, "xvi: final VRAM estimate deferred until the current server stops.\n");
+    } else if (!choose_profile(gpu_override, &use_draft, &chunk)) {
+      LocalFree(argv); WSACleanup(); return 1;
     }
     apply_model_env(g_opt.model, use_draft, have_mmproj);
     printf("root: %ls\n", g_root);
@@ -1517,11 +1638,13 @@ int main(void) {
   }
 
   if (have_running) {
-    if (!g_opt.restart && st.model == g_opt.model && st.ctx == g_opt.ctx &&
-        st.chunk == chunk && g_opt.chunk == 0 && g_opt.draft == -1) {
+    if (!g_opt.restart && !g_opt.nextra && st.model == g_opt.model && st.resident == !g_opt.allow_vram_paging &&
+        st.kv == g_kv_q4 && (!g_opt.explicit_ctx || st.ctx == g_opt.ctx) &&
+        (!g_opt.chunk || st.chunk == chunk) && (g_opt.draft < 0 || st.draft == g_opt.draft)) {
       char body[8192];
       if (fetch_models(g_opt.port, body, sizeof body, 1500)) {
         print_state_status(&st, body, st.pid);
+        if (!print_residency(g_opt.port)) { LocalFree(argv); WSACleanup(); return 1; }
         if (!g_opt.noweb) {
           char url[128];
           snprintf(url, sizeof url, "http://127.0.0.1:%d/", g_opt.port);
@@ -1531,6 +1654,10 @@ int main(void) {
         WSACleanup();
         return 0;
       }
+    }
+    if (!can_replace(gpu_override, use_draft)) {
+      fputs("xvi: cannot verify enough VRAM for the replacement. The current server is still running.\n", stderr);
+      LocalFree(argv); WSACleanup(); return 1;
     }
     stop_pid(st.pid, st.model, 1);
     clear_state(g_opt.port);
@@ -1546,11 +1673,8 @@ int main(void) {
       return 1;
     }
   }
-  if (g_opt.model == 1) {
-    int mode = xvi_muse_launch_mode(weights, use_draft ? drafter : NULL, g_opt.ctx, g_kv_q4, g_opt.draft,
-                                        gpu_override, g_opt.allow_vram_paging);
-    if (mode == XVI_MUSE_NO_ROOM) { LocalFree(argv); WSACleanup(); return 1; }
-    use_draft = mode == XVI_MUSE_DRAFT;
+  if (!choose_profile(gpu_override, &use_draft, &chunk)) {
+    LocalFree(argv); WSACleanup(); return 1;
   }
   apply_model_env(g_opt.model, use_draft, have_mmproj);
   wbuf cmd; wb_init(&cmd);
@@ -1623,10 +1747,11 @@ int main(void) {
   st.chunk = chunk;
   st.draft = use_draft;
   st.kv = g_kv_q4;
+  st.resident = !g_opt.allow_vram_paging;
   st.valid = 1;
   write_state(&st);
   char body[8192];
-  DWORD t0 = GetTickCount64();
+  ULONGLONG t0 = GetTickCount64();
   int ready = 0, opened = 0;
   double last_pct = -1.0;
   char last_phase[48] = "";

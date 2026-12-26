@@ -4,15 +4,31 @@
 
 ## xvi on Windows
 
-From the repository root, `.\xvi.exe --muse` or `.\xvi.exe --qwen` starts the server on loopback. Without `--qwen` or `--muse`, the native executable asks which model to load. Add `--nowebui` to skip opening the browser automatically; the server still serves the local page. The default profile is a 270,336-token context (Qwen4 Q8 KV, Muse Q4 KV) with the matching vision `mmproj` and DFlash enabled automatically when its drafter is present (`--no-draft` disables it). Only RX 9070 / RX 9070 XT 16 GiB cards are supported. The launcher sets `IE_WEBUI` to the absolute path of `engine/web/index.html`. When set, `GET /` serves that single local file. The UI uses the same origin for all requests and requires no second process. `GET /v1/models` also reports `context_length`, `chunk_size` and `draft_tokens`.
+From the repository root, `.\xvi.exe --muse` or `.\xvi.exe --qwen` starts the server on loopback. Omit the model flag for interactive selection. The launcher sets `IE_WEBUI` so `GET /` serves `engine/web/index.html` on the API port. `--nowebui` skips opening a browser. The supported cards are the RX 9070 and RX 9070 XT with 16 GiB.
 
-The web UI has two tabs: **Chat** and **API & Stats**. The API & Stats tab shows the copyable API base URL and model ID, context/chunk/draft settings, live prefill and decode speed, TTFT, the last request, averages since start, recent requests, and a copyable `curl` example. It polls `GET /stats` once per second while visible. The chat page sends no fixed `max_tokens`; generation runs until the model stops or the context is full, and Qwen4's 16,384-token reasoning cap closes the thinking block and continues into the answer. The server runs a short GPU warmup before it reports ready (a short prompt, a prose-like prompt, and four full prefill chunks, each with DFlash decode), so the first request after startup runs at warm speed; `IE_SERVE_WARMUP=0` disables it, and `IE_SERVE_WARMUP_TOK` / `IE_SERVE_WARMUP_DEC` / `IE_SERVE_WARMUP_FULL` override the prefill length, decode tokens and full-chunk repeats.
+The launcher fits a window up to 270,336 tokens to free dedicated VRAM and allocates the entire live KV cache at startup. It selects DFlash when the drafter and a usable context fit, otherwise it uses direct decoding. `--no-draft` disables drafting. `GET /v1/models` reports `context_length`, `chunk_size` and `draft_tokens`. See the [Windows VRAM policy](../docs/glimmer-vram-policy.md) for the selection order and explicit overrides.
 
-During startup, the WebUI opens as soon as the HTTP listener is available and shows progress from `GET /load-progress`. API clients should wait for `GET /health` to return HTTP 200. Until then, model discovery and completion requests return HTTP 503 instead of exposing a partly initialized model. Once ready, `GET /v1/models` reports the configured token window (prompt and output combined) and the boolean `supports_vision`, which is true only if a projector actually loaded.
+The web UI has two tabs: **Chat** and **API & Stats**. The API & Stats tab shows the copyable API base URL and model ID, context/chunk/draft settings, live prefill and decode speed, TTFT, the last request, averages since start, recent requests, and a copyable `curl` example. It polls `GET /stats` once per second while visible. The chat page sends no fixed `max_tokens`; generation runs until the model stops or the context is full, and Qwen4's reasoning cap (up to 16,384 tokens by default) closes the thinking block and continues into the answer. The server runs a short GPU warmup before it reports ready (a short prompt, a prose-like prompt, and four full prefill chunks, each followed by decode). `IE_SERVE_WARMUP=0` disables it, and `IE_SERVE_WARMUP_TOK` / `IE_SERVE_WARMUP_DEC` / `IE_SERVE_WARMUP_FULL` override the prefill length, decode tokens and full-chunk repeats.
+
+During startup, the WebUI opens as soon as the HTTP listener is available and shows progress from `GET /load-progress`. API clients should wait for `GET /health` to return HTTP 200. While loading, model discovery and completion requests return HTTP 503 instead of exposing a partly initialized model. Once ready, `GET /v1/models` reports the configured token window (prompt and output combined) and the boolean `supports_vision`, which is true only if a projector actually loaded.
 
 ![xvi showing real GPU warmup progress](../docs/assets/loading-progress.png)
 
 Muse uses the chat template in its model file (system, user, assistant, tool and images). Its default is a direct answer. Set `chat_template_kwargs.enable_thinking` to true with `reasoning_effort` set to `low`, `medium` or `high` to enable reasoning. The API separates `reasoning_content` and `content`. The chat page shows a thinking indicator and displays the answer. Muse accepts image inputs (`image_url` content parts and browser image attachments) when `models\mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` is loaded; Qwen4 uses `models\mmproj-Qwen4-35B-A3B-F16.gguf` the same way. Both models support OpenAI-style `tools` and return `tool_calls` (Muse uses the template's ATEM `<atem:function_calls>` recipient format internally and converts to standard `tool_calls` for the API). For either profile, streaming clients can opt into completed prefill counts and interval rates with `stream_options.include_progress` set to true. The resulting chunks have an empty `choices` array and a `prefill` object. See the [Muse guide](../docs/muse-rdna4.md) and [Qwen4 guide](../docs/qwen4-rdna4.md) for examples and memory settings.
+
+### VRAM diagnostics
+
+```powershell
+(Invoke-RestMethod http://127.0.0.1:8090/stats).vram
+```
+
+`guard` indicates whether the launcher enabled residency checks. When enabled, `device_bytes` is the current total of tracked HIP device allocations. `local_bytes`, `nonlocal_bytes` and `budget_bytes` come from a fresh DXGI sample for this process on the selected adapter. `fits` requires local usage to cover tracked allocations and at least 128 MiB of budget left over. Pinned transfer buffers can contribute to nonlocal usage. Windows controls eviction, so a passing sample cannot guarantee continuous residency.
+
+The server checks before and after warmup, at request start and periodically during prefill and decode. A failed startup check stops the server. Later pressure sets `/stats` readiness to false and `/health` returns HTTP 503. Image encoding reuses idle prefill memory when possible and checks the budget before allocating additional GPU buffers.
+
+A blocked request returns HTTP 503 with error type `vram_pressure`. An open stream receives an error event followed by `[DONE]`. Treat partial output as incomplete. Free VRAM or reduce the image size and retry. If pressure persists, relaunch with `--restart` to resize the window.
+
+`--allow-vram-paging` opts out of these checks and permits the previous host-staging behavior. Direct `ie-serve` launches also skip the Windows launcher's residency policy.
 
 ## Terms
 
@@ -42,11 +58,11 @@ Both build `ie-serve`, `ie-run` and every code object in `build/`: `ie_kernels.h
 On Windows, the supported launchers are `xvi.exe` and the two parent-folder bats:
 
 ```
-Launch-Qwen4.bat          # xvi.exe --qwen %*  (Qwen4-35B-A3B, mmproj, DFlash2)
-Launch-Glimmer-1.5.bat    # xvi.exe --muse %*  (Muse Glimmer 1.5 30B, mmproj, DFlash2)
+Launch-Qwen4.bat          # xvi.exe --qwen %*  (Qwen4-35B-A3B, mmproj, optional DFlash2)
+Launch-Glimmer-1.5.bat    # xvi.exe --muse %*  (Muse Glimmer 1.5 30B, mmproj, optional DFlash2)
 ```
 
-From the repository root, `.\xvi.exe --qwen` and `.\xvi.exe --muse` switch the shared background server between the two supported models. Qwen4's [long-context profile](../docs/qwen4-rdna4.md) enables a 270,336-token context, Q8 KV, sparse attention, DFlash2 when its drafter exists, a 16,384-token reasoning cap and a 1.05 dry-loop penalty. Muse's [profile](../docs/muse-rdna4.md) uses the Magnitude Dev IQ3_XXS target (uniform IQ3_XXS trunk, Q4_K exact embedding lookup, raw IQ3_XXS/Saluki kernels, fused Muse attention/norm graph, Q4 KV by default with `IE_KV_Q8=1` fallback, preallocated 270,336-position KV) and the official Meta INT4-Q4_K DFlash2 drafter with Q8 vision mmproj. Use `--no-draft` for ordinary decoding, `--nowebui` to skip the browser, or `--dry-run` to inspect the command. `xvi.cmd` is only a thin compatibility shim.
+Starting the other model switches the shared background server. The [Qwen4 profile](../docs/qwen4-rdna4.md) uses Q8 KV, sparse attention, a reasoning cap of up to 16,384 tokens and a 1.05 dry-loop penalty. The [Muse profile](../docs/muse-rdna4.md) uses IQ3_XXS weights with Q4_K embeddings and Q4 KV. `IE_KV_Q8=1` selects Q8 KV for Muse. Both profiles load the matching vision projector when present. Use `--dry-run` before launching to inspect the proposed command.
 
 Any model can also be started directly. This example runs Qwen4 with its mmproj and DFlash2 drafter on a 16 GB card:
 
@@ -66,20 +82,20 @@ Note: if `--host` is not 127.0.0.1, every device on the network that can reach t
 | `--api-key KEY` | none | Requests must carry `Authorization: Bearer KEY`. The environment variable `IE_API_KEY` can also be used |
 | `--name ID` | the model file's `general.name` | Model name returned by `/v1/models`. Whitespace is replaced with `-` (Open WebUI does not accept model names with spaces), for example `Qwen3.8-27B` |
 | `--ctx N` | 8192 | Maximum number of tokens for prompt plus output. The KV cache is allocated at this size (see "Context length" below) |
-| `--draft D` | 3 when there is an MTP head or `--dflash`; else 0 | Number of drafts per step (1 to 8, GPU only); 0 turns drafting off. Qwen4 and Muse launchers use 7 (context drafting and DFlash also use this verify space) |
+| `--draft D` | 3 when there is an MTP head or `--dflash`; else 0 | Number of drafts per step (1 to 8, GPU only); 0 turns drafting off. Qwen4 and Muse launchers use 7 when DFlash is selected (context drafting and DFlash also use this verify space) |
 | `--dflash FILE` | none | Also loads the DFlash 2 drafter; at each step, DFlash or MTP is chosen by measured speed. Drafts default to 3 unless `--draft` is given. Not together with `--dspark` |
 | `--dspark FILE` | none | Legacy DSpark speculative drafter option; not used by the Qwen4 or Muse profiles |
 | `--hsaco FILE` | `build/ie_kernels.hsaco` | The GPU code object. The Saluki and vision code objects are read from the same folder |
 | `--lora FILE` | none | A Qwen3.5/3.8 GGUF LoRA for the target's FFN and full-attention projections |
 | `--mmproj FILE` | none | Multimodal ViT vision projector GGUF (`qwen3vl` for Qwen4 and `muse` / `llama` vision tower for Muse Glimmer 1.5). The launchers auto-detect `models\mmproj-Qwen4-35B-A3B-F16.gguf` and `models\mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` |
 | `--draft-pmin P`, `--mtp FILE` | 0.6, none | Same as `ie-run` |
-| `--chunk N` | 1024 for Qwen4 / 512 otherwise (`IE_CHUNK` overrides) | Tokens per prefill chunk (1 to 4096). `gpu_chunk_clamp()` guards VRAM: an oversized chunk shrinks while the free VRAM is below `IE_CHUNK_VRAM_MIN_MB` (default 2048) plus the extra the chunk needs. `IE_CHUNK_LONG_512=1` forces 512 at long contexts |
+| `--chunk N` | 1024 for Qwen4 / 512 otherwise (`IE_CHUNK` overrides) | Tokens per prefill chunk (1 to 4096). For Inkling2, `gpu_chunk_clamp()` guards VRAM and an oversized chunk shrinks while the free VRAM is below `IE_CHUNK_VRAM_MIN_MB` (default 2048) plus the extra the chunk needs. `IE_CHUNK_LONG_512=1` forces 512 at long contexts |
 | `--temp T`, `--top-k K`, `--top-p P` | by thinking mode | Used when the request does not give these parameters. Without them: a thinking request uses the model file's `general.sampling.*`, or 0.6, 20, 0.95 if the file has none; a request without thinking uses 0.7, 20, 0.8. `--think-temp T` then sets the thinking temperature alone (the Qwen4 launcher passes 0.6). The values in use are in the log line `ie-serve: default sampling` and in each `queued` line |
 | `--dry-multiplier M`, `--dry-base B`, `--dry-allowed-length N` | 0 (off; Qwen launcher passes 1.05), 1.75, 24 | The loop penalty, sampling only (`temp > 0`): a candidate that would continue a span of at least N tokens already in this answer loses `M * B^(match - N)` from its logit. Only the output counts, not the prompt; `</think>` starts new spans. A request may set `dry_multiplier`, `dry_base`, `dry_allowed_length` |
 | `--tool-temp T` | -1 (off) | A non-thinking request that carries `tools` and sets no `temperature` uses T (a thinking request, such as an `omp` session, keeps the thinking temperature and the loop penalty). Sampling only, so 0 (greedy) has no loop penalty. A request's own temperature wins |
 | `--no-think` | off | Appends an empty `<think></think>` to the end of the prompt; the model does not output its reasoning |
 | `--effort E` | xhigh | Reasoning effort when thinking: `low`, `medium`, `high` or `xhigh`; an unknown value is rejected with HTTP 400 (a request's `reasoning_effort` or `chat_template_kwargs.reasoning_effort` takes the same values) |
-| `--reasoning-budget N` | 0 (unlimited; Qwen launcher passes 16384) | For Qwen chat with thinking enabled, close the reasoning block after N generated tokens and continue the answer within the request's completion limit |
+| `--reasoning-budget N` | 0 (unlimited; Qwen launcher passes up to 16384) | For Qwen chat with thinking enabled, close the reasoning block after N generated tokens and continue the answer within the request's completion limit |
 | `--queue N` | 8 | Maximum number of queued requests. Beyond that, HTTP 503 is returned |
 | `--no-cache` | off | Turns off the prompt cache; every request is computed from position 0 |
 | `--think-in-content` | off | Writes the reasoning into `content`, wrapped in `<think>…</think>` (old format). Default: the reasoning is in the `reasoning_content` field and `content` holds only the answer |
@@ -91,22 +107,22 @@ Environment variables that change how the server starts or streams (the cache va
 |---|---|
 | `IE_CHUNK` | The prefill chunk when `--chunk` is not given (see `--chunk`) |
 | `IE_PREFILL_PROGRESS` | Tokens between streaming prefill progress events (and live `/stats` updates). The launchers use 8192 for Qwen4 and 2048 for Muse; set 16384/8192 to disable mid-prefill updates for maximum prefill speed (each update synchronizes the GPU) |
-| `IE_SERVE_WARMUP=0` | Disables the startup GPU warmup (default on: short and prose-like prompts plus four full-chunk prefill runs with DFlash decode) |
+| `IE_SERVE_WARMUP=0` | Disables the startup GPU warmup (default on: short and prose-like prompts plus four full-chunk prefill runs with the selected decode mode) |
 | `IE_SERVE_WARMUP_TOK`, `IE_SERVE_WARMUP_DEC`, `IE_SERVE_WARMUP_FULL` | Override the full-chunk warmup prefill length, the decode tokens per warmup run (default 64) and the full-chunk repeats (default 4) |
 | `IE_STREAM=0` | Keeps every weight in host memory until the whole model is read, instead of sending each finished layer's matrices to the GPU as the file is loaded |
 | `IE_DRAFT_HEAD=q8` | Keeps the MTP draft head at Q8_0 instead of building the smaller draft head |
 | `IE_DRAFT_VOCAB_DIR` | The folder with the draft-vocabulary shortlist maps that `IE_DRAFT_VOCAB` names |
 | `IE_DS_W1_HOST=1` | Keeps the DSpark Markov embedding table (`markov.w1.weight`) in pinned host memory instead of VRAM (default: VRAM) |
 | `IE_DRY_TOOL_PAUSE=0` | Keeps the loop penalty active inside tool-call blocks (it is paused there by default) |
-| `IE_HIP_DEVICE=N` | Windows: picks the GPU for `scripts/env-rocm.ps1` (sets `HIP_VISIBLE_DEVICES`); use it on a PC with an integrated GPU when the detection does not find the RX 9070 XT |
+| `IE_HIP_DEVICE=N` | Selects the GPU for `scripts/env-rocm.ps1` via `HIP_VISIBLE_DEVICES`. The guarded Windows launcher requires automatic selection and rejects these overrides |
 
 ## 3. API
 
 | Method and path | Description |
 |---|---|
-| `GET /health` | Returns `{"status":"ok"}`. The key is not checked |
-| `GET /stats` | Live and aggregate request statistics: model/context/chunk/draft metadata, `live` (phase, prefill progress and rate, decode rate, TTFT, elapsed), `last` request, `averages` since start, and `recent` (last 12 requests). Also available as `/v1/stats`. The key is not checked |
-| `GET /v1/models` | Returns one model, with its `context_length` (the `--ctx` value) |
+| `GET /health` | Returns HTTP 200 with `{"status":"ok"}` when ready or 503 with status `loading` or `vram_pressure`. The key is not checked |
+| `GET /stats` | Live and aggregate request statistics: model/context/chunk/draft metadata, `ready`, [`vram`](#vram-diagnostics), `live` (phase, prefill progress and rate, decode rate, TTFT, elapsed), `last` request, `averages` since start, and `recent` (last 12 requests). Also available as `/v1/stats`. The key is not checked |
+| `GET /v1/models` | Returns one model with `context_length`, `chunk_size`, `draft_tokens` and `supports_vision` |
 | `POST /v1/chat/completions` | Chat. Supports `messages`, `stream`, `stream_options.include_usage`, `max_tokens` (or `max_completion_tokens`), `temperature`, `top_p`, `top_k`, `seed`, `dry_multiplier`, `dry_base`, `dry_allowed_length`, `reasoning_effort` (or `chat_template_kwargs.reasoning_effort`), `reasoning_budget` (request override, 0 for unlimited; Qwen thinking only), `chat_template_kwargs.enable_thinking`, `tools`, `tool_choice` (only `"none"` is recognized). `n` other than 1 returns HTTP 400 |
 
 The paths also work without the `/v1` prefix (`/health`, `/models`, `/chat/completions`).
@@ -187,7 +203,11 @@ Term: the **prompt cache** means that when a new request's prompt starts the sam
 
 ### Context length
 
-The KV cache is 16-bit floating point (fp16). Qwen3.8-27B uses 69,632 bytes per token (16 attention layers plus the MTP layer).
+For managed Windows launches, use the window in `GET /v1/models` when configuring a client. Allow room for chat formatting, the generated answer and any speculative verification tokens. Qwen4 uses Q8 KV and Muse defaults to Q4 KV.
+
+#### Historical fp16 example on Qwen3.8-27B
+
+The fp16 KV cache in this example uses 69,632 bytes per token (16 attention layers plus the MTP layer).
 It used to be 32-bit floating point, at 139,264 bytes per token. Building the kernels with `-DIE_KV_F32` goes back to 32-bit; the host program chooses automatically depending on whether the hsaco has the `ie_kv_f16` kernel.
 The attention kernel reads fp16 as f32 and then computes, so the only rounding happens once, when writing to the KV cache.
 
@@ -284,7 +304,7 @@ providers:
         cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0}
 ```
 
-Set `contextWindow` to the server's `--ctx`. For a server on another machine, put its address in `baseUrl` and start `ie-serve` with `--api-key`.
+Set `contextWindow` to the active `context_length` from `/v1/models`. For a server on another machine, put its address in `baseUrl` and start `ie-serve` with `--api-key`.
 
 - The reasoning is returned in `reasoning_content` and tool calls are returned in `tool_calls`.
 - `reasoning_effort`: low or minimal makes the reasoning shorter; medium adds no instruction; other values (high, xhigh) make the reasoning longer.

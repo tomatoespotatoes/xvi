@@ -46,6 +46,7 @@ $files = @(
     'docs\practical-workloads-2026-12-25.md',
     'docs\practical-workloads-2026-12-25.json',
     'docs\glimmer-vram-policy.md',
+    'docs\resident-inference.md',
     'docs\benchmarks-2026-12-25.md',
     'docs\benchmarks-2026-12-25.json',
     'docs\assets\pipeline.svg',
@@ -58,6 +59,7 @@ $files = @(
     'docs\assets\badge-runtime.svg',
     'engine\SERVE.md',
     'scripts\bench_qwen4.py',
+    'scripts\bench_residency.py',
     'scripts\check_xvi.py'
 )
 foreach ($f in $files) {
@@ -107,11 +109,12 @@ Run `xvi.exe --fetch` (or `--qwen --fetch` / `--muse --fetch`) to download and S
 Qwen4 files come from ISTA-DASLab (shard 1), ukisai (shard 2 Engram IQ4_NL), AtomicChat (F16 vision mmproj) and
 RadixArk/Qwen4-35B-A3B-Dflash2 (drafter, converted to Q8_0 GGUF by xvi.exe and verified).
 Muse Glimmer 1.5 files come from magnitudedev (IQ3_XXS weights), meta-models (INT4-Q4_K drafter) and ISTA-DASLab (Q8 mmproj).
-Only Radeon RX 9070 / RX 9070 XT (16 GiB, gfx1201) are supported. Qwen4 launches with Q8 KV;
-Muse Glimmer 1.5 launches with Q4 KV (set IE_KV_Q8=1 to force Q8). Both use the full
-270,336-token context (256K + verification room), and tool calling. Vision loads when the matching projector is present. DFlash needs the matching drafter;
-Muse checks available VRAM for both modes and can use direct decode instead. If neither fits, startup is refused.
-Use --allow-vram-paging only if you explicitly want to bypass this admission check. Qwen4 launcher defaults cap thinking at
+Only Radeon RX 9070 / RX 9070 XT (16 GiB, gfx1201) are supported. Qwen4 launches with Q8 KV.
+Muse Glimmer 1.5 launches with Q4 KV (set IE_KV_Q8=1 to force Q8). Both size the context and
+optional DFlash drafter to fit dedicated VRAM. Run with --dry-run for an estimate before loading.
+Vision loads when the matching projector is present. The Qwen4 Engram lookup table uses host memory.
+Use --allow-vram-paging only to opt out of the checks and restore the 270,336-token default.
+Qwen4 launcher defaults cap thinking at up to
 16,384 tokens and enable a 1.05 dry-loop penalty (--reasoning-budget 16384 --dry-multiplier 1.05).
 The launch .bat files hide the console by default; use the -showcmd variants (or --show-console) to keep a
 live console window with the loading/prefill progress bars, and the -nocmd variants (or --no-console) to force

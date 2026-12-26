@@ -1,7 +1,17 @@
 /* Windows: gcc -O2 -std=c11 -Wno-unused-function engine/tests/xvi_vram_test.c -o vram-test.exe -ldxgi -lpdh -luuid && ./vram-test.exe */
 #include "../src/xvi_vram.h"
 #include <assert.h>
+#include "../src/vram_guard.h"
 int main(void) {
+    const uint64_t work = 13u * 1024u * XVI_MIB, budget = work + 128u * XVI_MIB;
+    assert(vram_fits(work, budget, work, 0));
+    assert(!vram_fits(work, budget - 1, work, 0));
+    assert(!vram_fits(work - 1, budget, work, 0));
+    assert(!vram_fits(work, work - 1, work, 0));
+    assert(!vram_fits(work, budget, 0, 0));
+    assert(!vram_fits(work, budget, work, 1));
+    assert(vram_fits(work, budget + 1, work, 1));
+    assert(!vram_fits(work, UINT64_MAX, work, UINT64_MAX));
     DXGI_ADAPTER_DESC1 chosen = {0}, amd = {0}, other = {0}, soft = {0}, small = {0};
     int n = 0;
     amd.VendorId = 0x1002;
@@ -21,33 +31,38 @@ int main(void) {
     xvi_vram_note_adapter(&chosen, &n, &amd);
     assert(n == 2 && !xvi_vram_adapter_usable(n, &chosen));
 
-    const uint64_t base = 10ULL * 1024 * 1024 * 1024;
-    const uint64_t draft = 2ULL * 1024 * 1024 * 1024;
-    const uint64_t reserve = 1280ULL * 1024 * 1024;
-    assert(xvi_muse_resident_need(base, draft, -1, 1) == base + draft + reserve);
-    assert(xvi_muse_resident_need(base, draft, 8192, 1) == base + draft + reserve + 8192ULL * 4368);
-    assert(xvi_muse_resident_need(base, draft, 8192, 0) == base + draft + reserve + 8192ULL * 7072);
-    assert(xvi_muse_resident_need(base, draft, 270336, 1) == xvi_muse_resident_need(base, draft, 65536, 1));
-    uint64_t need = xvi_muse_resident_need(base, draft, 8192, 1);
-    assert(xvi_muse_budget_ok(need + 100, 100, need));
-    assert(!xvi_muse_budget_ok(need + 99, 100, need));
-    assert(!xvi_muse_budget_ok(100, 101, 1));
-    assert(xvi_muse_resident_need(UINT64_MAX, 1, 0, 1) == UINT64_MAX);
-    assert(xvi_muse_resident_need(UINT64_MAX - reserve + 1, 1, 0, 1) == UINT64_MAX);
-    assert(xvi_muse_vram_mode(16000, 6000, 9000, 11500) == XVI_MUSE_DIRECT);
-    assert(xvi_muse_vram_mode(16000, 4500, 9000, 11500) == XVI_MUSE_DRAFT);
-    assert(xvi_muse_vram_mode(16000, 7001, 9000, 11500) == XVI_MUSE_NO_ROOM);
-    assert(xvi_muse_vram_mode(16000, 16001, 9000, 11500) == XVI_MUSE_NO_ROOM);
-    uint64_t need_direct = xvi_muse_resident_need(base, 0, 8192, 1);
-    assert(need_direct > base && need_direct < need);
-    assert(xvi_muse_resident_need(base, 0, 8192, 0) > need_direct);
-    assert(xvi_muse_resident_need(UINT64_MAX, 0, 8192, 1) == UINT64_MAX);
-    assert(xvi_muse_requested_mode(need, need - base, need_direct, need, 0, 0) == XVI_MUSE_NO_ROOM);
-    assert(xvi_muse_requested_mode(need, need - need_direct, need_direct, need, -1, 1) == XVI_MUSE_DIRECT);
-    assert(xvi_muse_requested_mode(need, need - need_direct, need_direct, need, 1, 1) == XVI_MUSE_NO_ROOM);
-    assert(xvi_muse_requested_mode(need, 0, need_direct, need, 1, 1) == XVI_MUSE_DRAFT);
-    assert(xvi_muse_requested_mode(need, 0, need_direct, need, 0, 0) == XVI_MUSE_DIRECT);
-    assert(xvi_muse_requested_mode(need, 0, need_direct, need, -1, 0) == XVI_MUSE_DIRECT);
+    for (int muse = 0; muse <= 1; ++muse) {
+        for (int q4 = 0; q4 <= muse; ++q4) {
+            const int full = 270336;
+            const uint64_t direct = xvi_resident_need(muse, 0, q4, full, 512);
+            const uint64_t draft = xvi_resident_need(muse, 1, q4, full, 512);
+            assert(draft > direct);
+            assert(xvi_resident_need(muse, 1, q4, 65536, 512) < draft);
+            assert(xvi_resident_need(muse, 1, q4, full, 1024) > draft);
+            assert(!xvi_fit(direct - 1, muse, q4, 1, -1, full, full, 0).ctx);
+            assert(!xvi_fit(draft - 1, muse, q4, 1, 1, full, full, 0).ctx);
+            assert(!xvi_fit(draft, muse, q4, 1, 1, full, full, 1024).ctx);
+            assert(!xvi_fit(draft, muse, q4, 0, 1, full, full, 512).ctx);
+            xvi_profile p = xvi_fit(draft, muse, q4, 1, -1, full, full, 512);
+            assert(p.ctx == full && p.draft && p.need == draft);
+            p = xvi_fit(draft - 1, muse, q4, 1, -1, full, full, 512);
+            assert(!p.draft && p.ctx == full && p.need == direct);
+            p = xvi_fit(draft, muse, q4, 1, 0, 0, full, 512);
+            assert(!p.draft && p.ctx == full);
+            const uint64_t small = xvi_resident_need(muse, 1, q4, 32768, 512);
+            p = xvi_fit(small, muse, q4, 1, -1, 0, full, 0);
+            assert(p.draft && p.ctx == 32768 && p.chunk == 512);
+            assert(!xvi_fit(small - 1, muse, q4, 1, -1, 0, full, 0).draft);
+            assert(!xvi_fit(0, muse, q4, 0, -1, 0, full, 0).ctx);
+            assert(xvi_fit(UINT64_MAX, muse, q4, 1, 1, 0, full, 0).ctx == full);
+            for (uint64_t mb = 11000; mb <= 18000; mb += 13) {
+                p = xvi_fit(mb * XVI_MIB, muse, q4, 1, -1, 0, full, 0);
+                assert(p.ctx <= full && p.ctx % 4096 == 0 && p.need <= mb * XVI_MIB);
+                if (p.ctx) assert(p.need == xvi_resident_need(muse, p.draft, q4, p.ctx, p.chunk));
+            }
+        }
+    }
+    assert(xvi_resident_need(1, 0, 1, 65536, 512) < xvi_resident_need(1, 0, 0, 65536, 512));
     puts("xvi VRAM policy tests passed");
     return 0;
 }

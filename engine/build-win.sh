@@ -199,13 +199,18 @@ OBJDUMP="$OBJDUMP" sh tools/check_objdump.sh "$B/ie_kernels.hsaco"
 # --- CPU-only half of `make test` (no GPU, no ROCm) ----------------------
 E=$(w "$ROOT/$B/ie-run.exe")
 GCC=$CC_WIN
-echo "== xvi_vram_test (Muse launch admission and fallback)"
+echo "== xvi_vram_test (Qwen and Muse admission, fallback and live VRAM checks)"
 "$GCC" $HOST_CFLAGS -o "$B/xvi_vram_test.exe" tests/xvi_vram_test.c -ldxgi -lpdh -luuid
 "$(w "$ROOT/$B/xvi_vram_test.exe")"
 
 echo "== qwen_host_kv_budget_test (two-tier pinned-memory boundaries)"
 "$GCC" $HOST_CFLAGS -o "$B/qwen_host_kv_budget_test.exe" tests/qwen_host_kv_budget_test.c
 "$(w "$ROOT/$B/qwen_host_kv_budget_test.exe")"
+
+echo "== ple_gather_test (cached and scalar Windows paths)"
+"$GCC" $HOST_CFLAGS -o "$B/ple_gather_test.exe" tests/ple_gather_test.c src/common.c src/gguf.c src/model.c src/cpu.c -lm
+IE_PLE_PREFETCH=1 "$(w "$ROOT/$B/ple_gather_test.exe")"
+IE_PLE_PREFETCH=0 "$(w "$ROOT/$B/ple_gather_test.exe")"
 
 echo "== tiny GGUFs (tools/make_tiny_gguf.py)"
 python tools/make_tiny_gguf.py "$B"

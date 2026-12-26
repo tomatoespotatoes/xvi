@@ -150,7 +150,10 @@ def main():
     if args.cancel:
         from bench_qwen4 import multi_prompt
 
-        long_question = [{"role": "user", "content": "Check this new inventory.\n" + multi_prompt(3000)}]
+        # Keep enough room for the template, progress callbacks and decode on auto-sized windows.
+        records = min(3000, (model["context_length"] - 512) // 27)
+        require(records >= 100, "context too small for cancellation test")
+        long_question = [{"role": "user", "content": "Check this new inventory.\n" + multi_prompt(records)}]
         options = {"include_progress": True, "include_usage": True}
         with post(long_question, stream=True, stream_options=options) as response:
             for line in response:

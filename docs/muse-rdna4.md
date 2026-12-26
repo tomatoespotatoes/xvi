@@ -1,6 +1,6 @@
 # Muse Glimmer 1.5 30B on xvi
 
-Run `.\xvi.exe --muse` (or `.\xvi.exe` and pick `2`) to start the managed local server and open [local chat](http://127.0.0.1:8090/). `Launch-Glimmer-1.5.bat` sets the advertised config and calls `xvi.exe --muse --ctx 270336 --chunk 512 %*`. Add `--nowebui` to skip opening the browser. The OpenAI-compatible API is at `http://127.0.0.1:8090/v1` without an API key.
+Run `.\xvi.exe --muse` (or `.\xvi.exe` and pick `2`) to start the managed local server and open [local chat](http://127.0.0.1:8090/). `Launch-Glimmer-1.5.bat` calls `xvi.exe --muse %*`. Add `--nowebui` to skip opening the browser. The OpenAI-compatible API is at `http://127.0.0.1:8090/v1` without an API key.
 
 ## Model files
 
@@ -29,9 +29,9 @@ Sources:
 
 `.\xvi.exe --muse --fetch` downloads and verifies those three files with curl.
 
-### Drafter bake-off
+### Historical drafter comparison
 
-Both Meta drafters were tested on the Magnitude IQ3_XXS target with the launcher's production defaults (`--draft 7`, `IE_DFLASH_N=7`, `IE_DFLASH_PMIN=0.3`, `IE_DFLASH_HEAD=raw`, `IE_DRAFT_VOCAB=32768`). These bake-off numbers were measured earlier on a cooler GPU; this session's runs with chunk 512 + grow measured 109-151 t/s code (64 tokens), while earlier chunk-1024 + prealloc runs measured 131.4-144.4 t/s code and 72.4-76.0 t/s prose (see Historical measurements):
+Both Meta drafters were tested on the Magnitude IQ3_XXS target with the earlier launcher defaults (`--draft 7`, `IE_DFLASH_N=7`, `IE_DFLASH_PMIN=0.3`, `IE_DFLASH_HEAD=raw`, `IE_DRAFT_VOCAB=32768`). These bake-off numbers were measured earlier on a cooler GPU; subsequent runs with chunk 512 + grow measured 109-151 t/s code (64 tokens), while earlier chunk-1024 + prealloc runs measured 131.4-144.4 t/s code and 72.4-76.0 t/s prose (see Historical measurements):
 
 | Drafter | Code decode | Prose decode | Verdict |
 |---|---:|---:|---|
@@ -51,15 +51,21 @@ The Q4_0 drafter is faster on code, but the user-visible target is best prose pl
 
 ## Context and memory
 
-The launcher default is **270,336 total tokens** with **4-bit KV on all 52 layers** (full 256K window plus verification room). The 4-bit cache is 160 bytes per position and layer (64 nibble bytes + 16 bytes of fp16 `(d, m)` pairs per head) versus 272 bytes for Q8_0 and 512 bytes for fp16. With the Meta INT4-Q4_K DFlash drafter and Q8 `mmproj` loaded, the server reports:
+The Windows launcher selects a window of up to **270,336 total tokens** and preallocates **Q4 KV** in VRAM for 13 global layers and 39 sliding-window rings. It tries DFlash when available and falls back to direct decoding if needed. Preview with `.\xvi.exe --muse --dry-run`, then check `context_length` in `GET /v1/models`. Windows can evict allocations between checks. See the [Windows VRAM policy](glimmer-vram-policy.md) and [server diagnostics](../engine/SERVE.md#vram-diagnostics).
+
+Per layer and position, K and V each use 160 bytes with Q4, 272 with Q8_0 or 512 with FP16. Set `IE_KV_Q8=1` or `IE_KV_Q4=0` before launch to select Q8 and `ie_kernels_q8.hsaco`.
+
+### Historical memory measurements
+
+An earlier 270,336-token configuration with Meta INT4-Q4_K DFlash and the Q8 projector reported the following figures.
 
 - `347 arrays uploaded`, `arena 209555456 bytes`, `KV cache 1175715848 bytes` (Q4; Q8 was 1998716936 bytes)
 - `VRAM free after loading: 3060 MB of 17096 MB` with DFlash at chunk 512 + grow in the earlier benchmark; `5061 MB` without the drafter (`--draft off`)
 - `vision: loaded ... mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf (muse-glimmer-1.5, 50 blk, dim 1536 -> 6656, GPU WMMA zero-persistent-VRAM)`
 
-Q4 KV saves **822 MB VRAM** versus Q8 and is the default. Set `IE_KV_Q8=1` (or `IE_KV_Q4=0`) to force the higher-precision Q8 cache; the launcher then selects `ie_kernels_q8.hsaco`. The exact Q4_K embedding lookup avoids the 1.43 GB Q8_0 requantized copy and saves about 672 MB VRAM versus that copy. The launcher now uses `IE_KV_GROW=1` with chunk 512 so the Q4 KV is mapped as the context grows; this avoids the paging that chunk 1024 + preallocated KV hit with other apps open (short decode 49.8 t/s, total committed 18.5-19.1 GB) and measured 109-151 t/s short decode and 1,558-1,733 t/s 15.5K prefill in the earlier benchmark. Preallocating the full contiguous KV (`IE_KV_GROW=0`) avoids the severe long-prompt prefill slowdown that VMM-grown KV hits above about 224K prompt tokens, so it remains available for 256K long-context runs.
+Q4 KV saved **822 MB VRAM** versus Q8. The exact Q4_K embedding lookup avoided a 1.43 GB requantized copy and saved about 672 MB. With other apps open, chunk 1024 and preallocated KV paged at 18.5–19.1 GB total committed memory and measured 49.8 t/s short decode. Chunk 512 and growing KV measured 109–151 t/s short decode and 1,558–1,733 t/s 15.5K prefill. Growing KV slowed prefill above roughly 224K tokens.
 
-**VRAM and other GPU apps:** the Muse Q4 + DFlash server uses about 13.3 GB of the 16 GB card (3.1 GB free at chunk 512 + grow in the earlier benchmark); without the drafter it uses about 11.0 GB. DWM, browsers, Blender, Discord, Spotify and similar apps can use 2-5 GB. When total VRAM exceeds the card, the GPU pages to system RAM and prefill/decode collapse (we measured 3.1-6.9 GB/s copy bandwidth and 40-87 t/s code decode with Blender + DWM using ~5.2 GB VRAM). Close GPU-heavy apps before launching. If you need to run with other apps open, `--draft off` frees about 2.4 GB and still gives ~48 t/s direct decode at 15.5K context.
+In these runs the Muse Q4 + DFlash server used about 13.3 GB of the 16 GB card (3.1 GB free at chunk 512 + grow in the earlier benchmark); without the drafter it used about 11.0 GB. DWM, browsers, Blender, Discord, Spotify and similar apps can use 2-5 GB. When total VRAM exceeds the card, the GPU pages to system RAM and prefill/decode collapse (we measured 3.1-6.9 GB/s copy bandwidth and 40-87 t/s code decode with Blender + DWM using ~5.2 GB VRAM). Close GPU-heavy apps before launching. In this test `--draft off` freed about 2.4 GB and still gave ~48 t/s direct decode at 15.5K context.
 
 ## Launcher defaults and options
 
@@ -74,9 +80,11 @@ Q4 KV saves **822 MB VRAM** versus Q8 and is the default. Set `IE_KV_Q8=1` (or `
 .\xvi.exe --stop               # release VRAM
 ```
 
-Defaults: Q4 KV (`IE_KV_Q4=1`, `IE_KV_Q8=0`, `ie_kernels_q4.hsaco`), `--ctx 270336`, `--chunk 512`, `--draft 7` with DFlash and the launcher environment `IE_KV_GROW=1`, `IE_DFLASH_N=7`, `IE_DFLASH_TREE=0`, `IE_DFLASH_HEAD=raw`, `IE_DFLASH_PMIN=0.3`, `IE_DRAFT_VOCAB=32768`, `IE_DF_KV_F16=1`, `IE_MUSE_ATTN_NS=8` (decode/verify split count), `IE_SALUKI_KERNELS=engine\build\ie_saluki_kernels.hsaco`. Set `IE_KV_Q8=1` to force Q8 KV. `--port`, `--ctx`, `--chunk`, `--restart`, `--dry-run` and extra `ie-serve.exe` arguments are passed through. Logs go to `logs\xvi-<port>.log`.
+The launcher defaults to Q4 KV (`IE_KV_Q4=1`, `IE_KV_Q8=0`, `ie_kernels_q4.hsaco`), fixed allocation (`IE_KV_GROW=0`), 512-token chunks and `IE_MUSE_ATTN_NS=8`. Use `--ctx N`, `--chunk N` or `--draft on` to require specific settings. Startup fails if the requested profile exceeds the budget. Logs go to `logs\xvi-<port>.log`.
 
-For direct `ie-serve.exe` runs, use `--hsaco engine\build\ie_kernels_q4.hsaco` with `IE_KV_Q4=1 IE_KV_Q8=0` (or `--hsaco engine\build\ie_kernels_q8.hsaco` with `IE_KV_Q8=1`), `IE_SALUKI_KERNELS=engine\build\ie_saluki_kernels.hsaco`, and the same DFlash environment variables above for equivalent speed.
+When drafting, the launcher passes `--draft 7` to `ie-serve.exe` and defaults to `IE_DFLASH_N=7`, `IE_DFLASH_TREE=0`, `IE_DFLASH_HEAD=raw`, `IE_DFLASH_PMIN=0.3`, `IE_DRAFT_VOCAB=32768` and `IE_DF_KV_F16=1`.
+
+Running `ie-serve.exe` directly bypasses the launcher's automatic sizing and residency checks. For direct `ie-serve.exe` runs, use `--hsaco engine\build\ie_kernels_q4.hsaco` with `IE_KV_Q4=1 IE_KV_Q8=0` (or `--hsaco engine\build\ie_kernels_q8.hsaco` with `IE_KV_Q8=1`), `IE_SALUKI_KERNELS=engine\build\ie_saluki_kernels.hsaco`, and the same DFlash environment variables above.
 
 ## Chat, vision and tools
 
@@ -105,15 +113,15 @@ $r.usage
 - Exact **Q4_K token embedding** kernel (`ie_muse_embed_q4k`, batched for verify/prefill) reads the original 144-byte Q4_K blocks directly instead of building a Q8_0 requant copy, saving ~672 MB VRAM.
 - **Fused Muse attention:** attention splits/merge kernels apply the sigmoid attention gate and quantize the output to Q8 in the same launch as the attention reduction, removing separate `OP_GATE` and `OP_QUANT` launches. The single-pass Q8-KV kernel now issues all eight K and V LDS loads before the WMMA chain, hiding LDS latency: 262K attention fell from 356.9 to 336.5 ms/chunk and the direct 262,144-token prefill rose from 1,186 to 1,210 t/s. The dead-f32-output NULL guard was fixed for the fused gate path.
 - **Fused RMSNorm/residual graph:** `RMSNORM_ADD` multithreaded kernels combine post-attention and post-FFN RMSNorm plus residual add, cutting per-layer launch count.
-- **Q4 KV 256K prefill and Muse FA Q4:** the 4-bit KV cache is supported on all 52 Muse layers, and the Muse fused-attention split/merge kernels (`ie_muse_attn_split`, `ie_muse_attn_q8`, `ie_muse_attn_merge`) now read the 80-byte Q4 record (64 nibble bytes + 16 bytes of fp16 `(d, m)` pairs per head) as well as Q8. Q4 KV saves 822 MB VRAM and raises 15.5K decode from 26.5-29 t/s (Q8) to 45.9 t/s; 62K decode is 17.0 t/s and 124K decode is 10.8 t/s. The launcher now uses `IE_KV_GROW=1` with chunk 512 so the Q4 KV is mapped as the context grows; `IE_KV_GROW=0` preallocates the full 270,336-position Q4 KV and remains available for 256K long-context runs. Exact per-256 raw activation requantization and Saluki raw GEMM kernels handle large prompt chunks.
+- **Q4 KV 256K prefill and Muse FA Q4:** the 4-bit KV cache is supported on all 52 Muse layers, and the Muse fused-attention split/merge kernels (`ie_muse_attn_split`, `ie_muse_attn_q8`, `ie_muse_attn_merge`) now read the 80-byte Q4 record (64 nibble bytes + 16 bytes of fp16 `(d, m)` pairs per head) as well as Q8. In earlier runs, Q4 KV saved 822 MB VRAM and raised 15.5K decode from 26.5-29 t/s (Q8) to 45.9 t/s; 62K decode was 17.0 t/s and 124K decode was 10.8 t/s. Exact per-256 raw activation requantization and Saluki raw GEMM kernels handle large prompt chunks.
 
 ## Performance
 
-See the [December 25 measurements](benchmarks-2026-12-25.md) for current prefill, decode, and TTFT.
+See [resident inference measurements](resident-inference.md) and [earlier December 25 runs](benchmarks-2026-12-25.md).
 
 ### Historical measurements
 
-Measured on Windows 11, AMD RX 9070 XT 16 GiB, Ryzen 7 5700G, 32 GiB RAM, through the final binaries at the defaults above (270,336 Q4 context, Meta INT4-Q4_K DFlash, Q8 mmproj, chunk 512, IE_KV_GROW=1; desktop apps using ~2.2-2.6 GB VRAM):
+Measured on Windows 11, AMD RX 9070 XT 16 GiB, Ryzen 7 5700G, 32 GiB RAM, with the earlier launcher settings (270,336 Q4 context, Meta INT4-Q4_K DFlash, Q8 mmproj, chunk 512, IE_KV_GROW=1; desktop apps using ~2.2-2.6 GB VRAM):
 
 | Benchmark | Result |
 |---|---:|
@@ -121,7 +129,7 @@ Measured on Windows 11, AMD RX 9070 XT 16 GiB, Ryzen 7 5700G, 32 GiB RAM, throug
 | Code decode, 64 tokens, temp 0, DFlash | **109-151 t/s** warm (short-context; default Meta INT4-Q4_K); earlier chunk 1024 + prealloc 131-144 t/s |
 | Prose decode, 256 tokens, temp 0, DFlash | **not re-measured clean**; earlier chunk 1024 + prealloc 72-76 t/s |
 | Decode at 15.5K context, 23 tokens, temp 0, DFlash | **59.1 t/s** with Q4 KV (chunk 512 + grow) |
-| 42K recall (42,198 tokens) | exact `LARCH-7815`; **1,685 t/s** prefill (25.2 s), **61.1 t/s** decode; crosses the 26,624-token threshold |
+| 42K recall (42,198 tokens) | exact `LARCH-7815`; **1,685 t/s** prefill (25.2 s), **61.1 t/s** decode |
 | 256K recall | earlier Q8 run: **266,198 tokens**, exact `LARCH-7815`, **844-908 t/s** prefill, **3.5-3.7 t/s** decode; Q4 124K earlier 1,417 t/s / 10.8 t/s; 256K Q4 not re-measured |
 | Q4 KV quality (599-token natural text) | mean KL **0.0329**, median 0.0144, p90 0.0726, p99 0.2297, max 1.80; same top token **90.64%**; PPL **3.2986** vs **3.3079** Q8 |
 
@@ -142,4 +150,4 @@ Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8090/v1/chat/completions' 
 .\xvi.exe --stop
 ```
 
-For the 256K recall test, generate a 19,000-record inventory prompt with the special code `LARCH-7815` near the start (the Muse tokenizer gives 266,198 tokens for this template) and confirm the server reports the full prompt token count and returns only the code.
+Check `context_length` before attempting the historical 256K recall test. Allow room for the answer and verification. Generate a 19,000-record inventory prompt with the special code `LARCH-7815` near the start (the Muse tokenizer gives 266,198 tokens for this template) and confirm the server reports the full prompt token count and returns only the code.

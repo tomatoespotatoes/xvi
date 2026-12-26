@@ -156,6 +156,10 @@ void gpu_vis_launch(void *fn, unsigned gx, unsigned gy, unsigned gz, unsigned bx
 void gpu_vis_sync(void);
 void gpu_vis_mem_info(size_t *free_b, size_t *total_b);
 int gpu_vis_dxgi_info(uint64_t *usage_out, uint64_t *budget_out);
+/* DXGI can be queried from /stats after GPU initialization. Device
+ * allocation accounting is owned by the engine thread. */
+int gpu_vram_info(uint64_t *local, uint64_t *budget, uint64_t *nonlocal);
+uint64_t gpu_device_bytes(void);
 
 /* CPU: the same algorithm and the same work split as the GPU kernels. */
 backend *cpu_open(const model *m, const graph *g);

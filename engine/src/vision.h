@@ -19,6 +19,7 @@ typedef struct {
   uint64_t hash;   /* content hash of the encoded image bytes (for prompt cache matching) */
   int owned;       /* 1: free(embd) in vision_emb_free; 0: borrowed from cache */
   struct vis_cache_ent *cache_ent; /* the cache entry of a borrowed embedding (NULL: none) */
+  int vram_limited; /* scratch allocation would exceed the live device budget */
 } vision_emb;
 
 /* Open an mmproj GGUF file. hsaco_hint (e.g. build/ie_kernels.hsaco, or NULL) is used

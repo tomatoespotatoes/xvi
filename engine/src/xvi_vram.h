@@ -22,8 +22,8 @@ static int xvi_vram_adapter_usable(int count, const DXGI_ADAPTER_DESC1 *selected
     return count == 1 && selected->DedicatedVideoMemory >= (uint64_t)8 * 1024 * 1024 * 1024;
 }
 
-/* Sample the sole non-software AMD adapter with at least 8 GiB; leave defaults unchanged if ambiguous. */
-static int xvi_vram_sample(uint64_t *capacity, uint64_t *used) {
+/* Refuse an ambiguous adapter or missing counters in guarded mode. */
+static int xvi_vram_sample(uint64_t *capacity, uint64_t *used, LUID *luid) {
     IDXGIFactory1 *factory = NULL;
     DXGI_ADAPTER_DESC1 selected = {0};
     int adapters = 0, ok = 0;
@@ -68,6 +68,7 @@ static int xvi_vram_sample(uint64_t *capacity, uint64_t *used) {
         ++found;
     }
     if (found) {
+        *luid = selected.AdapterLuid;
         *capacity = (uint64_t)selected.DedicatedVideoMemory;
         *used = sum > *capacity ? *capacity : sum;
         ok = 1;
@@ -77,70 +78,53 @@ done:
     PdhCloseQuery(query);
     return ok;
 }
-/* Estimate resident needs; a failed or ambiguous sample preserves the old default. */
-static int xvi_file_bytes(const wchar_t *path, uint64_t *size) {
-    WIN32_FILE_ATTRIBUTE_DATA data;
-    if (!GetFileAttributesExW(path, GetFileExInfoStandard, &data)) return 0;
-    if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return 0;
-    *size = ((uint64_t)data.nFileSizeHigh << 32) | data.nFileSizeLow;
-    return 1;
-}
-static uint64_t xvi_muse_resident_need(uint64_t base, uint64_t draft, int ctx, int q4) {
-    uint64_t tokens = ctx > 65536 ? 65536 : (ctx > 0 ? (uint64_t)ctx : 0);
-    /* Model & drafter files, runtime/workspace headroom, plus up to 64K KV. */
-    uint64_t reserve = (uint64_t)(draft ? 1280 : 768) * 1024 * 1024 + tokens * (q4 ? 4368 : 7072);
-    if (base > UINT64_MAX - draft) return UINT64_MAX;
-    uint64_t files = base + draft;
-    if (files > UINT64_MAX - reserve) return UINT64_MAX;
-    return files + reserve;
-}
-static int xvi_muse_budget_ok(uint64_t cap, uint64_t used, uint64_t need) {
-    return used <= cap && cap - used >= need;
+
+/* The bundled GGUFs have fixed tensor layouts. Use measured RX 9070 XT
+ * working sets INCLUDING the native input embedding, SWA rings, scratch,
+ * and the selected draft head. GGUF file sizes also include unused tensors
+ * and omit some of these allocations. All units below are bytes or MiB. */
+#define XVI_MIB 1048576ULL
+#define XVI_MARGIN (928 * XVI_MIB)
+typedef struct {
+    int draft, ctx, chunk;
+    uint64_t need;
+} xvi_profile;
+
+static uint64_t xvi_resident_need(int muse, int draft, int q4, unsigned ctx, unsigned chunk) {
+    uint64_t fixed = muse ? (draft ? 13440 : 11520) : (draft ? 13416 : 12960);
+    if (muse && !q4) fixed += 36;  /* 39 sliding-window layers */
+    if (chunk > 512) fixed += ((uint64_t)(chunk - 512) * (muse ? 480 : 400) + 1023) / 1024;
+    if (muse && chunk > 2048) fixed += q4 ? 49 : 83; /* 4096 -> 8192 ring */
+    /* 13 global Muse layers, or 10 Qwen layers plus QSA keys and scores.
+     * QSA is allocated to the final capacity on the resident path. */
+    const uint64_t per_token = muse ? 26u * (q4 ? 160u : 272u) : 20u * 544u + 330u + 128u;
+    return fixed * XVI_MIB + per_token * ctx + XVI_MARGIN;
 }
 
-enum { XVI_MUSE_NO_ROOM = -1, XVI_MUSE_DIRECT = 0, XVI_MUSE_DRAFT = 1 };
-
-static int xvi_muse_vram_mode(uint64_t cap, uint64_t used, uint64_t base, uint64_t draft_need) {
-    if (!xvi_muse_budget_ok(cap, used, base)) return XVI_MUSE_NO_ROOM;
-    return xvi_muse_budget_ok(cap, used, draft_need) ? XVI_MUSE_DRAFT : XVI_MUSE_DIRECT;
-}
-
-static int xvi_muse_requested_mode(uint64_t cap, uint64_t used, uint64_t direct_need,
-                                   uint64_t draft_need, int requested, int known_draft) {
-    if (requested > 0)
-        return known_draft && xvi_muse_budget_ok(cap, used, draft_need) ? XVI_MUSE_DRAFT : XVI_MUSE_NO_ROOM;
-    if (requested == 0 || !known_draft)
-        return xvi_muse_budget_ok(cap, used, direct_need) ? XVI_MUSE_DIRECT : XVI_MUSE_NO_ROOM;
-    return xvi_muse_vram_mode(cap, used, direct_need, draft_need);
-}
-static int xvi_muse_launch_mode(const wchar_t *base_path, const wchar_t *draft_path, int ctx, int q4,
-                                int requested, int gpu_override, int allow_paging) {
-    const int fallback = draft_path ? XVI_MUSE_DRAFT : XVI_MUSE_DIRECT;
-    if (allow_paging) {
-        fprintf(stderr, "xvi: Muse VRAM admission bypassed by --allow-vram-paging.\n");
-        return fallback;
+/* Respect explicit settings. Otherwise prefer the faster draft profile
+ * with room for 32K, then a direct profile. Fit the entire window, not
+ * just its first few chunks. Round automatic sizes down to a 4K boundary. */
+static xvi_profile xvi_fit(uint64_t available, int muse, int q4, int allow_draft,
+                           int requested, int ctx, int max_ctx, int chunk) {
+    const int first = allow_draft && requested != 0;
+    const int last = requested > 0;
+    for (int draft = first; draft >= last; --draft) {
+        const int preferred = chunk ? chunk : (muse ? 512 : 1024);
+        const int min_chunk = chunk ? chunk : 512;
+        const int floor = ctx ? ctx : (draft && requested < 0 ? 32768 : 16384);
+        for (int c = preferred; c >= min_chunk; c /= 2) {
+            if (draft && c < 16) continue;
+            if (xvi_resident_need(muse, draft, q4, floor, c) > available) continue;
+            int fit = ctx;
+            if (!fit) {
+                const uint64_t fixed = xvi_resident_need(muse, draft, q4, 0, c);
+                const uint64_t row = xvi_resident_need(muse, draft, q4, 1, c) - fixed;
+                const uint64_t rows = (available - fixed) / row;
+                fit = rows >= (uint64_t)max_ctx ? max_ctx : (int)(rows & ~4095ULL);
+            }
+            return (xvi_profile){draft, fit, c, xvi_resident_need(muse, draft, q4, fit, c)};
+        }
     }
-    uint64_t cap, used, base, draft;
-    if (gpu_override || !xvi_vram_sample(&cap, &used) || !xvi_file_bytes(base_path, &base)) {
-        fprintf(stderr, "xvi: Muse VRAM admission unavailable for this configuration; paging is possible.\n");
-        return fallback;
-    }
-    const uint64_t available = used <= cap ? cap - used : 0;
-    const double gib = 1073741824.0;
-    const int known_draft = draft_path && xvi_file_bytes(draft_path, &draft);
-    const uint64_t direct_need = xvi_muse_resident_need(base, 0, ctx, q4);
-    const uint64_t draft_need = known_draft ? xvi_muse_resident_need(base, draft, ctx, q4) : UINT64_MAX;
-    const int mode = xvi_muse_requested_mode(cap, used, direct_need, draft_need, requested, known_draft);
-    fprintf(stderr, "xvi: WDDM free %.2f GiB; Muse direct needs about %.2f GiB",
-            (double)available / gib, (double)direct_need / gib);
-    if (known_draft) fprintf(stderr, "; DFlash needs about %.2f GiB", (double)draft_need / gib);
-    fputs(".\n", stderr);
-    if (mode == XVI_MUSE_NO_ROOM)
-        fprintf(stderr, "xvi: this Muse profile risks paging. Free VRAM%s or explicitly pass --allow-vram-paging.\n",
-                requested > 0 && xvi_muse_budget_ok(cap, used, direct_need) ? " or use --draft off" : "");
-    else if (known_draft && mode == XVI_MUSE_DIRECT)
-        fprintf(stderr, "xvi: low VRAM headroom; using direct decode.\n");
-    return mode;
+    return (xvi_profile){0};
 }
-
 #endif

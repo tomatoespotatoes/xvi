@@ -22,6 +22,7 @@
 #include <time.h>
 
 #include "backend.h"
+#include "vram_guard.h"
 #include "common.h"
 #include "gen.h"
 #include "gguf.h"
@@ -204,6 +205,8 @@ typedef struct job {
   float **img_chw;     /* pre-decoded normalized CHW buffers from handle_chat (NULL on cache hit) */
   uint32_t *img_w, *img_h;
   uint64_t *img_hash;
+  double vram_checked;
+  int vram_stopped;
 } job;
 
 static pthread_mutex_t QM = PTHREAD_MUTEX_INITIALIZER;
@@ -328,6 +331,29 @@ static void stats_req_json(sbuf *b, const req_stats *r) {
   sb_json_str(b, r->finish, strlen(r->finish));
   sb_puts(b, "}");
 }
+/* The engine thread owns the ledger. Readers sample only its atomic total. */
+static int resident;
+static int vram_ready(void) {
+  uint64_t local, budget;
+  return !resident || (gpu_vram_info(&local, &budget, NULL) && vram_fits(local, budget, gpu_device_bytes(), 0));
+}
+static int vram_check(job *j) {
+  if (!resident) return 1;
+  if (j) {
+    if (j->vram_stopped) return 0;
+    const double now = mono_s();
+    if (j->vram_checked && now - j->vram_checked < 0.20) return 1;
+    j->vram_checked = now;
+  }
+  uint64_t local = 0, budget = 0, shared = 0;
+  const uint64_t required = gpu_device_bytes();
+  const int ok = gpu_vram_info(&local, &budget, &shared) && vram_fits(local, budget, required, 0);
+  if (!ok || (!j && getenv("IE_VRAM_TRACE")))
+    fprintf(stderr, "gpu: VRAM guard %s, device %.1f MiB, local %.1f MiB, budget %.1f MiB, nonlocal %.1f MiB\n",
+            ok ? "ok" : "blocked", required / 1048576.0, local / 1048576.0, budget / 1048576.0, shared / 1048576.0);
+  if (j && !ok) j->vram_stopped = 1;
+  return ok;
+}
 static void stats_json(sbuf *b) {
   pthread_mutex_lock(&SM);
   const live_stats lv = LIVE;
@@ -344,7 +370,17 @@ static void stats_json(sbuf *b) {
   sb_json_str(b, MODEL_ID, strlen(MODEL_ID));
   sb_printf(b, ",\"context_length\":%u,\"chunk_size\":%u,\"draft_tokens\":%u,\"backend\":", O.ctx, O.chunk, O.draft);
   sb_json_str(b, O.backend ? O.backend : "", O.backend ? strlen(O.backend) : 0);
-  sb_printf(b, ",\"ready\":%s,\"uptime_s\":%.1f", IS_READY ? "true" : "false", (double)(time(NULL) - T_START));
+  sb_printf(b, ",\"ready\":%s,\"uptime_s\":%.1f", vram_ready() ? "true" : "false", (double)(time(NULL) - T_START));
+  sb_printf(b, ",\"vram\":{\"guard\":%s", resident ? "true" : "false");
+  if (resident) {
+    uint64_t local = 0, budget = 0, shared = 0;
+    const uint64_t required = gpu_device_bytes();
+    const int fits = gpu_vram_info(&local, &budget, &shared) && vram_fits(local, budget, required, 0);
+    sb_printf(b, ",\"fits\":%s,\"device_bytes\":%llu,\"local_bytes\":%llu,\"budget_bytes\":%llu,\"nonlocal_bytes\":%llu",
+              fits ? "true" : "false", (unsigned long long)required, (unsigned long long)local,
+              (unsigned long long)budget, (unsigned long long)shared);
+  }
+  sb_puts(b, "}");
   sb_printf(b, ",\"live\":{\"busy\":%s,\"phase\":\"%s\",\"request_id\":%lu,\"prompt_tokens\":%u,\"prefill_processed\":%u,"
                "\"prefill_total\":%u,\"cached_tokens\":%u,\"prefill_tokens_per_second\":%.1f,\"completion_tokens\":%u,"
                "\"decode_tokens_per_second\":%.1f,\"ttft_ms\":%.1f,\"elapsed_ms\":%.1f}",
@@ -1073,6 +1109,7 @@ static void flush_text(job *j, int final) {
 }
 static int prefill_cancelled(void *ctx) {
   job *j = ctx;
+  if (!vram_check(j)) return 1;
   if (!j->dead && !peer_gone(j->fd)) return 0;
   j->finish = 2;
   return 1;
@@ -1106,6 +1143,7 @@ static int on_prefill(void *ctx, uint32_t done, uint32_t cached, double rate) {
 }
 static int on_tokens(void *ctx, const uint32_t *t, uint32_t n) {
   job *j = ctx;
+  if (!vram_check(j)) return 1;
   if (!j->t_first) {
     j->t_first = mono_s();
     j->ttft_ms = j->t_req > 0 ? (j->t_first - j->t_req) * 1000.0 : 0.0;
@@ -1204,6 +1242,11 @@ static void run_job(job *j) {
     return;
   }
   j->t_run0 = mono_s();
+  if (!vram_check(j)) {
+    http_error(j->fd, 503, "vram_pressure", "GPU memory budget insufficient. Free VRAM and retry. If still blocked, relaunch with --restart.");
+    return;
+  }
+  if (resident) j->gp.cancelled = prefill_cancelled;
   vision_emb *vembs = NULL;
   gen_img *gimgs = NULL;
   if (j->n_img_urls) {
@@ -1218,10 +1261,12 @@ static void run_job(job *j) {
           ? vision_encode_prepared(VIS, j->img_urls[k].url, j->img_urls[k].len, j->img_hash[k], chw,
                                    j->img_w[k], j->img_h[k], &vembs[k], verr, sizeof verr)
           : vision_encode_url(VIS, j->img_urls[k].url, j->img_urls[k].len, &vembs[k], verr, sizeof verr);
-      if (!ok) {
-        for (size_t z = 0; z < k; z++) vision_emb_free(&vembs[z]);
+      if (!ok || !vram_ready()) {
+        const int limited = ok || vembs[k].vram_limited;
+        for (size_t z = 0; z < k + (ok ? 1u : 0u); z++) vision_emb_free(&vembs[z]);
         free(vembs), free(gimgs);
-        http_error(j->fd, 400, "invalid_request_error", "image %zu: %s", k + 1, verr);
+        if (limited) http_error(j->fd, 503, "vram_pressure", "Insufficient GPU memory for image %zu. Reduce its size or free VRAM.", k + 1);
+        else http_error(j->fd, 400, "invalid_request_error", "image %zu: %s", k + 1, verr);
         return;
       }
     }
@@ -1305,6 +1350,18 @@ static void run_job(job *j) {
     for (size_t z = 0; z < j->n_img_urls; z++) vision_emb_free(&vembs[z]);
     free(vembs), free(gimgs);
     j->gp.imgs = NULL, j->gp.n_imgs = 0;
+  }
+
+  if (j->vram_stopped) {
+    if (j->stream) {
+      sbuf err = {0};
+      sb_puts(&err, "data: {\"error\":{\"type\":\"vram_pressure\",\"message\":\"GPU memory budget dropped. Free VRAM and retry. If still blocked, relaunch with --restart.\"}}\n\ndata: [DONE]\n\n");
+      sse_send(j, &err);
+      if (PACE) pace_drain();
+    } else http_error(j->fd, 503, "vram_pressure", "GPU memory budget dropped. Free VRAM and retry. If still blocked, relaunch with --restart.");
+    for (int i = 0; i < TCS_MAX; i++) sb_free(&j->tcs_sent[i]);
+    stats_job_done(j, &st, "vram_pressure");
+    return;
   }
 
   /* tool calls: the text from the first <tool_call> (Qwen4/...) or the ATEM recipient messages (Muse) */
@@ -1514,6 +1571,8 @@ static void *engine_main(void *arg) {
   (void)arg;
   load_progress("loading GGUF", 1.0);
   const int gpu = !strcmp(O.backend, "gpu");
+  resident = getenv("IE_RESIDENT_LUID") != NULL;
+  if (resident && !gpu) ie_die("resident profile requires --backend gpu");
   gguf_open(&G, O.path);
     load_progress("loading layers", 4.0);
   const char *se = getenv("IE_STREAM");
@@ -1715,6 +1774,7 @@ static void *engine_main(void *arg) {
     if (STOP_IDS[i] >= 0) fprintf(stderr, " %lld", (long long)STOP_IDS[i]);
   fprintf(stderr, "%s\n", FLINT ? " (flint chat template)" : INKLING2 ? " (inkling2 chat template)" : "");
 
+  if (!vram_check(NULL)) ie_die("GPU memory pressure before warmup. Free VRAM or reduce --ctx");
   load_progress("warming up GPU", 97.0);
   if (gpu && !(getenv("IE_SERVE_WARMUP") && getenv("IE_SERVE_WARMUP")[0] == '0')) {
     uint32_t wT = gT;
@@ -1771,6 +1831,7 @@ static void *engine_main(void *arg) {
         gp.max_new = wD, gp.draft = O.draft, gp.pmin = O.pmin, gp.chunk = O.chunk;
         gp.cache = 0, gp.dry_reset = -1;
         gen_stats wst;
+        if (!vram_check(NULL)) ie_die("GPU memory pressure during warmup. Free VRAM or reduce --ctx");
         gen_run(&GC, wtoks[wi], wlens[wi], &gp, &wst);
         wsteps += wst.steps, wn_out += wst.n_out;
         wruns++;
@@ -1787,6 +1848,7 @@ static void *engine_main(void *arg) {
               wruns, wshort, wT, wfull, wD, O.draft, wsteps ? (double)wn_out / wsteps : 0.0, (mono_s() - wt0) * 1000.0);
   }
 
+  if (!vram_check(NULL)) ie_die("GPU memory pressure after warmup. Free VRAM or reduce --ctx");
   pthread_mutex_lock(&QM);
   IS_READY = 1;
   pthread_mutex_unlock(&QM);
@@ -2454,8 +2516,10 @@ static void *conn_main(void *arg) {
   if (!strcmp(r.method, "OPTIONS")) {
     http_reply(fd, 204, "text/plain", "", 0);
   } else if (!strcmp(p, "/health")) {
-    const int ready = engine_ready();
-    const char *b = ready ? "{\"status\":\"ok\"}" : "{\"status\":\"loading\"}";
+    const int loaded = engine_ready();
+    const int ready = loaded && vram_ready();
+    const char *b = ready ? "{\"status\":\"ok\"}" :
+                    loaded ? "{\"status\":\"vram_pressure\"}" : "{\"status\":\"loading\"}";
     http_reply(fd, ready ? 200 : 503, "application/json", b, strlen(b));
   } else if (!strcmp(p, "/load-progress")) {
     char lb[256];

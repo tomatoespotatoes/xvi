@@ -2273,7 +2273,7 @@ static void muse_wmma_gemm(const vision_ctx *vc, uint32_t wt, void *d_A, void *d
   ie_die("vision GPU WMMA: unsupported Muse weight type %u", wt);
 }
 
-static void vit_run_inkling2_gpu(vision_ctx *vc, const uint16_t *patches_f16, const float *pos_host,
+static int vit_run_inkling2_gpu(vision_ctx *vc, const uint16_t *patches_f16, const float *pos_host,
                                  uint32_t gw, uint32_t gh, float *out_host) {
   const uint32_t D = vc->dim, F = vc->ffn, nh = vc->n_head, hd = vc->hd;
   const uint32_t patch_in = 3u * vc->patch_size * vc->patch_size;
@@ -2340,6 +2340,7 @@ static void vit_run_inkling2_gpu(vision_ctx *vc, const uint16_t *patches_f16, co
   const size_t off_w1 = off; off += sz_slot1;
 
   uint8_t *d_arena = gpu_vis_alloc(off);
+  if (!d_arena) return 0;
   uint8_t *d_x = d_arena + off_x;
   uint8_t *d_h = d_arena + off_h;      /* Step 0: contiguous d_h + d_att holds pos_emb f32 (size >= N_pos*D*4) */
   uint8_t *d_att = d_arena + off_att;
@@ -2507,6 +2508,7 @@ static void vit_run_inkling2_gpu(vision_ctx *vc, const uint16_t *patches_f16, co
   gpu_vis_sync();
   gpu_vis_d2h(out_host, d_out, (size_t)n_tok * vc->proj_dim * 4u);
   gpu_vis_free(d_arena);
+  return 1;
 }
 
 /* ---- Muse-Glimmer-1.5 RDNA4 WMMA GPU ViT forward pass (single arena, async H2D) ---- */
@@ -2522,7 +2524,7 @@ static size_t muse_fill_mm(const vision_ctx *vc, const gguf_tensor *w, const ggu
   return align256(off);
 }
 
-static void vit_run_muse_gpu(vision_ctx *vc, const muse_host_prep *mp, float *out_host) {
+static int vit_run_muse_gpu(vision_ctx *vc, const muse_host_prep *mp, float *out_host) {
   const uint32_t D = vc->dim, F = vc->ffn, nh = vc->n_head, hd = vc->hd;
   const uint32_t gh = mp->gh, gw = mp->gw, N = mp->N, n_tok = mp->n_tok;
   const uint32_t mdim = 4u * D;
@@ -2586,7 +2588,7 @@ static void vit_run_muse_gpu(vision_ctx *vc, const muse_host_prep *mp, float *ou
   const size_t o_w1 = off; off += sz_slot;
 
   uint8_t *arena = gpu_vis_alloc(off);
-  if (!arena) ie_die("vision: out of GPU memory for Muse encoder (%zu bytes)", off);
+  if (!arena) return 0;
   uint8_t *d_x = arena + o_x;
   uint8_t *d_h = arena + o_h;      /* also merged adapter input after layers */
   uint8_t *d_q = arena + o_q;      /* also patches_f16 before layers, adapter mid */
@@ -2777,6 +2779,7 @@ static void vit_run_muse_gpu(vision_ctx *vc, const muse_host_prep *mp, float *ou
   gpu_vis_sync();
   gpu_vis_d2h(out_host, d_out, (size_t)n_tok * vc->proj_dim * 4u);
   gpu_vis_free(arena);
+  return 1;
 }
 
 /* ---- Qwen4 / Qwen3.5 Native gfx1151 WMMA GPU ViT forward pass (single arena + async H2D) ---- */
@@ -2844,7 +2847,7 @@ static void q4_i8_gemm(const vision_ctx *vc,
   }
 }
 
-static void vit_run_q4_wmma_q8_gpu(vision_ctx *vc, const float *rgb_chw, uint32_t W, uint32_t H, float *out_host) {
+static int vit_run_q4_wmma_q8_gpu(vision_ctx *vc, const float *rgb_chw, uint32_t W, uint32_t H, float *out_host) {
   const uint32_t P = vc->patch_size, D = vc->dim, F = vc->ffn, nh = vc->n_head, hd = vc->hd;
   const uint32_t gh = H / P, gw = W / P;
   const uint32_t N = gh * gw;
@@ -2883,6 +2886,7 @@ static void vit_run_q4_wmma_q8_gpu(vision_ctx *vc, const float *rgb_chw, uint32_
   const size_t off_rsin = off; off += sz_rsin;
 
   uint8_t *d_arena = gpu_vis_alloc(off);
+  if (!d_arena) return 0;
   uint8_t *d_x = d_arena + off_x;
   uint8_t *d_h = d_arena + off_h;
   uint8_t *d_att = d_arena + off_att;
@@ -2971,12 +2975,12 @@ static void vit_run_q4_wmma_q8_gpu(vision_ctx *vc, const float *rgb_chw, uint32_
   gpu_vis_sync();
   gpu_vis_d2h(out_host, d_out, (size_t)n_tok * vc->proj_dim * 4u);
   gpu_vis_free(d_arena);
+  return 1;
 }
 
-static void vit_run_q4_wmma_resident_gpu(vision_ctx *vc, const float *rgb_chw, uint32_t W, uint32_t H, float *out_host) {
+static int vit_run_q4_wmma_resident_gpu(vision_ctx *vc, const float *rgb_chw, uint32_t W, uint32_t H, float *out_host) {
   if (vc->q4_res_is_q8) {
-    vit_run_q4_wmma_q8_gpu(vc, rgb_chw, W, H, out_host);
-    return;
+    return vit_run_q4_wmma_q8_gpu(vc, rgb_chw, W, H, out_host);
   }
   const uint32_t P = vc->patch_size, D = vc->dim, F = vc->ffn, nh = vc->n_head, hd = vc->hd;
   const uint32_t gh = H / P, gw = W / P;
@@ -3010,6 +3014,7 @@ static void vit_run_q4_wmma_resident_gpu(vision_ctx *vc, const float *rgb_chw, u
   const size_t off_rsin = off; off += sz_rsin;
 
   uint8_t *d_arena = gpu_vis_alloc(off);
+  if (!d_arena) return 0;
   uint8_t *d_x = d_arena + off_x;
   uint8_t *d_h = d_arena + off_h;
   uint8_t *d_att = d_arena + off_att;
@@ -3078,12 +3083,12 @@ static void vit_run_q4_wmma_resident_gpu(vision_ctx *vc, const float *rgb_chw, u
   gpu_vis_sync();
   gpu_vis_d2h(out_host, d_out, (size_t)n_tok * vc->proj_dim * 4u);
   gpu_vis_free(d_arena);
+  return 1;
 }
 
-static void vit_run_q4_wmma_gpu(vision_ctx *vc, const float *rgb_chw, uint32_t W, uint32_t H, float *out_host) {
+static int vit_run_q4_wmma_gpu(vision_ctx *vc, const float *rgb_chw, uint32_t W, uint32_t H, float *out_host) {
   if (vc->d_q4_res) {
-    vit_run_q4_wmma_resident_gpu(vc, rgb_chw, W, H, out_host);
-    return;
+    return vit_run_q4_wmma_resident_gpu(vc, rgb_chw, W, H, out_host);
   }
   const uint32_t P = vc->patch_size, D = vc->dim, F = vc->ffn, nh = vc->n_head, hd = vc->hd;
   const uint32_t gh = H / P, gw = W / P;
@@ -3136,6 +3141,7 @@ static void vit_run_q4_wmma_gpu(vision_ctx *vc, const float *rgb_chw, uint32_t W
   const size_t off_w1 = off;   off += sz_slot1;
 
   uint8_t *d_arena = gpu_vis_alloc(off);
+  if (!d_arena) return 0;
   uint8_t *d_x = d_arena + off_x;
   uint8_t *d_h = d_arena + off_h;      /* Step 0: contiguous d_h + d_att holds pos_out f32 [N, D] */
   uint8_t *d_att = d_arena + off_att;
@@ -3286,6 +3292,7 @@ static void vit_run_q4_wmma_gpu(vision_ctx *vc, const float *rgb_chw, uint32_t W
   gpu_vis_sync();
   gpu_vis_d2h(out_host, d_out, (size_t)n_tok * vc->proj_dim * 4u);
   gpu_vis_free(d_arena);
+  return 1;
 }
 
 /* ---- Qwen3.5 / Qwen4 GPU ViT forward pass (single temporary arena, 0.0 MiB persistent VRAM) ---- */
@@ -3335,7 +3342,7 @@ static void gpu_ln(const vision_ctx *vc, const gguf_tensor *w, const gguf_tensor
   gpu_vis_launch(vc->k_ln, N, 1, 1, 256, 1, 1, args);
 }
 
-static void vit_run_gpu(const vision_ctx *vc, const float *patches_host, const float *pos_host,
+static int vit_run_gpu(const vision_ctx *vc, const float *patches_host, const float *pos_host,
                         const float *rcos_host, const float *rsin_host, uint32_t N, float *out_host) {
   const uint32_t D = vc->dim, F = vc->ffn, nh = vc->n_head, hd = vc->hd;
   const uint32_t patch_in = 3u * vc->patch_size * vc->patch_size;
@@ -3365,6 +3372,7 @@ static void vit_run_gpu(const vision_ctx *vc, const float *patches_host, const f
   const size_t off_out = off;  off += align256((size_t)n_tok * vc->proj_dim * 4u);
 
   uint8_t *d_arena = gpu_vis_alloc(off);
+  if (!d_arena) return 0;
   void *d_x = d_arena + off_x;
   void *d_h = d_arena + off_h;
   void *d_qf = d_arena + off_qf;
@@ -3421,6 +3429,7 @@ static void vit_run_gpu(const vision_ctx *vc, const float *patches_host, const f
 
   free(b_scratch);
   gpu_vis_free(d_arena);
+  return 1;
 }
 
 /* ---- CPU fallback (for --backend cpu, no-GPU environments, and exact parity reference) ---- */
@@ -4003,6 +4012,8 @@ static void vit_run_muse_cpu(const vision_ctx *vc, const muse_host_prep *mp, flo
 }
 
 int vision_encode_f32(vision_ctx *vc, const float *rgb_chw, uint32_t w, uint32_t h, vision_emb *out) {
+  int gpu_ok = 1;
+  out->vram_limited = 0;
   const uint32_t factor = vc->patch_size * vc->merge_size;
   if (!w || !h || (w % factor) != 0 || (h % factor) != 0) return 0;
   const uint32_t gh = h / vc->patch_size, gw = w / vc->patch_size;
@@ -4019,7 +4030,7 @@ int vision_encode_f32(vision_ctx *vc, const float *rgb_chw, uint32_t w, uint32_t
     muse_host_prep mp;
     if (vc->mod && vc->has_muse && !force_cpu) {
       muse_prepare_host(vc, rgb_chw, w, h, 1, &mp);
-      vit_run_muse_gpu(vc, &mp, embd);
+      gpu_ok = vit_run_muse_gpu(vc, &mp, embd);
     } else {
       muse_prepare_host(vc, rgb_chw, w, h, 0, &mp);
       vit_run_muse_cpu(vc, &mp, embd);
@@ -4031,7 +4042,7 @@ int vision_encode_f32(vision_ctx *vc, const float *rgb_chw, uint32_t w, uint32_t
       float *pos_emb = malloc((size_t)N * vc->dim * 4u);
       if (!patches_f16 || !pos_emb) ie_die("vision: out of memory");
       prep_inputs_inkling2_gpu(vc, rgb_chw, w, h, patches_f16, pos_emb);
-      vit_run_inkling2_gpu(vc, patches_f16, pos_emb, gw, gh, embd);
+      gpu_ok = vit_run_inkling2_gpu(vc, patches_f16, pos_emb, gw, gh, embd);
       free(pos_emb); free(patches_f16);
     } else {
       const uint32_t N_pos = N + 1u;
@@ -4048,7 +4059,7 @@ int vision_encode_f32(vision_ctx *vc, const float *rgb_chw, uint32_t w, uint32_t
     const char *q4w_env = getenv("IE_VIS_Q4_WMMA");
     const int use_q4_wmma = vc->mod && vc->has_q4_wmma && !force_cpu && !(q4w_env && q4w_env[0] == '0');
     if (use_q4_wmma) {
-      vit_run_q4_wmma_gpu(vc, rgb_chw, w, h, embd);
+      gpu_ok = vit_run_q4_wmma_gpu(vc, rgb_chw, w, h, embd);
     } else {
     float *patches = malloc((size_t)N * patch_in * 4u);
     float *pos_emb = malloc((size_t)N * vc->dim * 4u);
@@ -4058,7 +4069,7 @@ int vision_encode_f32(vision_ctx *vc, const float *rgb_chw, uint32_t w, uint32_t
 
     prep_inputs(vc, rgb_chw, w, h, patches, pos_emb, rcos, rsin);
     if (vc->mod && !force_cpu) {
-      vit_run_gpu(vc, patches, pos_emb, rcos, rsin, N, embd);
+      gpu_ok = vit_run_gpu(vc, patches, pos_emb, rcos, rsin, N, embd);
     } else {
       float *x0 = malloc((size_t)N * vc->dim * 4u);
       if (!x0) ie_die("vision: out of memory");
@@ -4080,6 +4091,11 @@ int vision_encode_f32(vision_ctx *vc, const float *rgb_chw, uint32_t w, uint32_t
     }
   }
 
+  if (!gpu_ok) {
+    free(embd);
+    out->vram_limited = 1;
+    return 0;
+  }
   out->embd = embd;
   out->n_tok = n_tok;
   out->nx = nx;
@@ -4208,6 +4224,7 @@ int vision_encode_prepared(vision_ctx *vc, const char *url, size_t len, uint64_t
   const double dt = now_ms() - t0;
   free(chw);
   if (!ok) {
+    out->vram_limited = tmp.vram_limited;
     snprintf(err, errn, "vision encode failed for %ux%u", ow, oh);
     return 0;
   }
@@ -4260,6 +4277,7 @@ int vision_encode_url(vision_ctx *vc, const char *url, size_t len, vision_emb *o
   const double dt = now_ms() - t0;
   free(chw);
   if (!ok) {
+    out->vram_limited = tmp.vram_limited;
     snprintf(err, errn, "vision encode failed for %ux%u", ow, oh);
     return 0;
   }

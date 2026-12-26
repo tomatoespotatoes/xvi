@@ -1,17 +1,30 @@
-# Glimmer VRAM-aware launch selection (Windows)
+# Windows VRAM policy for Qwen4 and Muse
 
-Muse now checks system-wide Windows dedicated GPU memory before selecting a launch profile. It estimates model weights, up to 64K KV, and runtime/prefill headroom. Automatic mode prefers DFlash when it fits, uses direct decode when only that fits, and refuses to launch if neither fits. For the tested Q4, 512-chunk profile, the estimated thresholds are about **11.53 GiB direct** and **13.78 GiB with DFlash**.
+`xvi.exe` and the batch launchers size each new server against free dedicated GPU memory. `--dry-run` previews the decision without loading weights. When a managed server already occupies the port, the launcher checks whether a replacement could fit after reclaiming its reported local memory. The final estimate uses a fresh sample after shutdown. A compatible running server keeps its settings. Use `--restart` to fit a new profile.
 
-An explicit `--draft off` or `--draft on` chooses a profile without bypassing the VRAM check. `--allow-vram-paging` is a separate explicit override. If the selected GPU or Windows counters cannot be identified, the launcher warns and uses the requested mode instead of inventing a memory estimate. Existing servers retain their choices until restarted.
+## How the launcher chooses a profile
 
-This is startup admission, not a reservation or a runtime cap. Other apps can take memory after startup; contexts beyond the first 64K tokens and larger prefill chunks may need more memory. Use `--dry-run` to see the decision without loading the model.
+1. The launcher checks Windows dedicated usage counters for a single hardware AMD adapter with at least 8 GiB of dedicated memory. Ambiguous adapters, explicit GPU selection overrides and missing counters block guarded startup.
+2. It budgets for the transformer, embeddings, scratch space, optional drafter, the entire selected KV cache and 928 MiB of headroom. Qwen4 includes the sparse attention index. Muse includes its sliding-window rings.
+3. With automatic settings it tries DFlash first if the drafter is installed and at least 32,768 tokens fit. Otherwise it tries direct decoding with at least 16,384 tokens. Qwen4 tries 1,024-token chunks before 512 for each mode. Muse uses 512. The chosen window is rounded down to a multiple of 4,096 tokens, up to 270,336.
+4. Explicit `--ctx N`, `--chunk N` and `--draft on` or `--draft off` constrain the selection. An explicit window replaces the automatic minimum. With `--draft on` and automatic context the minimum is 16,384. If no profile fits, free GPU memory or relax the requested settings.
 
-## Reproduction on RX 9070 XT, 16 GiB
+## What stays on the GPU
+
+The launcher disables layer offload and preallocates device KV for the chosen window. Token embeddings, transformer weights and any enabled drafter stay allocated until shutdown. Qwen4 still gathers rows from its CPU-mapped Engram/PLE table. Prompt checkpoints and I/O use host memory. Image encoding reuses prefill memory when possible. Any additional GPU buffers must fit the budget.
+
+The server checks its tracked allocations against Windows local usage and requires 128 MiB of remaining process budget around warmup and during inference. Windows can evict allocations between samples. If `/health` reports HTTP 503 with status `vram_pressure`, free VRAM and retry. See [server diagnostics](../engine/SERVE.md#vram-diagnostics) and [resident inference measurements](resident-inference.md).
+
+`--allow-vram-paging` disables both launch and runtime checks. It restores the previous 270,336-token default and on-demand KV growth, including Qwen4 host staging for long contexts. These settings can cause substantial paging.
+
+## Historical pressure test on an RX 9070 XT with 16 GiB
+
+The earlier Muse policy estimated only the first 64K of KV. Its Q4 startup thresholds were about 11.53 GiB for direct decoding and 13.78 GiB with DFlash.
 For one uncached 3401-token prompt at temperature 0, a temporary GPU allocation created about 0.98 GiB of additional WDDM usage. Forced DFlash measured 79 prefill tokens/s, 11.1 decode tokens/s and 43.0 s TTFT; auto selection chose direct decode and measured 1841, 49.1 and 1.848 s respectively. The 21-token greedy answer was identical in this test. This is one workload, not a quality or performance guarantee. Without the added pressure, the draft baseline was about 1715 prefill and 72 decode tokens/s, illustrating the speed/headroom tradeoff.
 The controlled logs are `logs/skydive-pressure-forced-draft-20261225.log` and `logs/skydive-pressure-auto-20261225.log`. The temporary allocation and test servers were stopped after measurement. The estimator boundary tests are in `engine/tests/xvi_vram_test.c`.
 
 ## Historical quality and deployment checks (before v1.3.1)
 A separate 169-prompt-token, 128-completion-token temperature-0 request differed between direct and DFlash, although both responses were coherent. Direct repeated identically after a restart with zero cached tokens; DFlash repeated identically with 168 cached prompt tokens. This is not proof of exact equivalence or general quality. The outputs are in logs/skydive-quality-direct-20261225.json and logs/skydive-quality-draft-20261225.json.
-The tested build is installed as xvi.exe. The previous binary is preserved at logs/xvi-before-skydive-20261225.exe (hash checked). The three Glimmer launchers retain their existing settings but no longer force --draft on; arguments after the launcher can override the choice. A restart test sampled 13.86 GiB free after stopping the old test server, against a 13.78 GiB draft estimate, and selected DFlash.
+In that earlier build the three Glimmer launchers stopped forcing `--draft on`. A restart test sampled 13.86 GiB free after stopping the old test server, against a 13.78 GiB draft estimate, and selected DFlash.
 
 The default Glimmer batch launcher was smoke-tested on port 18091: it selected DFlash with 13.85 GiB free. A 169-token prompt / 128-token completion returned 63.4 decode tokens/s, 1148 prefill tokens/s and 147 ms TTFT with zero cached tokens; its text matched the earlier forced-DFlash sample. Adapter-selection unit tests cover a sole qualifying GPU, a small GPU, software and non-AMD adapters, and two AMD adapters in both orders.

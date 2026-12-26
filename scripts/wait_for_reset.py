@@ -227,6 +227,7 @@ def self_test() -> int:
 
     namespace = parse_args(["--session", "abc", "--prompt", "Continue", "--check-interval", "30"])
     assert namespace.session == "abc" and namespace.prompt == "Continue" and namespace.check_interval == 30
+    assert parse_args(["--prompt-file", "p.txt"]).prompt_file == "p.txt"
     print("self-test passed")
     return 0
 
@@ -235,6 +236,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--session", help="Codex session id to resume (UUID)")
     ap.add_argument("--prompt", default="Continue", help="prompt to send on reset (default: Continue)")
+    ap.add_argument("--prompt-file", default=None, help="read the prompt from this UTF-8 file instead of --prompt")
     ap.add_argument("--check-interval", type=float, default=60.0, help="seconds between usage checks (default 60)")
     ap.add_argument("--max-wait-minutes", type=float, default=0.0, help="give up after this many minutes; 0 = no limit")
     ap.add_argument("--auth", default=None, help="path to auth.json (default ~/.codex/auth.json)")
@@ -259,6 +261,13 @@ def main(argv: list[str] | None = None) -> int:
         log(f"token expires {exp:%Y-%m-%d %H:%M:%S} (now {dt.datetime.now():%Y-%m-%d %H:%M:%S})")
 
     codex = args.codex or find_codex()
+
+    if args.prompt_file:
+        with open(args.prompt_file, "r", encoding="utf-8") as fh:
+            args.prompt = fh.read().strip()
+        if not args.prompt:
+            log(f"prompt file is empty: {args.prompt_file}")
+            return 1
 
     if args.status:
         try:

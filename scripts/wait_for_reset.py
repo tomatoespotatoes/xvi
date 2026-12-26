@@ -305,6 +305,9 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
         try:
+            # Reload auth.json every attempt: the Codex app may rotate the
+            # access token while we wait, and a stale token would 401.
+            auth = load_auth(apath)
             info = parse_usage(fetch_usage(auth))
             ready = info["allowed"] or (
                 info["limit_reached"] is False
@@ -323,6 +326,15 @@ def main(argv: list[str] | None = None) -> int:
             log("usage window is open again; resuming the session")
             rc = send_resume(codex, args.session, args.prompt, args.cwd)
             log(f"codex exec resume exited with {rc}")
+            if rc != 0 and not args.loop_forever:
+                # The window may still be busy (e.g. reset landed a second
+                # earlier); retry once after a short pause before giving up.
+                log(f"resume failed with rc={rc}; retrying once in 30s")
+                time.sleep(30)
+                rc = send_resume(codex, args.session, args.prompt, args.cwd)
+                log(f"retry exited with {rc}")
+                if rc != 0:
+                    return 1
             if not args.loop_forever:
                 return 0
             # keep watching and report when the window next fills up / resets

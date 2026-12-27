@@ -188,6 +188,19 @@ static struct { void *ptr; size_t bytes; } *device_alloc;
 static size_t device_n, device_cap;
 static _Atomic uint64_t device_bytes;
 uint64_t gpu_device_bytes(void) { return device_bytes; }
+
+/* Only the engine thread walks this ledger, between requests. A small
+ * read per HIP allocation keeps the driver working set active without
+ * rewriting weights, KV, or checkpoint state. No extra device storage. */
+int gpu_touch_allocations(void) {
+  unsigned char probe;
+  if (!guard_vram || !device_n) return 0;
+  for (size_t i = 0; i < device_n; ++i) {
+    if (device_alloc[i].bytes && H.Memcpy(&probe, device_alloc[i].ptr, 1, hipMemcpyDeviceToHost))
+      return 0;
+  }
+  return 1;
+}
 static void track_device(void *ptr, size_t bytes) {
   if (device_n == device_cap) {
     device_cap = device_cap ? 2 * device_cap : 256;
@@ -568,7 +581,7 @@ enum { K_EMBED_Q4, K_EMBED_F32, K_RMSNORM, K_QUANT, K_GEMV_Q4, K_GEMV_Q8, K_GEMV
 #undef IE_RSI_KERNEL
        K_GEMV_RAW_Q3K, K_GEMV_RAW_IQ4XS, K_GEMV_RAW_Q3K_TR4, K_GEMV_RAW_Q3K_TR8, K_GEMV_RAW_Q3K_TR16,
        K_GEMM_F32_BF16_G12, K_GEMM_KX_IQ4XS, K_GEMM_Q8R_T128,
-       K_GDN_SEQ_F16_GNORM,
+       K_GDN_SEQ_F16_GNORM, K_EMBED_IQ4NL_QWEN4,
        K_N };
 static const char *kname[] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "ie_quant_q8", "ie_gemv_q4q8", "ie_gemv_q8q8",
                                  "ie_gemv_f32", "ie_bias",      "ie_add",     "ie_swiglu",   "ie_rope",
@@ -790,7 +803,7 @@ static const char *kname[] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "ie_q
 #include "../kernels/rsi_registry.inc"
 #undef IE_RSI_KERNEL
                , "ie_gemv_raw_q3k", "ie_gemv_raw_iq4xs", "ie_gemv_raw_q3k_tr4", "ie_gemv_raw_q3k_tr8", "ie_gemv_raw_q3k_tr16", "ie_gemm_f32_bf16_g12",
-               "ie_gemm_kx_iq4xs", "ie_gemm_q8r_t128", "ie_gdn_seq_f16_gnorm"
+               "ie_gemm_kx_iq4xs", "ie_gemm_q8r_t128", "ie_gdn_seq_f16_gnorm", "ie_embed_iq4nl_qwen4"
 };
 _Static_assert(sizeof(kname) / sizeof(kname[0]) == (size_t)K_N, "enum K_* / kname[] length mismatch");
 static const uint8_t ink_bit[K_INK_END - K_INK_REL_ATTN_PF] = {
@@ -3867,7 +3880,8 @@ backend *gpu_open_progress(const model *m, const graph *g, const char *hsaco, vo
       if (H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) != 0) b->k[i] = NULL;
       continue;
     }
-    if (i == K_GEMM_F32_BF16_G12 || i == K_GEMM_KX_IQ4XS || i == K_GEMM_Q8R_T128 || i == K_GDN_SEQ_F16_GNORM) {
+    if (i == K_GEMM_F32_BF16_G12 || i == K_GEMM_KX_IQ4XS || i == K_GEMM_Q8R_T128 || i == K_GDN_SEQ_F16_GNORM ||
+        i == K_EMBED_IQ4NL_QWEN4) {
       if (H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) != 0) b->k[i] = NULL;
       continue;
     }
@@ -4663,7 +4677,12 @@ backend *gpu_open_progress(const model *m, const graph *g, const char *hsaco, vo
       }
     }
   }
-  if (b->kv_grow) {
+  /* A single Qwen4 K or V allocation at 270336 positions is 825 MiB.
+   * Give WDDM smaller allocations to place, and touch every layer during
+   * admission. Mode 2 owns full-sized device slabs, never growable VMM. */
+  const int fixed_layers = guard_vram && !b->kv_grow && !mk.on && kv >= (256u << 20) &&
+                           (m->arch == ARCH_QWEN4 || m->arch == ARCH_MUSE);
+  if (b->kv_grow || fixed_layers) {
     const uint32_t na = m->n_kvl ? m->n_kvl : 1u;
     b->kv_step = getenv("IE_KV_GROW_STEP") && atoi(getenv("IE_KV_GROW_STEP")) > 0 ? (u32)atoi(getenv("IE_KV_GROW_STEP")) : 4096u;
     b->kcl = calloc(na, sizeof(void *)), b->vcl = calloc(na, sizeof(void *));
@@ -4674,7 +4693,7 @@ backend *gpu_open_progress(const model *m, const graph *g, const char *hsaco, vo
     const size_t kv_pad = b->ink_glob_kv_mode ? 0u : 4u;
     const size_t va_rows = (size_t)g->n_ctx + kv_slack;
     b->kv_grow = 2; /* separate arrays unless VMM works (for mixed archs like inkling2, SWA stays compact in b->us) */
-    if (H.MemAddressReserve && H.MemCreate && H.MemMap && H.MemSetAccess && H.MemUnmap && H.MemRelease && H.MemAddressFree &&
+    if (!fixed_layers && H.MemAddressReserve && H.MemCreate && H.MemMap && H.MemSetAccess && H.MemUnmap && H.MemRelease && H.MemAddressFree &&
         H.MemGetAllocationGranularity && !(getenv("IE_KV_VMM") && getenv("IE_KV_VMM")[0] == '0')) {
       hipMemAllocProp prop = {1 /* pinned */, 0, 1 /* device */, 0, NULL, 0, 0, 0};
       size_t gran = 0;
@@ -4719,7 +4738,7 @@ backend *gpu_open_progress(const model *m, const graph *g, const char *hsaco, vo
       b->kcl[i] = slab_take(&b->us, rows * lrb + 4);
       b->vcl[i] = slab_take(&b->us, rows * lrb + 4);
     }
-    b->kv_cap = 0;
+    b->kv_cap = b->kv_grow == 2 ? g->n_ctx : 0u;
     kv_ensure(b, 1u);
     if (kv_trace_on())
       for (uint32_t i = 0; i < na; i++) {
@@ -4872,6 +4891,8 @@ backend *gpu_open_progress(const model *m, const graph *g, const char *hsaco, vo
     ie_die("Muse: rebuild the GPU code object for Q2_K embeddings");
   if (m->tok.kind == MAT_EMBED_Q4K && !b->k[K_MUSE_EMBED_Q4K])
     ie_die("Muse: rebuild the GPU code object for Q4_K embeddings");
+  if (m->tok.kind == MAT_IQ4NL && !b->k[K_EMBED_IQ4NL_QWEN4])
+    ie_die("Qwen4: rebuild the RDNA4 Q4 or Q8 code object for IQ4_NL embeddings");
   if (m->tok.kind == MAT_EMBED_BF16 && !b->k[K_EMBED_BF16_QWEN4])
     ie_die("IE_QWEN4_EMBED_BF16 requires the RDNA4 Q8 code object");
   upload_mat(b, &m->tok, &b->tok0, &b->tok1);
@@ -5528,7 +5549,7 @@ backend *gpu_open_progress(const model *m, const graph *g, const char *hsaco, vo
     fprintf(stderr, "gpu: KV cache mapped as the context grows (chunks of %zu MiB, steps of %u positions; IE_KV_GROW=0: one array of %u positions)\n",
             b->kv_chunk >> 20, b->kv_step, g->n_ctx);
   else if (b->kv_grow == 2)
-    fprintf(stderr, "gpu: KV cache in separate arrays per layer (no virtual memory in the runtime)\n");
+    fprintf(stderr, "gpu: fixed device KV arrays per layer (full context)\n");
   fprintf(stderr, "gpu: %u arrays uploaded (%u allocations), arena %u bytes, KV cache %zu bytes, linear state %zu bytes\n", b->nh,
           b->us.n, g->arena, 2 * kv, rbytes + sbytes + 2 * recbytes);
   { /* IE_KV_PREMAP=N: back the first N positions of the KV cache now, with every array uploaded and the GPU idle */
@@ -5642,15 +5663,15 @@ backend *gpu_open_progress(const model *m, const graph *g, const char *hsaco, vo
         b->k[K_QSA_Q_NORM_ROPE] && b->k[K_QSA_KPOOL_NORM_ROPE] &&
         b->k[K_QSA_SCORE_T1] && b->k[K_QSA_SCORE_MT] && b->k[K_QSA_TOPK_P1] &&
         b->k[K_QSA_TOPK_CUT1] && b->k[K_QSA_TOPK_GATHER] && b->k[K_QSA_TOPK_FIN] && b->k[K_ATTN_DSA_TOK];
-    const int qsa_q8 = b->kvq8 && !b->kvrot && b->k[K_ATTN_DSA_TOK_V2] &&
+    const int qsa_quant = (b->kvq8 || b->kvq4) && !b->kvrot && b->k[K_ATTN_DSA_TOK_V2] &&
         b->k[K_QSA_Q_NORM_ROPE_I8] && b->k[K_QSA_KPOOL_NORM_ROPE_I8] && b->k[K_QSA_SCORE_T1_I8] &&
         b->k[K_QSA_SCORE_MT_I8] && b->k[K_QSA_TOPK_P1_CUT1_U16] && b->k[K_QSA_TOPK_GFIN_U16];
     if (!(de && de[0] == '0') && m->arch == ARCH_QWEN4 && m->n_idx_layers > 0u &&
-        m->hd == 256u && m->n_head == m->n_kv * 8u && b->k[K_QSA_QK_PROJ_BF16] && (qsa_f16 || qsa_q8)) {
-      if (qsa_q8 && g->T + 4u > IE_QSA_RAW_ROWS) ie_die("QSA: prompt chunk exceeds the raw key ring");
+        m->hd == 256u && m->n_head == m->n_kv * 8u && b->k[K_QSA_QK_PROJ_BF16] && (qsa_f16 || qsa_quant)) {
+      if (qsa_quant && g->T + 4u > IE_QSA_RAW_ROWS) ie_die("QSA: prompt chunk exceeds the raw key ring");
       /* One shared spill region for 16x512 selections, then a separate
        * direct-mapped cache per layer. Both alias the inactive staging area. */
-      if (qsa_q8 && b->kv_stage[0] && b->k[K_QSA_CACHE_Q8] && m->n_kv == 2u && g->n_ctx / 4u > 8192u) {
+      if (b->kvq8 && b->kv_stage[0] && b->k[K_QSA_CACHE_Q8] && m->n_kv == 2u && g->n_ctx / 4u > 8192u) {
         b->kv_slots = (g->n_ctx / 4u - 8192u) / b->kv_host_layers;
         if (b->kv_slots) {
           b->kv_tags = slab_take(&b->us, (size_t)b->kv_slots * b->kv_host_layers * sizeof(uint64_t));
@@ -5692,7 +5713,9 @@ backend *gpu_open_progress(const model *m, const graph *g, const char *hsaco, vo
     }
   }
   if (guard_vram) {
-    if (b->kv_grow || b->kv_host_layers || n_shost) ie_die("resident profile requires device weights and fixed GPU KV");
+    if (m->arch == ARCH_QWEN4 && b->kvq4 && m->n_idx_layers && g->n_ctx > 65536u && !b->dsa_on)
+      ie_die("Qwen4: resident long-context Q4 KV requires the sparse indexer and updated Q4 kernels");
+    if ((b->kv_grow && !fixed_layers) || b->kv_host_layers || n_shost) ie_die("resident profile requires device weights and fixed GPU KV");
     if (b->dsa_on) {
       /* Prepare index buffers once, outside timed requests. This also
        * avoids old+new copies and one stream fence per attention layer. */
@@ -7161,8 +7184,8 @@ static void dsa_refresh_cfg(gpu_backend *b) {
   const char *tv2_e = getenv("IE_DSA_TOK_V2");
   const int want_tv2 = !(tv2_e && tv2_e[0] == '0');
   b->dsa_tok_v2 = want_tv2 && b->k[K_ATTN_DSA_TOK_V2];
-  /* The RDNA4 Q8 module has the i8 scorer and v2 gather only. */
-  if (b->kvq8 && (!b->dsa_i8 || !b->dsa_tok_v2)) b->dsa_on = 0;
+  /* The RDNA4 quantized modules have the i8 scorer and v2 gather only. */
+  if ((b->kvq8 || b->kvq4) && (!b->dsa_i8 || !b->dsa_tok_v2)) b->dsa_on = 0;
   b->dsa_tc_max = b->dsa_i8 ? 128u : 64u;
   if (b->dsa_i8 != old_i8) {
     if (b->dsa_cap || b->dsa_tcap || b->dsa_scap) HIP(H.StreamSynchronize(cur_stream));
@@ -7241,23 +7264,23 @@ static void dsa_ensure_pos(gpu_backend *b, u32 need) {
   const u32 nk = m->n_kvl ? m->n_kvl : 1u;
   for (u32 kvi = 0; kvi < nk; kvi++) {
     if (!b->dsa_wqk[kvi]) continue;
-    /* Only the pooled rows need to grow. On gfx12 Q8, the projection and
+    /* Only the pooled rows need to grow. On gfx12 Q4/Q8, the projection and
      * pooling kernels share the same ring across all chunk boundaries. */
-    uint16_t *nr = b->kvq8 ? b->dsa_kraw[kvi] : NULL;
-    if (!nr) HIP(H.Malloc((void **)&nr, (size_t)(b->kvq8 ? IE_QSA_RAW_ROWS : ncap) * 128u * sizeof(uint16_t)));
+    uint16_t *nr = (b->kvq8 || b->kvq4) ? b->dsa_kraw[kvi] : NULL;
+    if (!nr) HIP(H.Malloc((void **)&nr, (size_t)((b->kvq8 || b->kvq4) ? IE_QSA_RAW_ROWS : ncap) * 128u * sizeof(uint16_t)));
     if (b->dsa_i8) {
       int8_t *nq = NULL;
       float *ns = NULL;
       HIP(H.Malloc((void **)&nq, (size_t)(ncap / 4u + 1u) * 128u * sizeof(int8_t)));
       HIP(H.Malloc((void **)&ns, (size_t)(ncap / 4u + 1u) * sizeof(float)));
       if (old_cap > 0u) {
-        if (!b->kvq8) HIP(H.MemcpyAsync(nr, b->dsa_kraw[kvi], (size_t)old_cap * 128u * sizeof(uint16_t), hipMemcpyDeviceToDevice, cur_stream));
+        if (!b->kvq8 && !b->kvq4) HIP(H.MemcpyAsync(nr, b->dsa_kraw[kvi], (size_t)old_cap * 128u * sizeof(uint16_t), hipMemcpyDeviceToDevice, cur_stream));
         HIP(H.MemcpyAsync(nq, b->dsa_kpool_q[kvi], (size_t)(old_cap / 4u) * 128u * sizeof(int8_t), hipMemcpyDeviceToDevice, cur_stream));
         HIP(H.MemcpyAsync(ns, b->dsa_kpool_s[kvi], (size_t)(old_cap / 4u) * sizeof(float), hipMemcpyDeviceToDevice, cur_stream));
       }
       if (b->dsa_kraw[kvi]) {
         HIP(H.StreamSynchronize(cur_stream));
-        if (!b->kvq8) H.Free(b->dsa_kraw[kvi]);
+        if (!b->kvq8 && !b->kvq4) H.Free(b->dsa_kraw[kvi]);
         H.Free(b->dsa_kpool_q[kvi]);
         H.Free(b->dsa_kpool_s[kvi]);
       }
@@ -7268,12 +7291,12 @@ static void dsa_ensure_pos(gpu_backend *b, u32 need) {
       uint16_t *np = NULL;
       HIP(H.Malloc((void **)&np, (size_t)(ncap / 4u + 1u) * 128u * sizeof(uint16_t)));
       if (old_cap > 0u) {
-        if (!b->kvq8) HIP(H.MemcpyAsync(nr, b->dsa_kraw[kvi], (size_t)old_cap * 128u * sizeof(uint16_t), hipMemcpyDeviceToDevice, cur_stream));
+        if (!b->kvq8 && !b->kvq4) HIP(H.MemcpyAsync(nr, b->dsa_kraw[kvi], (size_t)old_cap * 128u * sizeof(uint16_t), hipMemcpyDeviceToDevice, cur_stream));
         HIP(H.MemcpyAsync(np, b->dsa_kpool[kvi], (size_t)(old_cap / 4u) * 128u * sizeof(uint16_t), hipMemcpyDeviceToDevice, cur_stream));
       }
       if (b->dsa_kraw[kvi]) {
         HIP(H.StreamSynchronize(cur_stream));
-        if (!b->kvq8) H.Free(b->dsa_kraw[kvi]);
+        if (!b->kvq8 && !b->kvq4) H.Free(b->dsa_kraw[kvi]);
         H.Free(b->dsa_kpool[kvi]);
       }
       b->dsa_kraw[kvi] = nr;
@@ -7306,7 +7329,9 @@ static void dsa_ensure_t(gpu_backend *b, u32 T) {
 
 static void dsa_ensure_scores(gpu_backend *b, u32 n_pool) {
   if (!b->dsa_on || n_pool <= b->dsa_scap) return;
-  u32 ncap = b->dsa_scap ? b->dsa_scap : 4096u;
+  /* At fixed capacity a 256K prompt just crosses a power of two. No
+   * growth slack is needed once the complete score buffer is planned. */
+  u32 ncap = guard_vram ? n_pool : (b->dsa_scap ? b->dsa_scap : 4096u);
   while (ncap < n_pool) ncap *= 2u;
   ncap = (ncap + 127u) & ~127u;
   if (b->dsa_scores) {
@@ -7660,6 +7685,11 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
             void *args[] = {&A, &t0, &t1, &nb, &tok, &sc};
             launch(b, tm->kind == MAT_Q4 ? K_EMBED_Q4 : K_EMBED_Q8, 1, args);
           }
+        } else if (tm->kind == MAT_IQ4NL) {
+          u32 nb = tm->nb, os = 0;
+          void *nul = NULL;
+          void *args[] = {&A, &t0, &t1, &nb, &tok, &sc, &nul, &os};
+          launch(b, K_EMBED_IQ4NL_QWEN4, (nb + 63u) / 64u, args);
         } else if (tm->kind == MAT_RAWQ) {
           u32 cols = tm->cols, os = 0;
           void *nul = NULL;
@@ -10351,6 +10381,16 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
           u32 ns = (T <= 8u) ? 8u : (keys <= 2048u ? 40u : keys < 16384u ? 64u : 80u) / tiles;
           IE_RSI_ENV(muse_ns, "IE_MUSE_ATTN_NS", 8);
           if (T <= 8u && muse_ns > 0) ns = (u32)muse_ns;
+          /* Two KV heads x eight splits leave most of gfx1201 idle
+           * during long global scans. Keep short and SWA layers small.
+           * IE_MUSE_LONG_NS=8 restores the original global split count. */
+          if (T <= 8u && !win && keys >= 8192u) {
+            IE_RSI_ENV(muse_long_ns, "IE_MUSE_LONG_NS", 0);
+            if (muse_long_ns > 0) ns = (u32)muse_long_ns;
+            else if (ns == 8u) ns = keys < 32768u ? 32u : 64u;
+          }
+          /* The merge has one 32-lane wave with four scores per lane. */
+          if (ns > 128u) ns = 128u;
           if (ns > cap) ns = cap;
           if (ns > (keys + 15u) / 16u) ns = (keys + 15u) / 16u;
           const int m_gt = o->gt >= 0 && !b->kvrot;
@@ -10421,7 +10461,7 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
         if (b->dsa_on && o->layer >= 0 && m->l[o->layer].idx_kpool == 4u &&
             (b->dsa_i8 ? (b->dsa_kpool_q[kvi] != NULL) : (b->dsa_kpool[kvi] != NULL)) &&
             !(b->tr_on && o->layer == (int)m->n_layer) &&
-            !b->kvq4 && !b->kvrot && !mk.rec && hd == 256u && nhd == nkv * 8u) {
+            !b->kvrot && !mk.rec && hd == 256u && nhd == nkv * 8u) {
           const u32 n_pool_max = b->tr_on ? (pos >> 2) : ((pos + T) >> 2);
           const u32 dsa_min_pool = b->dsa_min_tok >> 2;
           if (n_pool_max > dsa_min_pool) {
@@ -10434,7 +10474,7 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
             u32 s_str = b->dsa_scap;
             u32 is_tr = b->tr_on ? 1u : 0u;
             void *trp = b->tr_on ? (void *)b->tr_dev : NULL;
-            const u32 aligned_kv = ((qst & 15u) == 0u && (((uintptr_t)A) & 15u) == 0u &&
+            const u32 aligned_kv = !b->kvq4 && !b->kvq8 && ((qst & 15u) == 0u && (((uintptr_t)A) & 15u) == 0u &&
                                     (((uintptr_t)kc) & 15u) == 0u && (((uintptr_t)vc) & 15u) == 0u);
             u32 c0_start = 0u;
             /* Dense-prefix fast-path: skip QSA scoring/Top-K for tokens < dsa_min_tok using FA v4_dk! */
@@ -16962,7 +17002,8 @@ static void run_ops(gpu_backend *b, uint32_t i0, uint32_t i1, const u32 *toks, u
       const op *oe = &g->ops[i];
       const mat *tm = oe->w ? oe->w : &b->m->tok;
       if ((tm->kind == MAT_Q8 && (!emb_ink || oe->escale <= 0.0f || oe->escale == 1.0f) && tm->nb > 0u) ||
-          ((tm->kind == MAT_EMBED_BF16 || tm->kind == MAT_EMBED_Q4K || tm->kind == MAT_RAWQ || tm->kind == MAT_F32) && !mk.rec &&
+          ((tm->kind == MAT_EMBED_BF16 || tm->kind == MAT_EMBED_Q4K || tm->kind == MAT_IQ4NL ||
+            tm->kind == MAT_RAWQ || tm->kind == MAT_F32) && !mk.rec &&
            b->ink_toks_dev && !nobatch && (tm->kind != MAT_F32 || b->k[K_EMBED_F32_T]))) {
         if (T > b->ink_toks_cap) {
           if (b->ink_toks_dev) H.Free(b->ink_toks_dev);
@@ -16991,6 +17032,11 @@ static void run_ops(gpu_backend *b, uint32_t i0, uint32_t i1, const u32 *toks, u
           u32 cols = tm->cols, unused = 0;
           void *ea[] = {&out, &t1, &cols, &unused, &b->ink_toks_dev, &os};
           launch_t(b, K_MUSE_EMBED_Q4K, cols / 256u, T, ea);
+        } else if (tm->kind == MAT_IQ4NL) {
+          u32 unused = 0;
+          float sc = oe->escale > 0.0f ? oe->escale : 1.0f;
+          void *ea[] = {&out, &t0, &t1, &nb, &unused, &sc, &b->ink_toks_dev, &os};
+          launch_t(b, K_EMBED_IQ4NL_QWEN4, (nb + 63u) / 64u, T, ea);
         } else if (tm->kind == MAT_EMBED_BF16) {
           u32 cols = tm->cols, unused = 0;
           float sc = oe->escale > 0.0f ? oe->escale : 1.0f;
@@ -19369,7 +19415,7 @@ static void gpu_snap(backend *bk, int save, int k, int hbuf, uint32_t pos) {
         }
       }
       if (ntail && b->snap_dsa_kraw[k]) {
-        const u32 base_row = b->kvq8 ? ie_qsa_raw_row(pos - ntail) : pos - ntail;
+        const u32 base_row = (b->kvq8 || b->kvq4) ? ie_qsa_raw_row(pos - ntail) : pos - ntail;
         const size_t tb = (size_t)ntail * 128u * sizeof(uint16_t);
         for (u32 i = 0; i < nk_d; i++) {
           if (!b->dsa_wqk[i] || !b->dsa_kraw[i] || base_row + ntail > b->dsa_cap) continue;
@@ -19378,7 +19424,7 @@ static void gpu_snap(backend *bk, int save, int k, int hbuf, uint32_t pos) {
         }
       }
     } else if (ntail && b->snap_dsa_pos[k] == pos && b->snap_dsa_kraw[k]) {
-      const u32 base_row = b->kvq8 ? ie_qsa_raw_row(pos - ntail) : pos - ntail;
+      const u32 base_row = (b->kvq8 || b->kvq4) ? ie_qsa_raw_row(pos - ntail) : pos - ntail;
       const size_t tb = (size_t)ntail * 128u * sizeof(uint16_t);
       dsa_ensure_pos(b, pos);
       for (u32 i = 0; i < nk_d; i++) {
@@ -20096,7 +20142,7 @@ static void gpu_synth_kv_seed(backend *bk, uint32_t synth_pos) {
   if (b->dsa_on) {
     dsa_ensure_pos(b, need);
     const u32 nk = m->n_kvl ? m->n_kvl : 1u;
-    const size_t raw_b = (size_t)(b->kvq8 ? IE_QSA_RAW_ROWS : synth_pos) * 128u * sizeof(uint16_t);
+    const size_t raw_b = (size_t)((b->kvq8 || b->kvq4) ? IE_QSA_RAW_ROWS : synth_pos) * 128u * sizeof(uint16_t);
     const size_t n_pb = (size_t)(synth_pos >> 2);
     const size_t pool_b = n_pb * 128u * (b->dsa_i8 ? sizeof(int8_t) : sizeof(uint16_t));
     const size_t pool_sb = n_pb * sizeof(float);
@@ -20484,8 +20530,8 @@ static void gpu_accept_tree(backend *bk, const uint8_t *path, uint32_t k) {
           const size_t lrb = kv_layer_rowb(b, L->kvi);
           for (int v = 0; v < 2; v++) CL(kv_ptr(b, v, L->kvi, (pos + f) % kl), kv_ptr(b, v, L->kvi, (pos + i) % kl), lrb);
           if (b->dsa_on && L->idx_kpool == 4u && b->dsa_kraw[L->kvi]) {
-            const u32 dst_row = b->kvq8 ? ie_qsa_raw_row(pos + f) : pos + f;
-            const u32 src_row = b->kvq8 ? ie_qsa_raw_row(pos + i) : pos + i;
+            const u32 dst_row = (b->kvq8 || b->kvq4) ? ie_qsa_raw_row(pos + f) : pos + f;
+            const u32 src_row = (b->kvq8 || b->kvq4) ? ie_qsa_raw_row(pos + i) : pos + i;
             CL(b->dsa_kraw[L->kvi] + (size_t)dst_row * 128u, b->dsa_kraw[L->kvi] + (size_t)src_row * 128u, 128u * sizeof(uint16_t));
           }
         }
@@ -20845,6 +20891,7 @@ static int op_kernel(const gpu_backend *b, const op *o) {
       const mat *tm = o->w ? o->w : &m->tok;
       if (tm->kind == MAT_RAWQ) return K_MUSE_EMBED_Q2K;
       if (tm->kind == MAT_EMBED_Q4K) return K_MUSE_EMBED_Q4K;
+      if (tm->kind == MAT_IQ4NL) return K_EMBED_IQ4NL_QWEN4;
       if (tm->kind == MAT_EMBED_BF16) return K_EMBED_BF16_QWEN4;
       return tm->kind == MAT_Q4 ? K_EMBED_Q4 : tm->kind == MAT_Q8 ? K_EMBED_Q8 : K_EMBED_F32;
     }

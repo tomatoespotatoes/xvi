@@ -331,11 +331,91 @@ static void stats_req_json(sbuf *b, const req_stats *r) {
   sb_json_str(b, r->finish, strlen(r->finish));
   sb_puts(b, "}");
 }
+/* DXGI reports budget charges. A HIP allocation can still be backed by
+ * shared memory while charged locally. Also sample the process counters
+ * for the exact adapter xvi selected. No HIP calls under the PDH lock. */
+typedef struct {
+  uint64_t local, budget, nonlocal, required, dedicated, shared;
+} vram_sample;
+#ifdef _WIN32
+#include <pdh.h>
+#include <pdhmsg.h>
+static uint64_t process_counter(PDH_HCOUNTER counter) {
+  PDH_RAW_COUNTER r;
+  if (PdhGetRawCounterValue(counter, NULL, &r) != ERROR_SUCCESS ||
+      (r.CStatus != PDH_CSTATUS_VALID_DATA && r.CStatus != PDH_CSTATUS_NEW_DATA) ||
+      r.FirstValue < 0) return UINT64_MAX;
+  return (uint64_t)r.FirstValue;
+}
+static int process_memory(vram_sample *s, int refresh) {
+  static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+  static PDH_HQUERY query;
+  static PDH_HCOUNTER counters[2];
+  static vram_sample cache;
+  static double last;
+  pthread_mutex_lock(&lock);
+  const double now = mono_s();
+  if (!query) {
+    const char *id = getenv("IE_RESIDENT_LUID");
+    if (!id || strlen(id) != 16 || PdhOpenQueryW(NULL, 0, &query) != ERROR_SUCCESS) goto done;
+    for (int i = 0; i < 2; i++) {
+      wchar_t path[192];
+      swprintf(path, sizeof(path) / sizeof(path[0]),
+               L"\\GPU Process Memory(pid_%lu_luid_0x%.8hs_0x%.8hs_phys_0)\\%ls Usage",
+               (unsigned long)GetCurrentProcessId(), id, id + 8, i ? L"Shared" : L"Dedicated");
+      if (PdhAddEnglishCounterW(query, path, 0, &counters[i]) != ERROR_SUCCESS) {
+        PdhCloseQuery(query);
+        query = NULL;
+        goto done;
+      }
+    }
+  }
+  if (refresh || !cache.dedicated || now - last >= 0.20 || cache.nonlocal != s->nonlocal || cache.required != s->required) {
+    cache.dedicated = 0;
+    if (PdhCollectQueryData(query) != ERROR_SUCCESS) goto done;
+    const uint64_t dedicated = process_counter(counters[0]), shared = process_counter(counters[1]);
+    if (dedicated == UINT64_MAX || shared == UINT64_MAX) goto done;
+    cache = *s;
+    cache.dedicated = dedicated;
+    cache.shared = shared;
+    last = now;
+  }
+  s->dedicated = cache.dedicated;
+  s->shared = cache.shared;
+done:
+  pthread_mutex_unlock(&lock);
+  return vram_process_fits(s->dedicated, s->shared, s->nonlocal, s->required);
+}
+#else
+static int process_memory(vram_sample *s, int refresh) { (void)s; (void)refresh; return 0; }
+#endif
+
 /* The engine thread owns the ledger. Readers sample only its atomic total. */
 static int resident;
+static int vram_read(vram_sample *s, int refresh) {
+  *s = (vram_sample){.required = gpu_device_bytes()};
+  return gpu_vram_info(&s->local, &s->budget, &s->nonlocal) && process_memory(s, refresh) &&
+         vram_fits(s->local, s->budget, s->required, 0);
+}
 static int vram_ready(void) {
-  uint64_t local, budget;
-  return !resident || (gpu_vram_info(&local, &budget, NULL) && vram_fits(local, budget, gpu_device_bytes(), 0));
+  vram_sample s;
+  return !resident || vram_read(&s, 0);
+}
+/* WDDM can trim an idle server even if the budget is ample. Refresh
+ * only between jobs, outside the queue lock. A read is a hint, never
+ * evidence of residency: require new counter readings afterwards. */
+static void vram_maintain(int idle) {
+  if (!resident) return;
+  vram_sample s;
+  const int ok = vram_read(&s, 0);
+  if ((!idle && ok) || !vram_fits(s.local, s.budget, s.required, 0)) return;
+  const double t0 = mono_s();
+  const int touched = gpu_touch_allocations();
+  const int fits = vram_read(&s, 1);
+  if (!ok || !fits || !touched || getenv("IE_VRAM_TRACE"))
+    fprintf(stderr, "gpu: VRAM refresh %s (%.1f ms), dedicated %.1f MiB, shared %.1f MiB\n",
+            touched && fits ? "ok" : "blocked", (mono_s() - t0) * 1000.0,
+            s.dedicated / 1048576.0, s.shared / 1048576.0);
 }
 static int vram_check(job *j) {
   if (!resident) return 1;
@@ -345,12 +425,12 @@ static int vram_check(job *j) {
     if (j->vram_checked && now - j->vram_checked < 0.20) return 1;
     j->vram_checked = now;
   }
-  uint64_t local = 0, budget = 0, shared = 0;
-  const uint64_t required = gpu_device_bytes();
-  const int ok = gpu_vram_info(&local, &budget, &shared) && vram_fits(local, budget, required, 0);
+  vram_sample s;
+  const int ok = vram_read(&s, 0);
   if (!ok || (!j && getenv("IE_VRAM_TRACE")))
-    fprintf(stderr, "gpu: VRAM guard %s, device %.1f MiB, local %.1f MiB, budget %.1f MiB, nonlocal %.1f MiB\n",
-            ok ? "ok" : "blocked", required / 1048576.0, local / 1048576.0, budget / 1048576.0, shared / 1048576.0);
+    fprintf(stderr, "gpu: VRAM guard %s, device %.1f MiB, local %.1f MiB, budget %.1f MiB, nonlocal %.1f MiB, dedicated %.1f MiB, shared %.1f MiB\n",
+            ok ? "ok" : "blocked", s.required / 1048576.0, s.local / 1048576.0, s.budget / 1048576.0,
+            s.nonlocal / 1048576.0, s.dedicated / 1048576.0, s.shared / 1048576.0);
   if (j && !ok) j->vram_stopped = 1;
   return ok;
 }
@@ -373,12 +453,13 @@ static void stats_json(sbuf *b) {
   sb_printf(b, ",\"ready\":%s,\"uptime_s\":%.1f", vram_ready() ? "true" : "false", (double)(time(NULL) - T_START));
   sb_printf(b, ",\"vram\":{\"guard\":%s", resident ? "true" : "false");
   if (resident) {
-    uint64_t local = 0, budget = 0, shared = 0;
-    const uint64_t required = gpu_device_bytes();
-    const int fits = gpu_vram_info(&local, &budget, &shared) && vram_fits(local, budget, required, 0);
-    sb_printf(b, ",\"fits\":%s,\"device_bytes\":%llu,\"local_bytes\":%llu,\"budget_bytes\":%llu,\"nonlocal_bytes\":%llu",
-              fits ? "true" : "false", (unsigned long long)required, (unsigned long long)local,
-              (unsigned long long)budget, (unsigned long long)shared);
+    vram_sample s;
+    const int fits = vram_read(&s, 0);
+    sb_printf(b, ",\"fits\":%s,\"device_bytes\":%llu,\"local_bytes\":%llu,\"budget_bytes\":%llu,\"nonlocal_bytes\":%llu,"
+                 "\"dedicated_bytes\":%llu,\"shared_bytes\":%llu",
+              fits ? "true" : "false", (unsigned long long)s.required, (unsigned long long)s.local,
+              (unsigned long long)s.budget, (unsigned long long)s.nonlocal,
+              (unsigned long long)s.dedicated, (unsigned long long)s.shared);
   }
   sb_puts(b, "}");
   sb_printf(b, ",\"live\":{\"busy\":%s,\"phase\":\"%s\",\"request_id\":%lu,\"prompt_tokens\":%u,\"prefill_processed\":%u,"
@@ -1242,6 +1323,7 @@ static void run_job(job *j) {
     return;
   }
   j->t_run0 = mono_s();
+  vram_maintain(0);
   if (!vram_check(j)) {
     http_error(j->fd, 503, "vram_pressure", "GPU memory budget insufficient. Free VRAM and retry. If still blocked, relaunch with --restart.");
     return;
@@ -1873,7 +1955,17 @@ static void *engine_main(void *arg) {
     while (!QH) {
       if (!((GC.dc && idle_s > 0 && gen_disk_pending(&GC) > 0) || HIT_WIN[0] > 0)) { /* nothing to do when idle */
         dl.tv_sec = 0;
-        pthread_cond_wait(&QC, &QM);
+        if (!resident) pthread_cond_wait(&QC, &QM);
+        else {
+          struct timespec wake;
+          timespec_get(&wake, TIME_UTC);
+          wake.tv_sec += 30;
+          if (pthread_cond_timedwait(&QC, &QM, &wake) == ETIMEDOUT && !QH) {
+            pthread_mutex_unlock(&QM);
+            vram_maintain(1);
+            pthread_mutex_lock(&QM);
+          }
+        }
         continue;
       }
       if (!dl.tv_sec) { /* the idle time starts */
@@ -1887,6 +1979,7 @@ static void *engine_main(void *arg) {
         pthread_mutex_unlock(&QM);
         if (GC.dc && idle_s > 0 && gen_disk_idle(&GC)) disk_kick();
         hit_log();
+        if (resident) vram_maintain(1);
         pthread_mutex_lock(&QM);
       }
     }

@@ -1,21 +1,31 @@
 # Windows VRAM policy for Qwen4 and Muse
 
-`xvi.exe` and the batch launchers size each new server against free dedicated GPU memory. `--dry-run` previews the decision without loading weights. When a managed server already occupies the port, the launcher checks whether a replacement could fit after reclaiming its reported local memory. The final estimate uses a fresh sample after shutdown. A compatible running server keeps its settings. Use `--restart` to fit a new profile.
+`xvi.exe` and the batch launchers request **270,336 total tokens** by default for either model. That leaves 8,192 positions beyond a 262,144-token input for chat formatting, generation and draft verification. The launcher keeps this window even if it has to disable DFlash. To request a smaller window, pass `--ctx N` explicitly.
+
+Use `--dry-run` to preview the decision without loading weights. When a managed server already occupies the port, the launcher checks whether a replacement could fit after reclaiming its reported local memory. The final estimate uses a fresh sample after shutdown. A compatible running server keeps its settings. Use `--restart` to apply changed options.
+
+| Managed Windows profile | Target weights | Live KV | Download command |
+|---|---|---|---|
+| Qwen4 above 65,536 tokens, including the default | Swift IQ2_XXS | Q4 on GPU | `.\xvi.exe --qwen --fetch` |
+| Qwen4 up to 65,536 tokens | GSQ-RCO IQ2_S | Q8 on GPU | `.\xvi.exe --qwen --ctx 32768 --fetch` |
+| Muse at any supported window | IQ3_XXS | Q4 on GPU by default | `.\xvi.exe --muse --fetch` |
+
+Use the corresponding context when launching. The two Qwen4 profiles share an IQ4_NL Engram table. The fetcher uses a hard link to a verified copy when available. Weights and KV precision can affect generated text.
 
 ## How the launcher chooses a profile
 
 1. The launcher checks Windows dedicated usage counters for a single hardware AMD adapter with at least 8 GiB of dedicated memory. Ambiguous adapters, explicit GPU selection overrides and missing counters block guarded startup.
-2. It budgets for the transformer, embeddings, scratch space, optional drafter, the entire selected KV cache and 928 MiB of headroom. Qwen4 includes the sparse attention index. Muse includes its sliding-window rings.
-3. With automatic settings it tries DFlash first if the drafter is installed and at least 32,768 tokens fit. Otherwise it tries direct decoding with at least 16,384 tokens. Qwen4 tries 1,024-token chunks before 512 for each mode. Muse uses 512. The chosen window is rounded down to a multiple of 4,096 tokens, up to 270,336.
-4. Explicit `--ctx N`, `--chunk N` and `--draft on` or `--draft off` constrain the selection. An explicit window replaces the automatic minimum. With `--draft on` and automatic context the minimum is 16,384. If no profile fits, free GPU memory or relax the requested settings.
+2. It budgets for the transformer, embeddings, scratch space, optional drafter, the entire KV cache and additional headroom. Qwen4 includes the native QSA sparse attention index. Muse includes its sliding-window rings.
+3. Automatic mode tries DFlash if installed, then direct decoding at the same context length. The prefill chunk size can change to fit. `--chunk N` fixes it, `--draft on` requires DFlash and `--draft off` requires direct decoding.
+4. If no permitted configuration fits, startup stops. Free GPU memory or explicitly choose a smaller context. For example, `.\xvi.exe --muse --ctx 65536 --dry-run` checks a 64K Muse configuration without starting it.
 
 ## What stays on the GPU
 
 The launcher disables layer offload and preallocates device KV for the chosen window. Token embeddings, transformer weights and any enabled drafter stay allocated until shutdown. Qwen4 still gathers rows from its CPU-mapped Engram/PLE table. Prompt checkpoints and I/O use host memory. Image encoding reuses prefill memory when possible. Any additional GPU buffers must fit the budget.
 
-The server checks its tracked allocations against Windows local usage and requires 128 MiB of remaining process budget around warmup and during inference. Windows can evict allocations between samples. If `/health` reports HTTP 503 with status `vram_pressure`, free VRAM and retry. See [server diagnostics](../engine/SERVE.md#vram-diagnostics) and [resident inference measurements](resident-inference.md).
+The server compares tracked allocations with both DXGI local usage and the Windows dedicated GPU memory counter for its own process. It requires 128 MiB of remaining DXGI budget, and rejects more than 8 MiB of shared memory above the expected nonlocal charge. Long caches use fixed per-layer allocations to limit the size of any one placement. Windows can evict allocations between samples. If `/health` reports HTTP 503 with status `vram_pressure`, free VRAM and retry. See [server diagnostics](../engine/SERVE.md#vram-diagnostics) and [resident inference measurements](resident-inference.md).
 
-`--allow-vram-paging` disables both launch and runtime checks. It restores the previous 270,336-token default and on-demand KV growth, including Qwen4 host staging for long contexts. These settings can cause substantial paging.
+`--allow-vram-paging` disables both launch and runtime checks and allows on-demand KV growth. It uses the GSQ-RCO IQ2_S Qwen4 profile with Q8 KV even above 65,536 tokens. Long Qwen4 requests can then use pinned system memory for KV, and Windows can page GPU allocations.
 
 ## Historical pressure test on an RX 9070 XT with 16 GiB
 

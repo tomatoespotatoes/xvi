@@ -6,7 +6,7 @@
 
 From the repository root, `.\xvi.exe --muse` or `.\xvi.exe --qwen` starts the server on loopback. Omit the model flag for interactive selection. The launcher sets `IE_WEBUI` so `GET /` serves `engine/web/index.html` on the API port. `--nowebui` skips opening a browser. The supported cards are the RX 9070 and RX 9070 XT with 16 GiB.
 
-The launcher fits a window up to 270,336 tokens to free dedicated VRAM and allocates the entire live KV cache at startup. It selects DFlash when the drafter and a usable context fit, otherwise it uses direct decoding. `--no-draft` disables drafting. `GET /v1/models` reports `context_length`, `chunk_size` and `draft_tokens`. See the [Windows VRAM policy](../docs/glimmer-vram-policy.md) for the selection order and explicit overrides.
+The Windows launcher defaults to **270,336 total tokens** for both models and allocates the entire live KV cache at startup. If the drafter cannot fit, automatic mode tries direct decoding at the same context length. If neither fits, startup stops. Pass `--ctx N` explicitly to request a smaller window. `--no-draft` disables drafting and `--draft on` requires it. `GET /v1/models` reports `context_length`, `chunk_size` and `draft_tokens`. See the [Windows VRAM policy](../docs/glimmer-vram-policy.md) for the selection order and explicit overrides.
 
 The web UI has two tabs: **Chat** and **API & Stats**. The API & Stats tab shows the copyable API base URL and model ID, context/chunk/draft settings, live prefill and decode speed, TTFT, the last request, averages since start, recent requests, and a copyable `curl` example. It polls `GET /stats` once per second while visible. The chat page sends no fixed `max_tokens`; generation runs until the model stops or the context is full, and Qwen4's reasoning cap (up to 16,384 tokens by default) closes the thinking block and continues into the answer. The server runs a short GPU warmup before it reports ready (a short prompt, a prose-like prompt, and four full prefill chunks, each followed by decode). `IE_SERVE_WARMUP=0` disables it, and `IE_SERVE_WARMUP_TOK` / `IE_SERVE_WARMUP_DEC` / `IE_SERVE_WARMUP_FULL` override the prefill length, decode tokens and full-chunk repeats.
 
@@ -22,13 +22,13 @@ Muse uses the chat template in its model file (system, user, assistant, tool and
 (Invoke-RestMethod http://127.0.0.1:8090/stats).vram
 ```
 
-`guard` indicates whether the launcher enabled residency checks. When enabled, `device_bytes` is the current total of tracked HIP device allocations. `local_bytes`, `nonlocal_bytes` and `budget_bytes` come from a fresh DXGI sample for this process on the selected adapter. `fits` requires local usage to cover tracked allocations and at least 128 MiB of budget left over. Pinned transfer buffers can contribute to nonlocal usage. Windows controls eviction, so a passing sample cannot guarantee continuous residency.
+`guard` indicates whether the launcher enabled residency checks. When enabled, `device_bytes` is the current total of tracked HIP device allocations. `local_bytes`, `nonlocal_bytes` and `budget_bytes` come from a fresh DXGI sample for this process on the selected adapter. The server also reads the Windows GPU process counters for this PID and adapter as `dedicated_bytes` and `shared_bytes`. For `fits` to be true, local and dedicated usage must both cover the tracked allocations, the DXGI budget must have at least 128 MiB left, and shared usage must be within 8 MiB above the DXGI nonlocal charge. This last check catches a displaced layer that driver overhead can mask in aggregate dedicated usage. Pinned transfer buffers can contribute to nonlocal usage. Windows controls eviction, so a passing sample cannot guarantee continuous residency.
 
 The server checks before and after warmup, at request start and periodically during prefill and decode. A failed startup check stops the server. Later pressure sets `/stats` readiness to false and `/health` returns HTTP 503. Image encoding reuses idle prefill memory when possible and checks the budget before allocating additional GPU buffers.
 
-A blocked request returns HTTP 503 with error type `vram_pressure`. An open stream receives an error event followed by `[DONE]`. Treat partial output as incomplete. Free VRAM or reduce the image size and retry. If pressure persists, relaunch with `--restart` to resize the window.
+A blocked request returns HTTP 503 with error type `vram_pressure`. An open stream receives an error event followed by `[DONE]`. Treat partial output as incomplete. Free VRAM or reduce the image size and retry. If pressure persists, use `--restart --no-draft` or explicitly choose a smaller window with `--ctx N`.
 
-`--allow-vram-paging` opts out of these checks and permits the previous host-staging behavior. Direct `ie-serve` launches also skip the Windows launcher's residency policy.
+`--allow-vram-paging` opts out of these checks. For Qwen4 it selects GSQ-RCO IQ2_S and Q8 KV with host staging for long contexts. Direct `ie-serve` launches also skip the Windows launcher's residency policy.
 
 ## Terms
 
@@ -62,9 +62,9 @@ Launch-Qwen4.bat          # xvi.exe --qwen %*  (Qwen4-35B-A3B, mmproj, optional 
 Launch-Glimmer-1.5.bat    # xvi.exe --muse %*  (Muse Glimmer 1.5 30B, mmproj, optional DFlash2)
 ```
 
-Starting the other model switches the shared background server. The [Qwen4 profile](../docs/qwen4-rdna4.md) uses Q8 KV, sparse attention, a reasoning cap of up to 16,384 tokens and a 1.05 dry-loop penalty. The [Muse profile](../docs/muse-rdna4.md) uses IQ3_XXS weights with Q4_K embeddings and Q4 KV. `IE_KV_Q8=1` selects Q8 KV for Muse. Both profiles load the matching vision projector when present. Use `--dry-run` before launching to inspect the proposed command.
+Starting the other model switches the shared background server. The [Qwen4 profile](../docs/qwen4-rdna4.md) uses native QSA sparse attention, a reasoning cap of up to 16,384 tokens and a 1.05 dry-loop penalty. Above 65,536 tokens, the guarded Qwen4 launcher selects Swift IQ2_XXS weights with Q4 KV by default. Windows of 65,536 tokens or fewer use GSQ-RCO IQ2_S with Q8 KV. Use `.\xvi.exe --qwen --fetch` for Swift or `.\xvi.exe --qwen --ctx 32768 --fetch` for RCO. The [Muse profile](../docs/muse-rdna4.md) uses IQ3_XXS weights with Q4_K embeddings and Q4 KV by default. Both profiles load the matching vision projector when present. Use `--dry-run` before launching to inspect the proposed command.
 
-Any model can also be started directly. This example runs Qwen4 with its mmproj and DFlash2 drafter on a 16 GB card:
+Any model can also be started directly. This example uses the optional Qwen4 RCO files with their projector and DFlash2 drafter.
 
 ```
 ./build/ie-serve models/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf --host 127.0.0.1 --port 8000 --ctx 65536 --draft 7 \
@@ -203,7 +203,7 @@ Term: the **prompt cache** means that when a new request's prompt starts the sam
 
 ### Context length
 
-For managed Windows launches, use the window in `GET /v1/models` when configuring a client. Allow room for chat formatting, the generated answer and any speculative verification tokens. Qwen4 uses Q8 KV and Muse defaults to Q4 KV.
+For managed Windows launches, use `context_length` from `GET /v1/models` when configuring a client. A 262,144-token input leaves 8,192 positions in the default 270,336-token window for chat formatting, the generated answer and speculative verification. Tools, images and any earlier conversation also consume positions. The server limits the answer to the remaining space. The [256K validation procedure](../docs/resident-inference.md#validate-256k-input) uses reported prompt and cache counts to check the actual input.
 
 #### Historical fp16 example on Qwen3.8-27B
 
@@ -280,7 +280,7 @@ Note: on first start Open WebUI downloads a text embedding model; if the downloa
 
 ## 4b. Connecting omp (the oh-my-pi coding assistant)
 
-1. You edit `~/.omp/agent/models.yml` and add the provider below. `baseUrl` is the server's address (`http://127.0.0.1:8090/v1` with the launchers) and `id` is the server's `--name` (`qwen4-35b-a3b` for `.\xvi.exe --qwen`, `muse-glimmer-1.5-30b-uncensored` for `.\xvi.exe --muse`).
+1. You edit `~/.omp/agent/models.yml` and add the provider below. `baseUrl` is the server's address (`http://127.0.0.1:8090/v1` with the launchers) and `id` is the server's `--name` (`qwen4-35b-a3b` for `.\xvi.exe --qwen`, `muse-glimmer-1.5-30b` for `.\xvi.exe --muse`).
 2. You run `omp --model local/qwen4-35b-a3b`, or pick it in omp with `/model`.
 
 ```yaml

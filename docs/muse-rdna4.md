@@ -51,7 +51,9 @@ The Q4_0 drafter is faster on code, but the user-visible target is best prose pl
 
 ## Context and memory
 
-The Windows launcher selects a window of up to **270,336 total tokens** and preallocates **Q4 KV** in VRAM for 13 global layers and 39 sliding-window rings. It tries DFlash when available and falls back to direct decoding if needed. Preview with `.\xvi.exe --muse --dry-run`, then check `context_length` in `GET /v1/models`. Windows can evict allocations between checks. See the [Windows VRAM policy](glimmer-vram-policy.md) and [server diagnostics](../engine/SERVE.md#vram-diagnostics).
+The Windows launcher defaults to **270,336 total tokens** and preallocates **Q4 KV** in VRAM for 13 global layers and 39 sliding-window rings. A 262,144-token input leaves 8,192 positions for chat formatting, the answer and speculative verification. The launcher tries DFlash when available and can switch to direct decoding at the same window. If neither fits, startup stops. Pass `--ctx N` explicitly to use a smaller context.
+
+Preview with `.\xvi.exe --muse --dry-run`, then check `context_length` and `draft_tokens` in `GET /v1/models`. A zero draft count means direct decoding. Windows can evict allocations between checks. See the [Windows VRAM policy](glimmer-vram-policy.md) and [server diagnostics](../engine/SERVE.md#vram-diagnostics).
 
 Per layer and position, K and V each use 160 bytes with Q4, 272 with Q8_0 or 512 with FP16. Set `IE_KV_Q8=1` or `IE_KV_Q4=0` before launch to select Q8 and `ie_kernels_q8.hsaco`.
 
@@ -80,11 +82,11 @@ In these runs the Muse Q4 + DFlash server used about 13.3 GB of the 16 GB card (
 .\xvi.exe --stop               # release VRAM
 ```
 
-The launcher defaults to Q4 KV (`IE_KV_Q4=1`, `IE_KV_Q8=0`, `ie_kernels_q4.hsaco`), fixed allocation (`IE_KV_GROW=0`), 512-token chunks and `IE_MUSE_ATTN_NS=8`. Use `--ctx N`, `--chunk N` or `--draft on` to require specific settings. Startup fails if the requested profile exceeds the budget. Logs go to `logs\xvi-<port>.log`.
+The launcher defaults to Q4 KV (`IE_KV_Q4=1`, `IE_KV_Q8=0`, `ie_kernels_q4.hsaco`), fixed allocation (`IE_KV_GROW=0`) and automatic prefill chunk selection. Use `--ctx N`, `--chunk N` or `--draft on` to require specific settings. Startup fails if the requested profile exceeds the budget. Logs go to `logs\xvi-<port>.log`.
 
 When drafting, the launcher passes `--draft 7` to `ie-serve.exe` and defaults to `IE_DFLASH_N=7`, `IE_DFLASH_TREE=0`, `IE_DFLASH_HEAD=raw`, `IE_DFLASH_PMIN=0.3`, `IE_DRAFT_VOCAB=32768` and `IE_DF_KV_F16=1`.
 
-Running `ie-serve.exe` directly bypasses the launcher's automatic sizing and residency checks. For direct `ie-serve.exe` runs, use `--hsaco engine\build\ie_kernels_q4.hsaco` with `IE_KV_Q4=1 IE_KV_Q8=0` (or `--hsaco engine\build\ie_kernels_q8.hsaco` with `IE_KV_Q8=1`), `IE_SALUKI_KERNELS=engine\build\ie_saluki_kernels.hsaco`, and the same DFlash environment variables above.
+Running `ie-serve.exe` directly bypasses the launcher's memory checks. For direct `ie-serve.exe` runs, use `--hsaco engine\build\ie_kernels_q4.hsaco` with `IE_KV_Q4=1 IE_KV_Q8=0` (or `--hsaco engine\build\ie_kernels_q8.hsaco` with `IE_KV_Q8=1`), `IE_SALUKI_KERNELS=engine\build\ie_saluki_kernels.hsaco`, and the same DFlash environment variables above.
 
 ## Chat, vision and tools
 
@@ -130,10 +132,10 @@ Measured on Windows 11, AMD RX 9070 XT 16 GiB, Ryzen 7 5700G, 32 GiB RAM, with t
 | Prose decode, 256 tokens, temp 0, DFlash | **not re-measured clean**; earlier chunk 1024 + prealloc 72-76 t/s |
 | Decode at 15.5K context, 23 tokens, temp 0, DFlash | **59.1 t/s** with Q4 KV (chunk 512 + grow) |
 | 42K recall (42,198 tokens) | exact `LARCH-7815`; **1,685 t/s** prefill (25.2 s), **61.1 t/s** decode |
-| 256K recall | earlier Q8 run: **266,198 tokens**, exact `LARCH-7815`, **844-908 t/s** prefill, **3.5-3.7 t/s** decode; Q4 124K earlier 1,417 t/s / 10.8 t/s; 256K Q4 not re-measured |
+| 256K recall | earlier Q8 run: **266,198 tokens**, exact `LARCH-7815`, **844-908 t/s** prefill, **3.5-3.7 t/s** decode; Q4 124K earlier 1,417 t/s / 10.8 t/s |
 | Q4 KV quality (599-token natural text) | mean KL **0.0329**, median 0.0144, p90 0.0726, p99 0.2297, max 1.80; same top token **90.64%**; PPL **3.2986** vs **3.3079** Q8 |
 
-The code/prose prompts are the standard temperature-0 benchmark prompts (`code` = Python LRU cache, `prose` = ocean tides) and are short-context (about 180 prompt tokens). Prefill is the shared `logs/bench16k_prompt.txt` prompt, which tokenizes to 15,469 tokens with the Muse tokenizer (15,304 with Qwen4), at the launcher's chunk size 512. The Q4 KV numbers were measured with the Muse FA Q4 kernel; the 15.5K decode gain comes from the Q4 K/V load path and the fused split/merge kernels. The 42K recall run used chunk 512 + grow; the 256K Q4 recall run is still pending. Earlier chunk-1024 + preallocated-KV runs measured 1,751 t/s prefill, 131-144 t/s short code decode, 72-76 t/s prose decode and 45.9 t/s at 15.5K; those numbers are not comparable when other apps use VRAM. The server warms up the GPU before it reports ready (short and prose-like prompts plus four full-chunk prefill runs, each with DFlash decode; about 3.9 s in the earlier benchmark), so the first request after startup runs at the warm rates above. The web UI's **API & Stats** tab shows the copyable API base URL and model ID, live prefill/decode speed, TTFT, the last request, averages and recent requests from `GET /stats`.
+The code/prose prompts are the standard temperature-0 benchmark prompts (`code` = Python LRU cache, `prose` = ocean tides) and are short-context (about 180 prompt tokens). Prefill is the shared `logs/bench16k_prompt.txt` prompt, which tokenizes to 15,469 tokens with the Muse tokenizer (15,304 with Qwen4), at the earlier launcher's chunk size of 512. The Q4 KV numbers were measured with the Muse FA Q4 kernel; the 15.5K decode gain comes from the Q4 K/V load path and the fused split/merge kernels. The 42K recall run used chunk 512 and growing KV. Earlier chunk-1024 + preallocated-KV runs measured 1,751 t/s prefill, 131-144 t/s short code decode, 72-76 t/s prose decode and 45.9 t/s at 15.5K; those numbers are not comparable when other apps use VRAM. GPU warmup took about 3.9 seconds in the earlier benchmark with DFlash enabled. The web UI's **API & Stats** tab shows the copyable API base URL and model ID, live prefill/decode speed, TTFT, the last request, averages and recent requests from `GET /stats`.
 
 ## Reproduce
 
@@ -150,4 +152,4 @@ Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8090/v1/chat/completions' 
 .\xvi.exe --stop
 ```
 
-Check `context_length` before attempting the historical 256K recall test. Allow room for the answer and verification. Generate a 19,000-record inventory prompt with the special code `LARCH-7815` near the start (the Muse tokenizer gives 266,198 tokens for this template) and confirm the server reports the full prompt token count and returns only the code.
+For a full-window test on the guarded server, run `python scripts\bench_256k.py --out logs\muse-256k.json`. At the default window the script uses 19,000 inventory entries. It checks at least 262,144 fresh prompt tokens, exact recall of a randomized code and passing VRAM guard samples. See the [validation procedure](resident-inference.md#validate-256k-input).

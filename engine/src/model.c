@@ -806,6 +806,9 @@ static void quant_q8_0_bytes(const float *x, uint64_t n, uint8_t *out) {
  * of a verify), and its results only choose the drafts, not the output. */
 static int q4_as_q8;
 static int df_wide_q4;
+/* Nonzero q8_ok permits native Q8. This mode also converts BF16 weights
+ * at load time. The tensor registry retains the mode for ie_tref_decode. */
+enum { Q8_FROM_BF16 = 2 };
 /* Q5_K as MAT_Q5K (1), or requantized to Q8_0 at load (0: the models before
  * flint keep their measured path; IE_Q5K_NATIVE=0/1 overrides) */
 static int native_q5k;
@@ -846,9 +849,8 @@ static void load_emb_had(mat *w, uint32_t ttype, const uint8_t *data, const char
 
 /* Make matrix w of rows x cols from the GGUF bytes src of type ttype. A
  * Q8_0 matrix keeps its integer form (MAT_Q8) when q8_ok, else it becomes
- * f32; emb: 1 for the token embedding (no K or IQ kinds: OP_EMBED reads Q8,
- * Q4 or f32; a Hadamard-latent one: load_emb_had), 2 for MoE experts
- * (repacked kinds + MAT_RAWQ). */
+ * f32. emb=1 selects a portable embedding, 2 selects MoE experts and
+ * 3 keeps a supported native GPU embedding (Q4_K or IQ4_NL). */
 static void load_mat_src(mat *w, uint32_t ttype, const uint8_t *data, const char *name, uint32_t rows, uint32_t cols,
                          uint64_t *bytes, int q8_ok, int emb) {
   memset(w, 0, sizeof *w);
@@ -988,9 +990,10 @@ static void load_mat_src(mat *w, uint32_t ttype, const uint8_t *data, const char
     w->nb = cols / 32;
     repack_q8(w, data);
     *bytes += (uint64_t)rows * w->nb * 34;
-  } else if (ttype == GGML_BF16 && emb == 1 && q8_ok && ie_q8_sizes_ok(rows, cols / 32)) {
-    /* BF16 token embedding: Q8_0 halves the pinned host table and stays within
-     * rounding of the BF16 values; the Q8 lookup kernel is in every code object. */
+  } else if (ttype == GGML_BF16 && ((emb == 1 && q8_ok) || q8_ok == Q8_FROM_BF16) &&
+             cols % 32u == 0u && ie_q8_sizes_ok(rows, cols / 32)) {
+    /* Requantize the embedding or explicitly selected draft projections
+     * one row at a time, without materializing an FP32 matrix. */
     w->kind = MAT_Q8;
     w->nb = cols / 32;
     float *row = ie_alloc((size_t)cols * 4);
@@ -2237,6 +2240,7 @@ void model_load_lora_progress(model *m, gguf_file *g, const gguf_file *adapter, 
   /* Only the untied, untransformed input table can take this path. Keeping
    * the GGUF representation saves a GiB of pinned RAM on Qwen4-35B. */
   const char *ebf = getenv("IE_QWEN4_EMBED_BF16");
+  const char *eiq = getenv("IE_QWEN4_EMBED_IQ4NL");
   if (muse && ie_mat_sink && te->type == GGML_BF16 && te->ne[0] == m->dim && m->dim % 4u == 0 &&
       te->ne[2] == 1 && te->ne[3] == 1 && gguf_tensor_find(g, "output.weight") && !emb_had &&
       !(getenv("IE_MUSE_EMBED") && getenv("IE_MUSE_EMBED")[0] == '0')) {
@@ -2263,6 +2267,14 @@ void model_load_lora_progress(model *m, gguf_file *g, const gguf_file *adapter, 
      * versus the Q8_0 requant copy and avoids its rounding loss. */
     load_mat_src(&m->tok, te->type, te->data, "token_embd.weight", m->vocab, m->dim, &wb, 1, 3);
     tref_add("token_embd.weight", &m->tok, NULL, te, m->vocab, m->dim, 1, 1, q4_as_q8);
+  } else if (q4 && ie_mat_sink && !emb_had && te->type == GGML_IQ4_NL &&
+      (eiq ? atoi(eiq) != 0 : getenv("IE_RESIDENT_LUID") != NULL) &&
+      te->ne[0] == m->dim && te->ne[1] == m->vocab && te->ne[2] == 1u && te->ne[3] == 1u &&
+      m->dim % 32u == 0u && ie_sizes_ok(m->vocab, m->dim / 32u) && gguf_tensor_find(g, "output.weight")) {
+    /* Swift's untied input table uses the existing MAT_IQ4NL layout.
+     * Keep each block at 18 bytes and expand just the requested rows. */
+    load_mat_src(&m->tok, te->type, te->data, "token_embd.weight", m->vocab, m->dim, &wb, 1, 3);
+    tref_add("token_embd.weight", &m->tok, NULL, te, m->vocab, m->dim, 1, 3, q4_as_q8);
   } else if (q4 && ie_mat_sink && ebf && atoi(ebf) && !emb_had && te->type == GGML_BF16 &&
       gguf_tensor_find(g, "output.weight") && te->ne[0] == m->dim && te->ne[2] == 1u && te->ne[3] == 1u) {
     m->tok.kind = MAT_EMBED_BF16;
@@ -2691,6 +2703,11 @@ int model_load_dflash(model *m, gguf_file *g) {
   const uint32_t qd = d->n_head * d->hd, kvd = d->n_kv * d->hd, cp = d->has_conv ? 2u * d->kernel * (d->dim / d->group) : 0u;
   uint64_t wb = 0;
   df_wide_q4 = m->arch == ARCH_MUSE;
+  /* Only draft proposals use these projections. The verifier and its
+   * full output head are unchanged. Both inputs already have Q8 views. */
+  const char *cq = getenv("IE_MUSE_DRAFT_Q8_CONV");
+  const int conv_mode = m->arch == ARCH_MUSE && cq && !strcmp(cq, "1") ? Q8_FROM_BF16 : 1;
+  unsigned conv_q8 = 0;
   load_vec(&d->enc_norm, g, "enc.output_norm.weight", d->dim, 0);
   load_vec(&d->out_norm, g, "output_norm.weight", d->dim, 0);
   load_mat(&d->fc, g, "fc.weight", d->dim, d->n_tl * d->dim, &wb, 1);
@@ -2722,8 +2739,9 @@ int model_load_dflash(model *m, gguf_file *g) {
     load_mat(&L->wup, g, NAME("ffn_up.weight"), d->ffn, d->dim, &wb, 1);
     load_mat(&L->wdown, g, NAME("ffn_down.weight"), d->dim, d->ffn, &wb, 1);
     if (d->has_conv) {
-      load_mat(&L->aconv, g, NAME("attn_conv_proj.weight"), cp, d->dim, &wb, 1);
-      load_mat(&L->fconv, g, NAME("ffn_conv_proj.weight"), cp, d->dim, &wb, 1);
+      load_mat(&L->aconv, g, NAME("attn_conv_proj.weight"), cp, d->dim, &wb, conv_mode);
+      load_mat(&L->fconv, g, NAME("ffn_conv_proj.weight"), cp, d->dim, &wb, conv_mode);
+      conv_q8 += (L->aconv.kind == MAT_Q8) + (L->fconv.kind == MAT_Q8);
     }
 #undef NAME
     mat *gu[2] = {&L->wgate, &L->wup};
@@ -2746,6 +2764,9 @@ int model_load_dflash(model *m, gguf_file *g) {
     }
   }
   df_wide_q4 = 0;
+  if (conv_mode == Q8_FROM_BF16 && d->has_conv)
+    fprintf(stderr, "dflash: Muse Q8_0 conv projections %u/%u (%.1f MiB)\n", conv_q8, 2u * d->n_layer,
+            (double)conv_q8 * cp * d->dim * (34.0 / 32.0) / 1048576.0);
   m->df = d;
   fprintf(stderr, "dflash: %s%s, %u layers, block %u, window %u, mask %u, target layers",
           d->has_conv || d->has_sel ? "DFlash2" : "v1", d->is_causal ? " (causal)" : "",

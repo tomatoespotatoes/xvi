@@ -102,9 +102,9 @@ typedef _Float16 kv4 __attribute__((ext_vector_type(4)));
 #if defined(IE_KV_Q8) || defined(IE_KV_Q4)
 #define IE_KV_QUANT 1 /* the cache is quantized: the records of KVROWP */
 #endif
-#if defined(__GFX12__) && defined(IE_KV_Q8) && !defined(IE_MEGA)
+#if defined(__GFX12__) && defined(IE_KV_QUANT) && !defined(IE_MEGA)
 #include "../core/ie_qsa.h"
-#define IE_QSA_Q8
+#define IE_QSA_QUANT
 #define QSA_ROW(p) ie_qsa_raw_row(p)
 #else
 #define QSA_ROW(p) (p)
@@ -7199,7 +7199,7 @@ static inline __attribute__((always_inline)) iwc_h16 av11_ld(const LDSP f16 *p) 
 }
 
 #endif
-#if (defined(__GFX11__) && !defined(IE_KV_QUANT)) || defined(IE_QSA_Q8)
+#if (defined(__GFX11__) && !defined(IE_KV_QUANT)) || defined(IE_QSA_QUANT)
 static inline __attribute__((always_inline)) float av_exp2f(float x) {
 #if defined(__AMDGCN__)
   float r;
@@ -8150,7 +8150,7 @@ KERNEL ie_qsa_kpool_norm_rope_i8(const G u16 *k_raw, const G float *k_norm, cons
 #define IE_QSA_F16
 #endif
 
-#if defined(IE_QSA_F16) || defined(IE_QSA_Q8)
+#if defined(IE_QSA_F16) || defined(IE_QSA_QUANT)
 /* Kernel 2A: T=1 QSA Scoring + Fused 2048-bin Radix-11 Histogram (59v, 10 KB LDS, w=16). */
 static LDS float qsa_sq[4][128] __attribute__((aligned(16))); /* 2,048 B */
 static LDS u32 qsa_shist[2048];                               /* 8,192 B */
@@ -8798,7 +8798,7 @@ KERNEL ie_attn_dsa_tok(const G float *q, const G kvt *kc, const G kvt *vc, const
  * ============================================================================ */
 /* RDNA4 stores half of each K fragment per lane and returns contiguous
  * groups of eight rows. RDNA3 duplicates K and interleaves the output. */
-#ifdef IE_QSA_Q8
+#ifdef IE_QSA_QUANT
 typedef v2i qsa_frag;
 #define QSA_KOFF(ks, hl) (16u * (ks) + 8u * (hl))
 #define QSA_TROW(v, hl) (8u * (hl) + (v))
@@ -10064,7 +10064,26 @@ KERNEL ie_attn_ver_f16_dsa(const G float *q, const G kvt *kc, const G kvt *vc,
 
 #endif
 
-#ifdef IE_QSA_Q8
+#ifdef IE_QSA_QUANT
+/* One workgroup per 2048-wide Swift embedding. Each lane expands the
+ * low and high nibbles of four bytes with the same IQ4_NL table as Q8
+ * conversion at load time. Keep the original fp16 scale per 32 values. */
+KERNEL ie_embed_iq4nl_qwen4(G float *out, const G u32 *qw, const G f16 *qs, u32 nb, u32 tok,
+                            float scale, const G u32 *toks, u32 os) {
+  const u32 i = wgid() * NT + tid(), b = i >> 2, w = i & 3u;
+  if (b >= nb) return;
+  const u32 id = toks ? toks[tokid()] : tok;
+  const u32 packed = qw[ie_q4_dst_word(id, b, w, nb)];
+  const float d = (float)qs[ie_q4_dst_scale(id, b, nb)];
+  G float *dst = TOK(out, os) + b * 32u + w * 4u;
+#pragma unroll
+  for (u32 h = 0; h < 2; h++) {
+    const u32 v = ie_iq4_map((packed >> (h * 4u)) & 0x0f0f0f0fu);
+#pragma unroll
+    for (u32 j = 0; j < 4; j++) dst[h * 16u + j] = d * (float)(i8)ie_byte(v, j) * scale;
+  }
+}
+
 /* The Qwen4 embedding shard stores BF16. Expand only the requested rows.
  * The scalar path passes a token ID directly. Chunks share one ID upload. */
 KERNEL ie_embed_bf16_qwen4(G float *out, const G u16 *weight, u32 cols, u32 tok,
@@ -10166,7 +10185,7 @@ KERNEL ie_qsa_cache_q8(const G u8 *kc, const G u8 *vc, G u8 *sk, G u8 *sv,
   const u32 to = __builtin_amdgcn_readfirstlane(copy_to);
   if (to == 0xffffffffu) return;
   const u32 from = __builtin_amdgcn_readfirstlane(copy_from);
-  /* Four tokens, two KV heads and 272 bytes per head in each array. */
+  /* Four tokens, two KV heads and one packed record per head in each array. */
   const u32 nv = 4u * 2u * KVR(256u) / 16u;
   for (u32 i = tid(); i < 2u * nv; i += NT) {
     const G u32x4 *src = (const G u32x4 *)(i < nv ? kc : vc);
@@ -10176,15 +10195,26 @@ KERNEL ie_qsa_cache_q8(const G u8 *kc, const G u8 *vc, G u8 *sk, G u8 *sv,
   }
 }
 
-/* A lane owns eight consecutive elements. Use the original float product
- * of the signed bytes and per-32 FP16 scale, including at noncontiguous rows. */
+/* Each lane owns eight aligned values in one 32-value block, even when
+ * gathering noncontiguous rows. Share the block parameters across both halves. */
 typedef float qsa_vec __attribute__((ext_vector_type(8)));
 static inline qsa_vec qsa_load(const G kvt *cache, unsigned long off) {
   const unsigned long row = off >> 8;
   const u32 col = (u32)off & 255u;
   const G u8 *r = (const G u8 *)cache + row * KVR(256u);
+#ifdef IE_KV_Q4
+  const u32 w = ((const G u32 *)r)[col >> 3];
+  typedef f16 qsa_h2 __attribute__((ext_vector_type(2)));
+  const qsa_h2 dm = ((const G qsa_h2 *)(r + 128u))[col >> 5];
+  const float d = (float)dm[0], m = (float)dm[1];
+  qsa_vec v;
+#pragma unroll
+  for (u32 i = 0; i < 8u; ++i) v[i] = __builtin_fmaf((float)((w >> (4u * i)) & 15u), d, m);
+  return v;
+#else
   const f32x4 a = kvq_4(r, 256u, col / 4u), b = kvq_4(r, 256u, col / 4u + 1u);
   return __builtin_shufflevector(a, b, 0, 1, 2, 3, 4, 5, 6, 7);
+#endif
 }
 #else
 typedef h8 qsa_vec;
@@ -10221,11 +10251,11 @@ KERNEL ie_attn_dsa_tok_v2(const G float *q, const G kvt *kc, const G kvt *vc, co
                           u32 top_b, u32 nsplit, G u32 *count, G u8 *oq, const G float *gate,
                           u32 gstride, u32 qs, u32 os, u32 oqs, u32 gs, const G u8 *tr,
                           const G u32 *u_cnt
-#ifdef IE_QSA_Q8
+#ifdef IE_QSA_QUANT
                           , const G kvt *packed_k, const G kvt *packed_v
 #endif
                           ) {
-#ifdef IE_QSA_Q8
+#ifdef IE_QSA_QUANT
   const G kvt *pk = packed_k ? packed_k : kc, *pv = packed_v ? packed_v : vc;
 #else
   const G kvt *pk = kc, *pv = vc;
@@ -21061,7 +21091,7 @@ KERNEL ie_gemm_rq_exp_##suffix(const G u8 *qw, const G u8 *X, G float *Y, u32 ro
 }
 
 RQ_EXP_GEMM(iq3xxs, IE_RQ_IQ3_XXS)
-#ifdef IE_QSA_Q8
+#ifdef IE_QSA_QUANT
 RQ_EXP_GEMM(iq2xxs, IE_RQ_IQ2_XXS)
 RQ_EXP_GEMM(iq2xs, IE_RQ_IQ2_XS)
 RQ_EXP_GEMM(iq1s, IE_RQ_IQ1_S)

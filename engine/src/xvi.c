@@ -6,10 +6,8 @@
  * detached with logs in logs/, waits for /v1/models, and opens the web UI.
  *
  * Supported hardware is fixed: Radeon RX 9070 / RX 9070 XT (16 GiB, gfx1201).
- * Qwen4 launches with Q8 KV; Muse Glimmer 1.5 launches with Q4 KV (IE_KV_Q8=1
- * falls back to Q8). Both use the 270,336-token (256K + spec room) context,
- * vision mmproj auto-detected and DFlash enabled by default whenever the
- * matching drafter is present (--no-draft opts out).
+ * Both default to 270336 total tokens (256K input + 8K room), Q4 KV and
+ * optional DFlash when it fits. Short Qwen and legacy runs use RCO + Q8 KV.
  */
 #define WIN32_LEAN_AND_MEAN
 #define _WIN32_WINNT 0x0A00
@@ -212,8 +210,8 @@ static void print_usage(void) {
   puts("  --no-draft           Disable DFlash (auto-selected to fit VRAM by default).");
   puts("  --allow-vram-paging  Use legacy context and host staging without residency checks.");
   puts("  --port N             Local server port (default 8090).");
-  puts("  --ctx N              Exact context. Default fits a full GPU cache up to 270336.");
-  puts("  --chunk N            Exact prefill chunk (auto: Qwen4 1024/512, Muse 512).");
+  puts("  --ctx N              Exact context (default 270336, including 8192 output tokens).");
+  puts("  --chunk N            Exact prefill chunk (automatic by default).");
   puts("  --restart            Restart the managed server even if it is already running.");
   puts("  --status             Print the active server on this port.");
   puts("  --stop               Stop the managed server on this port.");
@@ -223,7 +221,7 @@ static void print_usage(void) {
   puts("  --version            Show version.");
   puts("");
   puts("Unrecognized arguments beginning with -- are passed through to ie-serve.exe.");
-  puts("Qwen4 uses Q8 KV and Muse Glimmer 1.5 uses Q4 KV (IE_KV_Q8=1 forces Q8); auto-loads the matching mmproj.");
+  puts("Both use Q4 KV at 256K. Qwen4 --ctx 65536 or smaller uses RCO and Q8 KV. Vision loads automatically.");
   puts("Qwen4 launcher defaults: reasoning cap 16,384 tokens and loop penalty 1.05");
   puts("(override with --reasoning-budget N and --dry-multiplier M).");
   puts("Vision and tool calling work on both models. Logs: logs\\xvi-<port>.log");
@@ -318,9 +316,14 @@ static int print_residency(int port) {
     return 1;
   }
   const char *lo = strstr(p, "\"local_bytes\":"), *bu = strstr(p, "\"budget_bytes\":");
-  if (lo && bu) printf("VRAM  %.2f GiB local  |  %.2f GiB budget  |  guard on\n",
-                       strtoull(lo + strlen("\"local_bytes\":"), NULL, 10) / 1073741824.0,
-                       strtoull(bu + strlen("\"budget_bytes\":"), NULL, 10) / 1073741824.0);
+  const char *ded = strstr(p, "\"dedicated_bytes\":");
+  if (lo && bu) {
+    printf("VRAM  %.2f GiB local  |  %.2f GiB budget",
+           strtoull(lo + strlen("\"local_bytes\":"), NULL, 10) / 1073741824.0,
+           strtoull(bu + strlen("\"budget_bytes\":"), NULL, 10) / 1073741824.0);
+    if (ded) printf("  |  %.2f GiB dedicated", strtoull(ded + strlen("\"dedicated_bytes\":"), NULL, 10) / 1073741824.0);
+    puts("  |  guard on");
+  }
   if (!strstr(p, "\"fits\":false")) return 1;
   fputs("xvi: VRAM pressure. Free GPU memory and retry. Use --restart if still blocked.\n", stderr);
   return 0;
@@ -1042,18 +1045,38 @@ static void fetch_qwen_drafter(const wchar_t *dfdir) {
   puts("verified");
 }
 
+#define SWIFT_MAIN L"Swift-Qwen4-35B-A3B-IQ2_XXS-00001-of-00002.gguf"
+#define SWIFT_PLE  L"Swift-Qwen4-35B-A3B-IQ2_XXS-00002-of-00002.gguf"
+#define RCO_MAIN L"Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf"
+#define RCO_PLE  L"Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00002-of-00002.gguf"
+
+static int qwen_long(void) {
+  return g_opt.ctx > 65536 && !g_opt.allow_vram_paging;
+}
+
 static void do_fetch(void) {
   mkdirs(g_models);
   wchar_t dir[MAX_PATHW];
   wcopy(dir, MAX_PATHW, g_models);
   if (g_opt.model != 1) {
     puts("Qwen4 35B A3B: downloading/verifying files under models\\");
-    fetch_one(dir, "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf",
-              L"Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf", 13386391840ULL,
-              "d7d93422aa6c6dc9b98aec2e641f4d623c01345e51a7252056694c794e09af11",
-              L"https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf");
-    fetch_one(dir, "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00002-of-00002.gguf (engram IQ4_NL)",
-              L"Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00002-of-00002.gguf", 11520258240ULL,
+    const int swift = qwen_long();
+    if (swift) {
+      fetch_one(dir, "Swift Qwen4 IQ2_XXS", SWIFT_MAIN, 11876524000ULL,
+                "974eca695be98d42b9614b0d212885faa7fbc244a17bce61581764d949259d44",
+                L"https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GGUF/resolve/main/IQ2_XXS/" SWIFT_MAIN);
+    } else {
+      fetch_one(dir, "Qwen4 GSQ-RCO IQ2_S", RCO_MAIN, 13386391840ULL,
+                "d7d93422aa6c6dc9b98aec2e641f4d623c01345e51a7252056694c794e09af11",
+                L"https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/" RCO_MAIN);
+    }
+    /* Both models share the identical 10.73 GiB Engram table. Verify the
+     * destination below regardless of whether the volume allows hard links. */
+    wchar_t ple[MAX_PATHW], other[MAX_PATHW];
+    wjoin(ple, MAX_PATHW, dir, swift ? SWIFT_PLE : RCO_PLE);
+    wjoin(other, MAX_PATHW, dir, swift ? RCO_PLE : SWIFT_PLE);
+    if (!is_file(ple) && is_file(other)) CreateHardLinkW(ple, other, NULL);
+    fetch_one(dir, "Qwen4 Engram IQ4_NL", swift ? SWIFT_PLE : RCO_PLE, 11520258240ULL,
               "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
               L"https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GGUF/resolve/main/engram/Swift-Qwen4-35B-A3B-engram-IQ4_NL.gguf_file");
     fetch_one(dir, "mmproj-Qwen4-35B-A3B-F16.gguf",
@@ -1066,7 +1089,7 @@ static void do_fetch(void) {
       mkdirs(dfdir);
       fetch_qwen_drafter(dfdir);
     }
-    puts("Qwen4 IQ2_S weights, engram table, F16 vision mmproj and Q8_0 drafter verified.");
+    puts("Qwen4 model files verified.");
   }
   if (g_opt.model != 0) {
     puts("Muse Glimmer 1.5: downloading/verifying files under models\\");
@@ -1256,7 +1279,7 @@ static void build_server_cmd(int model, wchar_t *weights, wchar_t *drafter, int 
 static void apply_model_env(int model, int use_draft, int have_mmproj) {
   env_force(L"IE_KV_ROT", NULL);
   g_kv_q4 = 0;
-  if (model == 0) {
+  if (model == 0 && !qwen_long()) {
     env_force(L"IE_KV_Q4", NULL);
     env_force(L"IE_KV_Q8", L"1");
   } else {
@@ -1308,12 +1331,18 @@ static void apply_model_env(int model, int use_draft, int have_mmproj) {
     env_default(L"IE_DSA_SCORE_WG", L"128");
     env_default(L"IE_DSA_WG", L"192");
     env_default(L"IE_QWEN4_EMBED_BF16", L"1");
+    if (qwen_long()) {
+      env_force(L"IE_QWEN4_EMBED_IQ4NL", L"1");
+      env_default(L"IE_PF", L"0");
+    }
     if (g_opt.allow_vram_paging && g_opt.ctx > 65536) {
       env_default(L"IE_QWEN4_KV_HOST", L"10");
       env_default(L"IE_QWEN4_KV_SPARSE_FROM", L"2048");
     }
-    env_default(L"IE_CACHE_CKPT", L"10");
-    env_default(L"IE_CACHE_EVERY", L"8192");
+    /* Each Qwen GDN checkpoint consumes another 90 MiB in system RAM,
+     * competing with the memory-mapped Engram table on a 32 GiB host. */
+    env_default(L"IE_CACHE_CKPT", qwen_long() ? L"3" : L"10");
+    env_default(L"IE_CACHE_EVERY", qwen_long() ? L"65536" : L"8192");
     env_default(L"IE_CACHE_TAIL", L"128");
     env_default(L"IE_PREFILL_PROGRESS", L"8192");
     if (use_draft) {
@@ -1339,6 +1368,7 @@ static void apply_model_env(int model, int use_draft, int have_mmproj) {
     env_default(L"IE_PREFILL_PROGRESS", L"2048");
     env_default(L"IE_KV_SHRINK", L"1");
     if (use_draft) {
+      if (!g_opt.allow_vram_paging) env_force(L"IE_MUSE_DRAFT_Q8_CONV", L"1");
       env_default(L"IE_DFLASH_N", L"7");
       env_default(L"IE_DRAFT_VOCAB", L"32768");
       env_default(L"IE_DFLASH_HEAD", L"raw");
@@ -1351,10 +1381,10 @@ static void apply_model_env(int model, int use_draft, int have_mmproj) {
 }
 
 /* Avoid unloading a usable model when its replacement cannot fit. Only
- * credit the current server's observed local bytes. If stats are absent
+ * credit the server's dedicated bytes, or local charge on older builds. If stats are absent
  * (an older build), at least reject requests larger than the whole card.
  * A second, independent sample after shutdown determines the actual fit. */
-static int can_replace(int gpu_override, int draft) {
+static int can_replace(int gpu_override, int draft, xvi_profile *preview) {
   if (g_opt.allow_vram_paging) return 1;
   uint64_t cap, used;
   LUID luid;
@@ -1363,15 +1393,21 @@ static int can_replace(int gpu_override, int draft) {
   char body[2048];
   int code;
   if (http_get(g_opt.port, "/stats", body, sizeof body, &code) && code == 200) {
-    const char key[] = "\"local_bytes\":";
+    const char *key = "\"dedicated_bytes\":";
     const char *p = strstr(body, key);
+    if (!p) {
+      key = "\"local_bytes\":";
+      p = strstr(body, key);
+    }
     if (p) {
-      const uint64_t reclaim = strtoull(p + sizeof key - 1, NULL, 10);
+      const uint64_t reclaim = strtoull(p + strlen(key), NULL, 10);
       available = cap - used + (reclaim < used ? reclaim : used);
     }
   }
-  return xvi_fit(available, g_opt.model, g_kv_q4, draft, g_opt.draft,
-                 g_opt.explicit_ctx ? g_opt.ctx : 0, DEFAULT_CTX, g_opt.chunk).ctx != 0;
+  const xvi_profile fit = xvi_fit(available, g_opt.model, g_kv_q4, draft, g_opt.draft,
+                                  g_opt.explicit_ctx ? g_opt.ctx : 0, DEFAULT_CTX, g_opt.chunk);
+  if (preview) *preview = fit;
+  return fit.ctx != 0;
 }
 
 static int choose_profile(int gpu_override, int *draft, int *chunk) {
@@ -1391,10 +1427,10 @@ static int choose_profile(int gpu_override, int *draft, int *chunk) {
                                  g_opt.explicit_ctx ? g_opt.ctx : 0, DEFAULT_CTX, g_opt.chunk);
   fprintf(stderr, "xvi: %.2f GiB dedicated VRAM free. ", available / 1073741824.0);
   if (!p.ctx) {
-    const int floor = g_opt.explicit_ctx ? g_opt.ctx : 16384;
+    const int floor = g_opt.ctx;
     const uint64_t need = xvi_resident_need(g_opt.model, g_opt.draft > 0, g_kv_q4, floor, g_opt.chunk ? g_opt.chunk : 512);
     fprintf(stderr, "Requested profile needs at least %.2f GiB including headroom. Free VRAM, "
-                    "omit --ctx/--draft to auto-fit, or pass --allow-vram-paging.\n", need / 1073741824.0);
+                    "request a smaller --ctx, or pass --allow-vram-paging.\n", need / 1073741824.0);
     return 0;
   }
   wchar_t id[24];
@@ -1404,13 +1440,13 @@ static int choose_profile(int gpu_override, int *draft, int *chunk) {
   *chunk = g_opt.chunk = p.chunk;
   *draft = p.draft;
   fprintf(stderr, "%s, %d tokens, chunk %d, %.2f GiB estimated including %llu MiB headroom.\n",
-          p.draft ? "DFlash" : "Direct", p.ctx, p.chunk, p.need / 1073741824.0, XVI_MARGIN / XVI_MIB);
+          p.draft ? "DFlash" : "Direct", p.ctx, p.chunk, p.need / 1073741824.0, xvi_margin(p.draft, p.chunk) / XVI_MIB);
   return 1;
 }
 
 static int ask_model(void) {
   for (;;) {
-    printf("\nSelect model:\n  1) Qwen4 35B A3B  (auto Q8 KV, vision, tools)\n  2) Muse Glimmer 1.5 30B  (auto Q4 KV, vision, tools)\nChoice [1/2]: ");
+    printf("\nSelect model:\n  1) Qwen4 35B A3B  (Q4 KV at 256K, vision, tools)\n  2) Muse Glimmer 1.5 30B  (auto Q4 KV, vision, tools)\nChoice [1/2]: ");
     fflush(stdout);
     char line[64];
     if (!fgets(line, sizeof line, stdin)) { puts(""); return -1; }
@@ -1580,8 +1616,8 @@ int main(void) {
   wchar_t weights[MAX_PATHW], drafter[MAX_PATHW], mmproj[MAX_PATHW], second[MAX_PATHW];
   int have_mmproj = 0;
   if (g_opt.model == 0) {
-    wjoin(weights, MAX_PATHW, g_models, L"Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf");
-    wjoin(second, MAX_PATHW, g_models, L"Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00002-of-00002.gguf");
+    wjoin(weights, MAX_PATHW, g_models, qwen_long() ? SWIFT_MAIN : RCO_MAIN);
+    wjoin(second, MAX_PATHW, g_models, qwen_long() ? SWIFT_PLE : RCO_PLE);
     wjoin(drafter, MAX_PATHW, g_models, L"dflash2\\qwen4-dflash2-q8_0.gguf");
     wjoin(mmproj, MAX_PATHW, g_models, L"mmproj-Qwen4-35B-A3B-F16.gguf");
     if (!is_file(weights)) { fprintf(stderr, "xvi: missing %ls (run xvi.exe --qwen --fetch)\n", weights); LocalFree(argv); WSACleanup(); return 1; }
@@ -1619,11 +1655,16 @@ int main(void) {
   int have_running = running_state(g_opt.port, &st);
   if (g_opt.dry_run) {
     if (have_running) {
-      if (!can_replace(gpu_override, use_draft)) {
+      xvi_profile preview = {0};
+      if (!can_replace(gpu_override, use_draft, &preview)) {
         fputs("xvi: cannot verify enough VRAM for the replacement. The current server is still running.\n", stderr);
         LocalFree(argv); WSACleanup(); return 1;
       }
-      fprintf(stderr, "xvi: final VRAM estimate deferred until the current server stops.\n");
+      if (preview.ctx) {
+        use_draft = preview.draft;
+        chunk = g_opt.chunk = preview.chunk;
+        fprintf(stderr, "xvi: projected profile. Free VRAM is rechecked after unloading.\n");
+      }
     } else if (!choose_profile(gpu_override, &use_draft, &chunk)) {
       LocalFree(argv); WSACleanup(); return 1;
     }
@@ -1639,7 +1680,7 @@ int main(void) {
 
   if (have_running) {
     if (!g_opt.restart && !g_opt.nextra && st.model == g_opt.model && st.resident == !g_opt.allow_vram_paging &&
-        st.kv == g_kv_q4 && (!g_opt.explicit_ctx || st.ctx == g_opt.ctx) &&
+        st.kv == g_kv_q4 && st.ctx == g_opt.ctx &&
         (!g_opt.chunk || st.chunk == chunk) && (g_opt.draft < 0 || st.draft == g_opt.draft)) {
       char body[8192];
       if (fetch_models(g_opt.port, body, sizeof body, 1500)) {
@@ -1655,7 +1696,7 @@ int main(void) {
         return 0;
       }
     }
-    if (!can_replace(gpu_override, use_draft)) {
+    if (!can_replace(gpu_override, use_draft, NULL)) {
       fputs("xvi: cannot verify enough VRAM for the replacement. The current server is still running.\n", stderr);
       LocalFree(argv); WSACleanup(); return 1;
     }

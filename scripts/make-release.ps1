@@ -47,6 +47,7 @@ $files = @(
     'docs\practical-workloads-2026-12-25.json',
     'docs\glimmer-vram-policy.md',
     'docs\resident-inference.md',
+    'docs\resident-256k-results.json',
     'docs\benchmarks-2026-12-25.md',
     'docs\benchmarks-2026-12-25.json',
     'docs\assets\pipeline.svg',
@@ -60,6 +61,7 @@ $files = @(
     'engine\SERVE.md',
     'scripts\bench_qwen4.py',
     'scripts\bench_residency.py',
+    'scripts\bench_256k.py',
     'scripts\check_xvi.py'
 )
 foreach ($f in $files) {
@@ -92,11 +94,11 @@ foreach ($r in $runtime) {
 @"
 xvi v$Version release layout
 
-Required model files (put them under models/):
+Default model files under models/
 
-Qwen4 35B A3B:
-  models\Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf
-  models\Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00002-of-00002.gguf
+Qwen4 35B A3B (Swift IQ2_XXS)
+  models\Swift-Qwen4-35B-A3B-IQ2_XXS-00001-of-00002.gguf
+  models\Swift-Qwen4-35B-A3B-IQ2_XXS-00002-of-00002.gguf
   models\mmproj-Qwen4-35B-A3B-F16.gguf
   models\dflash2\qwen4-dflash2-q8_0.gguf
 
@@ -105,15 +107,20 @@ Muse Glimmer 1.5 30B (Magnitude Dev IQ3_XXS + Meta INT4-Q4_K drafter):
   models\mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf
   models\dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
 
-Run `xvi.exe --fetch` (or `--qwen --fetch` / `--muse --fetch`) to download and SHA-256 verify all files with curl.
-Qwen4 files come from ISTA-DASLab (shard 1), ukisai (shard 2 Engram IQ4_NL), AtomicChat (F16 vision mmproj) and
+Run xvi.exe --fetch (or --qwen --fetch / --muse --fetch) to download and SHA-256 verify the selected files with curl.
+Qwen4 files come from ukisai (Swift IQ2_XXS and Engram IQ4_NL), AtomicChat (F16 vision mmproj) and
 RadixArk/Qwen4-35B-A3B-Dflash2 (drafter, converted to Q8_0 GGUF by xvi.exe and verified).
 Muse Glimmer 1.5 files come from magnitudedev (IQ3_XXS weights), meta-models (INT4-Q4_K drafter) and ISTA-DASLab (Q8 mmproj).
-Only Radeon RX 9070 / RX 9070 XT (16 GiB, gfx1201) are supported. Qwen4 launches with Q8 KV.
-Muse Glimmer 1.5 launches with Q4 KV (set IE_KV_Q8=1 to force Q8). Both size the context and
-optional DFlash drafter to fit dedicated VRAM. Run with --dry-run for an estimate before loading.
-Vision loads when the matching projector is present. The Qwen4 Engram lookup table uses host memory.
-Use --allow-vram-paging only to opt out of the checks and restore the 270,336-token default.
+Only Radeon RX 9070 / RX 9070 XT (16 GiB, gfx1201) are supported. Both models default to Q4 KV
+and 270,336 total tokens (262,144 input plus 8,192 for formatting, output and verification).
+If DFlash cannot fit, automatic mode tries direct decoding at the same context length.
+If neither fits, startup stops. Use --dry-run to preview the profile or --ctx N to select a smaller window.
+Guarded Qwen4 launches above 65,536 tokens use Swift with native QSA. For 65,536 tokens or fewer,
+fetch the ISTA-DASLab GSQ-RCO IQ2_S profile with xvi.exe --qwen --ctx 32768 --fetch and launch
+with xvi.exe --qwen --ctx 32768 for Q8 KV. Both profiles share the same Engram data via a hard link when possible.
+Vision loads when the matching projector is present. The Engram table and checkpoints use host memory.
+Windows may evict GPU allocations between checks. --allow-vram-paging disables the guard and
+selects Qwen4 RCO with Q8 KV and optional host staging even for long contexts.
 Qwen4 launcher defaults cap thinking at up to
 16,384 tokens and enable a 1.05 dry-loop penalty (--reasoning-budget 16384 --dry-multiplier 1.05).
 The launch .bat files hide the console by default; use the -showcmd variants (or --show-console) to keep a

@@ -157,7 +157,7 @@ n=0
 # -static: -lpthread would otherwise import libwinpthread-1.dll from the
 # MinGW bin directory, which is on PATH for this script but not in the shell
 # the server is started from (the exe then dies with 0xC0000135).
-until "$CC_WIN" $HOST_CFLAGS -o "$B/ie-serve.exe" $SERVE_SRC -lm -lws2_32 -lpthread -lole32 -lwindowscodecs -luuid -static; do
+until "$CC_WIN" $HOST_CFLAGS -o "$B/ie-serve.exe" $SERVE_SRC -lm -lws2_32 -lpthread -lole32 -lwindowscodecs -lpdh -luuid -static; do
   n=$((n + 1))
   if [ $n -ge 12 ]; then
     echo "build-win.sh: $B/ie-serve.exe stayed busy for 60 s; stop the running server" >&2
@@ -182,7 +182,7 @@ LAB_SRC="src/common.c src/gguf.c src/model.c src/plan.c src/cpu.c src/hip.c src/
 
 # --- evidence: every .hsaco is a gfx1201 code object with real code -------
 echo "== code objects"
-for h in ie_kernels ie_kernels_q8 ie_mk ie_mk_mtp ie_mk_flint ie_mk_flintl ie_mk_inkling ie_mk_inkling_ver; do
+for h in ie_kernels ie_kernels_q8 ie_kernels_q4 ie_mk ie_mk_mtp ie_mk_flint ie_mk_flintl ie_mk_inkling ie_mk_inkling_ver; do
   f=$B/$h.hsaco
   bytes=$(wc -c < "$f" | tr -d ' ')
   hits=$("$OBJDUMP" -d --mcpu=$ARCH "$f" | grep -c 'gfx1201\|v_dot' || true)

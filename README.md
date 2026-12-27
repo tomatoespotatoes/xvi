@@ -12,7 +12,7 @@ Native Windows inference engine for **Qwen4 35B A3B** and **Muse Glimmer 1.5 30B
 
 ## Performance
 
-See [resident inference measurements](docs/resident-inference.md) for the current Windows launcher. The comparisons below cover earlier builds and memory settings.
+See [resident inference and the 256K validation procedure](docs/resident-inference.md) for the Windows launcher. The comparisons below cover earlier builds, weights and memory settings.
 
 ### xvi vs. other engines on a single RX 9070 XT
 
@@ -47,7 +47,7 @@ Tests ran on Windows 11 with one RX 9070 XT (16 GiB), Ryzen 7 5700G and 32 GiB D
 | Muse, 20,534-token recall direct | — | 1,621 t/s | 12.671 s |
 | Qwen4, 508,312-token experimental recall | 50.3 t/s | 1,592 t/s | 314.125 s |
 
-Qwen returned all three recall codes at 508,312 input tokens in an experimental run with host-backed KV. The current launcher chooses a window that fits in dedicated VRAM.
+Qwen returned all three recall codes at 508,312 input tokens in an experimental run with host-backed KV. The current launcher allocates the live KV cache in dedicated VRAM.
 
 [Earlier measurements](docs/rx9070xt-targets-2026-12-25.md) · [Practical workloads](docs/practical-workloads-2026-12-25.md) · [Windows VRAM policy](docs/glimmer-vram-policy.md)
 
@@ -59,26 +59,28 @@ This is one experimental Qwen session using a 532,480-token window and seven hos
 
 ## Quick start
 
-On Windows, `xvi.exe` checks free dedicated VRAM before it starts either model. It chooses a context up to 270,336 tokens and allocates the full live KV cache on the GPU alongside the transformer weights and token embeddings. The window includes the formatted prompt, output and draft verification space. The actual limit can be smaller on a busy desktop.
+Both models default to **270,336 total tokens**. A 256K input (262,144 tokens) leaves 8,192 positions for chat formatting, generated tokens and speculative verification. On Windows, `xvi.exe` checks free dedicated VRAM before allocating the transformer weights, token embeddings and full live KV cache on the GPU. If DFlash cannot fit, automatic mode tries direct decoding at the same context length. If neither fits, startup stops. Only `--ctx N` changes the window.
 
 Build this checkout with `sh engine/build-win.sh` for the residency checks described here. Prebuilt [Windows x64 releases](https://github.com/tomatoespotatoes/xvi/releases/latest) may use earlier defaults. Download the model weights separately.
 
-1. Download and verify the model files (one time, needs curl and about 55 GB free):
+1. Download and verify the model files with curl. Allow about 55 GB for both default profiles.
 
 ```powershell
-.\xvi.exe --qwen --fetch    # Qwen4 35B A3B: 2 shards, mmproj, drafter
+.\xvi.exe --qwen --fetch    # Swift IQ2_XXS, Engram, mmproj and drafter
 .\xvi.exe --muse --fetch    # Muse Glimmer 1.5 30B: weights, drafter, mmproj
 .\xvi.exe --fetch           # both
 ```
 
 `--fetch` downloads every file into `models/`, checks size and SHA-256, converts the Qwen4 drafter from RadixArk's safetensors to `models\dflash2\qwen4-dflash2-q8_0.gguf` and verifies the result. Existing valid files are skipped.
 
-Sources: Qwen4 shard 1 and the Muse files from [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF), Qwen4 shard 2 (Engram IQ4_NL) from [ukisai](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GGUF), Qwen4 vision mmproj from [AtomicChat](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-GGUF), Qwen4 drafter from [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), Muse weights from [magnitudedev](https://huggingface.co/magnitudedev/Muse-Glimmer-1.5-30B-GGUF) and Meta drafter from [meta-models](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF).
+For guarded Qwen4 windows above 65,536 tokens, including the default, `--fetch` downloads [ukisai's Swift IQ2_XXS weights](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GGUF/tree/main/IQ2_XXS) and the shared IQ4_NL Engram table. It reuses an existing verified Engram file through a hard link when possible. If you already have the older RCO files, run `.\xvi.exe --qwen --fetch` to install Swift. For a smaller window with the original [ISTA-DASLab RCO IQ2_S weights](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) and Q8 KV, use `.\xvi.exe --qwen --ctx 32768 --fetch` and launch with `.\xvi.exe --qwen --ctx 32768`. Changing weights and KV precision may change answers.
+
+Qwen4 uses the [AtomicChat vision projector](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-GGUF) and [RadixArk drafter](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2). Muse uses [Magnitude IQ3_XXS weights](https://huggingface.co/magnitudedev/Muse-Glimmer-1.5-30B-GGUF), the [Meta drafter](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) and the [ISTA-DASLab projector](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF).
 
 ```text
 models/
-  Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf
-  Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00002-of-00002.gguf
+  Swift-Qwen4-35B-A3B-IQ2_XXS-00001-of-00002.gguf
+  Swift-Qwen4-35B-A3B-IQ2_XXS-00002-of-00002.gguf
   mmproj-Qwen4-35B-A3B-F16.gguf
   dflash2/qwen4-dflash2-q8_0.gguf
 
@@ -87,7 +89,7 @@ models/
   dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
 ```
 
-2. Launch:
+2. Start one model at a time.
 
 ```powershell
 .\xvi.exe --qwen             # Qwen4 35B A3B
@@ -96,7 +98,7 @@ models/
 
 The launcher starts the server in the background and opens the live loading page at `http://127.0.0.1:8090`. The API is on the same port (`/v1`).
 
-Use `--dry-run` before loading a model to preview the window, chunk size and DFlash selection. The launcher tries direct decode if the drafter cannot fit. Specify `--ctx N`, `--chunk N` or `--draft on` to require those settings. If the requested profile cannot fit, startup stops. Use `--restart` to recalculate after freeing VRAM.
+Use `--dry-run` to preview the weights, window, chunk size and DFlash selection. Specify `--ctx N`, `--chunk N` or `--draft on` to require those settings. Use `--restart` to reevaluate the memory budget after freeing VRAM.
 
 ```powershell
 .\xvi.exe --qwen --nowebui    # don't open a browser
@@ -113,7 +115,7 @@ The server checks the Windows GPU memory budget before and after warmup and duri
 
 Qwen4 requires its 10.73 GiB Engram/PLE lookup table mapped on the CPU. Both models use system memory for checkpoints and I/O.
 
-`--allow-vram-paging` restores the previous launch behavior, including optional host KV staging, and disables these checks. See the [Windows VRAM policy](docs/glimmer-vram-policy.md) for details.
+`--allow-vram-paging` disables the memory checks. For Qwen4 it selects the older RCO IQ2_S weights with Q8 KV and permits host KV staging at long contexts. See the [Windows VRAM policy](docs/glimmer-vram-policy.md) for details.
 
 ### Launch variants
 
@@ -145,9 +147,9 @@ The header's model menu copies the API address and model ID. The **API & Stats**
 ![How xvi runs a request](docs/assets/pipeline.svg)
 
 - `gfx1201`-specific kernels written in HIP C and shipped precompiled (`.hsaco`), no runtime compilation.
-- **Qwen4:** BF16-pair F32 GEMM (`ie_gemm_f32_bf16_g12`), 128-row Q8R GEMM (`ie_gemm_q8r_t128`), 128x64 grouped expert GEMMs (`ie_gemm_rq_exp_*`), BF16 embeddings, QSA sparse long-context index (model-native top-k by default; optional override), gfx12 HC upmix/norm fusion, preallocated Q8 KV and sparse attention buffers.
+- **Qwen4** uses grouped expert GEMMs (`ie_gemm_rq_exp_*`), gfx12 HC upmix/norm fusion and a preallocated QSA sparse attention index with the model's native top-k. The default Swift profile uses IQ4_NL token embeddings and Q4 KV on the GPU.
 - **Muse:** uniform IQ3_XXS trunk with Saluki raw IQ3_XXS kernels, exact Q4_K embedding lookup (no Q8 copy), fused attention/norm graph with hoisted K/V LDS loads, raw activation requantization + `ie_gemm_ri_*` prefill, 8-token DFlash verify.
-- **Context** uses Q8 KV for Qwen4 and Q4 KV for Muse. `GET /v1/models` reports the chosen `context_length`, `chunk_size` and `draft_tokens`.
+- **Context** defaults to Q4 KV for both models. `GET /v1/models` reports `context_length`, `chunk_size` and `draft_tokens`. With the guarded server running, `python scripts\bench_256k.py --out logs\256k.json` checks exact inventory recall, at least 262,144 fresh prompt tokens and live VRAM samples.
 
 ## Details
 

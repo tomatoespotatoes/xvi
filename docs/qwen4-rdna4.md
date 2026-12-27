@@ -4,20 +4,22 @@ Run `.\xvi.exe --qwen` or `Launch-Qwen4.bat` to start the managed background ser
 
 ## Files and context
 
-Run `.\xvi.exe --qwen --fetch` once to download and SHA-256 verify every file into `models/` (shard 1 from ISTA-DASLab, shard 2 Engram IQ4_NL from ukisai, F16 vision mmproj from AtomicChat, and the DFlash2 drafter from RadixArk/Qwen4-35B-A3B-Dflash2 converted to Q8_0 GGUF by xvi.exe). The expected layout is:
+The guarded Windows launcher defaults to **270,336 total tokens**. A 262,144-token input leaves 8,192 positions for chat formatting, the answer and speculative verification. The launcher tries DFlash2 if available and uses direct decoding when the drafter cannot fit. If the full window cannot fit either way, startup stops. Preview the decision with `.\xvi.exe --qwen --dry-run`. Check `context_length` in `GET /v1/models` for the active limit.
+
+For guarded windows above 65,536 tokens, run `.\xvi.exe --qwen --fetch`. The launcher downloads and verifies [ukisai's Swift IQ2_XXS weights](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GGUF/tree/main/IQ2_XXS), the associated IQ4_NL Engram table, the AtomicChat F16 vision projector and the RadixArk DFlash2 drafter. It converts the drafter to Q8_0 GGUF. The Swift profile uses **Q4 KV** on the GPU. The default directory layout follows.
 
 ```text
 models/
-  Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf
-  Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00002-of-00002.gguf
+  Swift-Qwen4-35B-A3B-IQ2_XXS-00001-of-00002.gguf
+  Swift-Qwen4-35B-A3B-IQ2_XXS-00002-of-00002.gguf
   mmproj-Qwen4-35B-A3B-F16.gguf
   dflash2/
     qwen4-dflash2-q8_0.gguf
 ```
 
-The Windows launcher fits a **Q8 KV** window of up to **270,336 total tokens** to free dedicated VRAM. It tries DFlash2 when available and falls back to direct decoding if needed. Preview with `.\xvi.exe --qwen --dry-run`. Check `context_length` in `GET /v1/models` for the active limit, including input, output and verification room. See the [Windows VRAM policy](glimmer-vram-policy.md).
+For guarded windows of 65,536 tokens or fewer, the launcher selects [ISTA-DASLab GSQ-RCO IQ2_S](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) with **Q8 KV** on the GPU. Use the same context when fetching and launching, for example `.\xvi.exe --qwen --ctx 32768 --fetch` followed by `.\xvi.exe --qwen --ctx 32768`. Both profiles use the same Engram data. The fetcher reuses the second shard through a hard link when possible and verifies its SHA-256. Changing weight or KV precision may affect answers. See the [Windows VRAM policy](glimmer-vram-policy.md).
 
-Qwen4 uses sparse attention with the model's native index top-k (2048 here) unless you override `IE_DSA_TOPK`. The guarded launcher packs weights into 8 MiB slabs by default and loads the F16 vision projector when present.
+Qwen4 uses QSA sparse attention with the model's native index top-k (2,048) unless you override `IE_DSA_TOPK`. The guarded launcher packs weights into 8 MiB slabs by default and loads the F16 vision projector when present.
 
 With DFlash2 enabled, the launcher passes `--draft 7` and `models\dflash2\qwen4-dflash2-q8_0.gguf` to the server. The guarded defaults use a 32,768-token proposal vocabulary (`IE_DRAFT_VOCAB=32768`) and disable single-token weight prefetch (`IE_PF=0`). The target still verifies proposals against its full vocabulary.
 
@@ -25,7 +27,7 @@ With DFlash2 enabled, the launcher passes `--draft 7` and `models\dflash2\qwen4-
 
 Qwen4 defaults through `xvi.exe --qwen`:
 
-- Automatic context and chunk size (1,024 tokens, then 512 if needed). Use `--ctx N`, `--chunk N` or `--draft on` to require specific settings. Startup fails if the requested profile exceeds the budget.
+- `--ctx 270336` with automatic prefill chunk selection. Use `--ctx N`, `--chunk N` or `--draft on` to require specific settings.
 - `--think-temp 0.6 --temp 0.7 --top-k 20 --top-p 0.95 --effort medium`
 - **`--reasoning-budget 16384`** or the selected context length, whichever is smaller. The server closes an open reasoning block at this limit and continues the answer within the request's completion limit.
 - **`--dry-multiplier 1.05`** — dry-loop repetition penalty (base 1.75, allowed length 24) when sampling with temperature > 0.
@@ -66,10 +68,10 @@ Measured on Windows 11, AMD RX 9070 XT 16 GiB, Ryzen 7 5700G, 32 GiB RAM, throug
 | Code decode, 64 tokens, temp 0, DFlash | **165.7-185.0 t/s** (median 167.0); chunk 512: **228.5 t/s**; chunk 2048: **149.5-186.9 t/s**; chunk 4096: **78.3-84.5 t/s** (paging) |
 | Prose decode, 256 tokens, temp 0, DFlash | **not re-measured clean**; under Blender + DWM paging (other apps ~5.2 GB VRAM) 40.2-57.7 t/s; earlier chunk-4096 run 128-131 t/s |
 | 63K Q8 recall (63,070 tokens) | exact `LARCH-7815`; **4,705 t/s** prefill (13.4 s), **55.1 t/s** decode; crosses the 26,624-token deferred-host-KV threshold |
-| 256K Q8 recall | earlier chunk-4096 run: **264,670 tokens**, exact `LARCH-7815`, **5,045-5,243 t/s** prefill, **73-92 t/s** decode, **50.7-52.6 s** wall; not re-run with the new defaults |
+| 256K Q8 recall | earlier chunk-4096 run: **264,670 tokens**, exact `LARCH-7815`, **5,045-5,243 t/s** prefill, **73-92 t/s** decode, **50.7-52.6 s** wall |
 | User agent workload (24 requests, 35K-145K prompts) | average prefill **4,317.5 t/s**, average decode **138.8 t/s**, 64.5% cache hit, no errors |
 
-The code/prose prompts are the standard temperature-0 benchmark prompts from `scripts/bench_qwen4.py` (`code` = Python LRU cache, `prose` = ocean tides); the prefill row is the shared `logs/bench16k_prompt.txt` prompt, which tokenizes to 15,304 tokens with the Qwen4 tokenizer (15,469 with Muse), run with chunk 1024 and `IE_DSA_TOPK=128`. At 16K context and chunk 1024, that build measured **5,977 t/s** (2.56 s) vs old v1.1.2 **5,466 t/s** (2.80 s), about 9% faster. The perceived regression was the 2.8 GB pinned host KV preallocation plus chunk 4096 pushing total committed GPU memory over the 17.1 GB card and paging. Earlier chunk-4096 runs with the preallocated host KV measured 6,141-6,323 t/s prefill and 234-246 t/s code decode on a cooler GPU with less other-app VRAM; those numbers are not comparable when other apps use VRAM. DFlash wins code strongly; on prose its verification overhead is slightly slower than direct decode for some prompts, so `--no-draft` is the faster choice for prose-only workloads.
+The code/prose prompts are the standard temperature-0 benchmark prompts from `scripts/bench_qwen4.py` (`code` = Python LRU cache, `prose` = ocean tides); the prefill row is the shared `logs/bench16k_prompt.txt` prompt, which tokenizes to 15,304 tokens with the Qwen4 tokenizer (15,469 with Muse), run with chunk 1024 and `IE_DSA_TOPK=128`. At 16K context and chunk 1024, that build measured **5,977 t/s** (2.56 s) vs old v1.1.2 **5,466 t/s** (2.80 s), about 9% faster. The perceived regression was the 2.8 GB pinned host KV preallocation plus chunk 4096 pushing total committed GPU memory over the 17.1 GB card and paging. Earlier chunk-4096 runs with the preallocated host KV measured 6,141-6,323 t/s prefill and 234-246 t/s code decode on a cooler GPU with less other-app VRAM; those numbers are not comparable when other apps use VRAM. In these tests DFlash helped code generation, while direct decoding was faster on some prose prompts.
 
 ### Historical prompt-cache and kernel results
 
@@ -95,17 +97,19 @@ gfx12 kernel rounds (validated bit-identical on captured launches, PPL within ru
 
 ## How memory is used
 
-- The GPU holds the transformer weights, BF16 token embeddings and any enabled drafter. Qwen4 still requires its **10.73 GiB IQ4_NL Engram/PLE table** mapped in host memory. The CPU gathers the needed rows for transfer. Input and output also use host buffers.
-- The launcher preallocates all ten full-attention layers' Q8 KV and the sparse index for the selected window on the GPU. Windows can still evict memory between checks. See [VRAM diagnostics](../engine/SERVE.md#vram-diagnostics) for handling `vram_pressure`.
+- The GPU holds the transformer weights, token embeddings (IQ4_NL for Swift, BF16 for RCO) and any enabled drafter. Qwen4 still requires its **10.73 GiB IQ4_NL Engram/PLE table** mapped in host memory. The CPU gathers the needed rows for transfer. Input and output also use host buffers.
+- The launcher preallocates the KV cache for all ten full-attention layers and the QSA index for the full requested window on the GPU. Windows can still evict memory between checks. See [VRAM diagnostics](../engine/SERVE.md#vram-diagnostics) for handling `vram_pressure`.
 - Recurrent-state checkpoints in host RAM let follow-ups reuse a common prefix. Restarting clears these checkpoints.
-- `--allow-vram-paging` disables the checks. With the legacy 270,336-token window, prompts beyond 26,624 tokens can trigger a roughly 2.7 GiB pinned host KV allocation.
+- `--allow-vram-paging` disables the checks and selects the RCO IQ2_S weights with Q8 KV at any context. At 270,336 total positions, prompts beyond 26,624 tokens can trigger a roughly 2.7 GiB pinned host KV allocation.
 
 ## Reproduce
 
 ```powershell
+.\xvi.exe --qwen --fetch
 .\xvi.exe --qwen --restart
+python scripts\bench_256k.py --out logs\qwen-256k.json
 python scripts\bench_qwen4.py --tokens 256 --table
 .\xvi.exe --stop
 ```
 
-Check `context_length` before attempting the historical 256K Q8 recall test. Allow room for the answer and verification. Use the 12,600-record inventory prompt with the special code `LARCH-7815` near the start (the Qwen tokenizer gives 264,670 tokens for this template) and confirm the server-reported prompt token count and exact returned code.
+At the default window, `bench_256k.py` uses 12,600 inventory entries. It checks for at least 262,144 fresh prompt tokens, the exact randomized code and passing VRAM guard samples. See the [validation procedure](resident-inference.md#validate-256k-input).

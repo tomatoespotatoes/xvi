@@ -92,9 +92,6 @@ static inline muse_slot muse_load(const G u8 *kc, const G u8 *vc, u32 kb, u32 kh
 /* Grid: 2 * ceil(T/8). mask = ring length - 1, or UINT32_MAX for
  * linear storage. All rows share a tile staged into alternating LDS banks. */
 #define MUSE_PART 132u
-static inline __attribute__((always_inline)) u32 muse_shfl_xor_u32(u32 v, u32 m) {
-  return (u32)__builtin_amdgcn_ds_bpermute((int)((lane() ^ m) * 4u), (int)v);
-}
 static inline __attribute__((always_inline)) float muse_sig(float x) {
   return 1.0f / (1.0f + __builtin_expf(-x));
 }
@@ -129,7 +126,7 @@ static inline __attribute__((always_inline)) void muse_store_token(
       for (u32 i = 0; i < 8u; ++i)
         am = __builtin_fmaxf(am, __builtin_fmaxf(__builtin_fabsf(o[j0][i]),
                                                  __builtin_fabsf(o[j1][i])));
-      am = __builtin_fmaxf(am, shfl_xor_f(am, 16u));
+      am = __builtin_fmaxf(am, I2F(xrow_i(F2I(am))));
       const float d = am / 127.0f;
       u32 ssum = 0u;
 #pragma unroll
@@ -149,7 +146,7 @@ static inline __attribute__((always_inline)) void muse_store_token(
         *(G u32 *)qp = w0;
         *(G u32 *)(qp + 4u) = w1;
       }
-      ssum += muse_shfl_xor_u32(ssum, 16u);
+      ssum += (u32)xrow_i((int)ssum);
       if (hl == 0u) qa[blk] = d;
       if (hl == 1u) qs[blk] = ssum;
     }
@@ -181,7 +178,10 @@ static inline __attribute__((always_inline)) void muse_attn(const G float *q, co
   u32 bank = 0;
   for (u32 kb = begin; kb < end; kb += 16u, bank ^= 1u) {
     const muse_slot now = next_kv;
-    next_kv = muse_load(kc, vc, kb + 16u, kh, row, col, kend, mask);
+    /* A short split often spans just one tile. Avoid fetching the next
+     * split's first K/V rows when no iteration will consume them. */
+    if (!split || kb + 16u < end)
+      next_kv = muse_load(kc, vc, kb + 16u, kh, row, col, kend, mask);
     const h8 k = MUSE_DEQ_K(now);
     const h8 v = MUSE_DEQ_V(now);
     *(LDSP h8 *)&muse_k[bank][row][col] = k;
@@ -214,9 +214,12 @@ static inline __attribute__((always_inline)) void muse_attn(const G float *q, co
         if (i > tp || (win && i + win <= tp)) s[j] = -__builtin_inff();
       }
     }
-    float next = mx;
-#pragma unroll
-    for (u32 j = 0; j < 8u; ++j) next = __builtin_fmaxf(s[j], next);
+    /* Three independent max3 operations feed a fourth, avoiding a
+     * serial dependency through the eight logits and running maximum. */
+    const float m0 = __builtin_fmaxf(__builtin_fmaxf(s[0], s[1]), s[2]);
+    const float m1 = __builtin_fmaxf(__builtin_fmaxf(s[3], s[4]), s[5]);
+    const float m2 = __builtin_fmaxf(__builtin_fmaxf(s[6], s[7]), mx);
+    float next = __builtin_fmaxf(__builtin_fmaxf(m0, m1), m2);
     next = __builtin_fmaxf(next, I2F(xrow_i(F2I(next))));
     if (__builtin_amdgcn_ballot_w32(next != mx)) {
       const float r = __builtin_exp2f(mx - next);
@@ -301,8 +304,7 @@ KERNEL ie_muse_attn_merge(const G float *part, G float *out, u32 os, u32 ns,
       b[i] = s < ns ? p[s * MUSE_PART + 129u] : 0.0f;
       m = __builtin_fmaxf(m, a[i]);
     }
-#pragma unroll
-    for (u32 i = 16u; i; i >>= 1) m = __builtin_fmaxf(m, shfl_xor_f(m, i));
+    m = wave_max_any(m);
     float den = 0.0f;
 #pragma unroll
     for (u32 i = 0; i < 4; ++i) {
@@ -310,8 +312,9 @@ KERNEL ie_muse_attn_merge(const G float *part, G float *out, u32 os, u32 ns,
       muse_norm[32u * i + l] = f;
       den += b[i] * f;
     }
-#pragma unroll
-    for (u32 i = 16u; i; i >>= 1) den += shfl_xor_f(den, i);
+    /* Only lane zero consumes the denominator. DPP keeps its original
+     * 16,8,4,2,1 reduction order without issuing LDS permutes. */
+    den = wave_tree_f(den);
     if (l == 0) muse_den[0] = 1.0f / den;
   }
   lbarrier();
